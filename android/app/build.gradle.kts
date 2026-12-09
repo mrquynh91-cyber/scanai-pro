@@ -23,8 +23,8 @@ fun readConfig(name: String, defaultValue: String = ""): String {
   return readRawConfig(name, defaultValue).replace("\"", "\\\"")
 }
 
-val appVersionName = readConfig("APP_VERSION_NAME", "1.0.0")
-val appVersionCode = readConfig("APP_VERSION_CODE", "1").toIntOrNull() ?: 1
+val appVersionName = readConfig("APP_VERSION_NAME", "1.0.1")
+val appVersionCode = readConfig("APP_VERSION_CODE", "2").toIntOrNull() ?: 2
 
 android {
   namespace = "com.scanai.app"

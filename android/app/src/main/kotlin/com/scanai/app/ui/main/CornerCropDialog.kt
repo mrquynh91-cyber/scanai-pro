@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.scanai.app.scanner.ImageProcessor
 import com.scanai.app.scanner.LichAmDocScannerEngine
 import com.scanai.app.scanner.NormPoint
 import java.util.Locale
@@ -65,8 +66,7 @@ fun CornerCropDialog(
 ) {
   val bitmap =
     remember(originalImagePath) {
-      val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-      BitmapFactory.decodeFile(originalImagePath, opts)
+      ImageProcessor.decodeDisplayBitmap(originalImagePath, maxDim = 1400)
         ?: BitmapFactory.decodeFile(originalImagePath)
     }
   val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }

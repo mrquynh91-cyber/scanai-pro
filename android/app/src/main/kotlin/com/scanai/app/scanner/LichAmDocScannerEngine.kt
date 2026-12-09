@@ -30,6 +30,7 @@ data class ScanRenderOptions(
   val removeShadow: Boolean = true,
   val sharpenText: Boolean = true,
   val straightenLines: Boolean = true,
+  val strongDewarp: Boolean = false,
   val manualDeg: Float = 0f,
   val manualArch: Float = 0f,
   val manualTiltTop: Float = 0f,
@@ -320,9 +321,138 @@ object LichAmDocScannerEngine {
     return doubleArrayOf(x, y)
   }
 
+  private fun fillInteriorHoles(mask: ByteArray, w: Int, h: Int): ByteArray {
+    val exterior = ByteArray(w * h)
+    val queue = IntArray(w * h)
+    var qh = 0
+    var qt = 0
+
+    fun enqueueIfZero(idx: Int) {
+      if (mask[idx].toInt() == 0 && exterior[idx].toInt() == 0) {
+        exterior[idx] = 1
+        queue[qt++] = idx
+      }
+    }
+
+    for (x in 0 until w) {
+      enqueueIfZero(x)
+      enqueueIfZero((h - 1) * w + x)
+    }
+    for (y in 1 until h - 1) {
+      enqueueIfZero(y * w)
+      enqueueIfZero(y * w + (w - 1))
+    }
+
+    while (qh < qt) {
+      val cur = queue[qh++]
+      val cy = cur / w
+      val cx = cur - cy * w
+      if (cx > 0) enqueueIfZero(cur - 1)
+      if (cx + 1 < w) enqueueIfZero(cur + 1)
+      if (cy > 0) enqueueIfZero(cur - w)
+      if (cy + 1 < h) enqueueIfZero(cur + w)
+    }
+
+    return ByteArray(w * h) { i -> if (exterior[i].toInt() == 1) 0 else 1 }
+  }
+
   /**
-   * Detects exact 4 paper corners on colored tables, wooden desks, dark backgrounds,
-   * or ML Kit crops with black exterior wedges!
+   * Returns true if [corners] differ meaningfully from full-frame [DEFAULT_FULL_CORNERS],
+   * meaning a perspective warp will be applied.
+   */
+  internal fun isPerspectiveCropApplied(corners: List<NormPoint>): Boolean {
+    if (corners.size != 4) return false
+    for (i in 0 until 4) {
+      val d = hypot(corners[i].x - DEFAULT_FULL_CORNERS[i].x, corners[i].y - DEFAULT_FULL_CORNERS[i].y)
+      if (d > 0.015f) return true
+    }
+    return false
+  }
+
+  /**
+   * Safety guard for auto-detected 4-corner quads:
+   * - Rejects quads covering < 40% of the image (prevents locking onto an inner table box).
+   * - Rejects severe trapezoid distortion or extreme corner angles (< 62° or > 118°).
+   * - Skips cropping if the paper already fills >= 93% of the frame with near-full corners.
+   */
+  internal fun isSafeAutoCropQuad(
+    corners: List<NormPoint>,
+    imgW: Int,
+    imgH: Int,
+    blobAreaRatio: Float,
+  ): Boolean {
+    if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
+    if (blobAreaRatio < 0.40f || blobAreaRatio > 0.97f) return false
+
+    val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
+    val qAreaRatio = quadArea(pxPts) / (imgW.toDouble() * imgH.toDouble())
+    if (qAreaRatio < 0.40 || qAreaRatio > 0.98) return false
+
+    // If the paper already fills nearly the entire frame, keep full frame so edge text is never clipped.
+    val maxCornerInset =
+      (0 until 4).maxOf { i ->
+        hypot(corners[i].x - DEFAULT_FULL_CORNERS[i].x, corners[i].y - DEFAULT_FULL_CORNERS[i].y)
+      }
+    if (qAreaRatio >= 0.93 && maxCornerInset <= 0.045f) return false
+
+    val topW = hypot(pxPts[1][0] - pxPts[0][0], pxPts[1][1] - pxPts[0][1])
+    val botW = hypot(pxPts[2][0] - pxPts[3][0], pxPts[2][1] - pxPts[3][1])
+    val leftH = hypot(pxPts[3][0] - pxPts[0][0], pxPts[3][1] - pxPts[0][1])
+    val rightH = hypot(pxPts[2][0] - pxPts[1][0], pxPts[2][1] - pxPts[1][1])
+
+    if (min(topW, botW) < imgW * 0.30 || min(leftH, rightH) < imgH * 0.30) return false
+
+    // Reject extreme trapezoid distortion (prevents warped cuts from partial shadows/creases)
+    val widthSymmetry = min(topW, botW) / max(1.0, max(topW, botW))
+    val heightSymmetry = min(leftH, rightH) / max(1.0, max(leftH, rightH))
+    if (widthSymmetry < 0.65 || heightSymmetry < 0.65) return false
+
+    // Check all 4 interior corner angles in pixel space (must be roughly rectangular: 62°..118°)
+    for (i in 0 until 4) {
+      val prev = pxPts[(i + 3) % 4]
+      val curr = pxPts[i]
+      val next = pxPts[(i + 1) % 4]
+      val v1x = prev[0] - curr[0]
+      val v1y = prev[1] - curr[1]
+      val v2x = next[0] - curr[0]
+      val v2y = next[1] - curr[1]
+      val len1 = hypot(v1x, v1y)
+      val len2 = hypot(v2x, v2y)
+      if (len1 < 1.0 || len2 < 1.0) return false
+      val cosA = clampD((v1x * v2x + v1y * v2y) / (len1 * len2), -1.0, 1.0)
+      val angleDeg = kotlin.math.acos(cosA) * 180.0 / PI
+      if (angleDeg < 62.0 || angleDeg > 118.0) return false
+    }
+
+    return true
+  }
+
+  /**
+   * Computes a safe auto-deskew angle (degrees) from median slopes of horizontal text lines.
+   * Returns 0f if perspective warp was already applied, consensus is weak, or angle exceeds ±3.0°.
+   */
+  internal fun computeSafeMedianDeskewDeg(
+    lineAnglesDeg: List<Double>,
+    perspectiveApplied: Boolean,
+    maxAutoDeg: Double = 3.0,
+  ): Float {
+    if (perspectiveApplied) return 0f
+    val horizontalOnly = lineAnglesDeg.filter { abs(it) <= 8.0 }.sorted()
+    if (horizontalOnly.size < 5) return 0f
+
+    val median = horizontalOnly[horizontalOnly.size ushr 1]
+    if (abs(median) < 0.4 || abs(median) > maxAutoDeg) return 0f
+
+    val inliers = horizontalOnly.count { abs(it - median) <= 1.2 }
+    if (inliers.toDouble() / horizontalOnly.size < 0.65) return 0f
+
+    return (median * 10.0).roundToInt() / 10f
+  }
+
+  /**
+   * Detects exact 4 paper corners on colored tables, wooden desks, or dark backgrounds.
+   * Uses Otsu + large Morphological Close + interior hole filling so inner tables/text/creases
+   * never split the paper contour, plus strict >= 40% area & geometry fallback guards.
    */
   fun detectPaperCornersCV(source: Bitmap): PaperDetectionResult? {
     val sw = source.width
@@ -386,11 +516,13 @@ object LichAmDocScannerEngine {
       score[p] = clampI(v, 0, 255)
     }
 
-    // 3. Otsu + Morphological Closing & Opening
-    val th = clampI(otsuThreshold(score), 70, 215)
+    // 3. Otsu + Large Morphological Close + Interior Hole Fill (erases inner tables, text, stamps & creases)
+    val th = clampI(otsuThreshold(score), 72, 215)
     var mask = ByteArray(w * h) { p -> if (score[p] >= th) 1 else 0 }
-    mask = morphBinary(mask, w, h, 3, true)
-    mask = morphBinary(mask, w, h, 3, false)
+    val closeRad = clampI((min(w, h) * 0.036f).roundToInt(), 6, 12)
+    mask = morphBinary(mask, w, h, closeRad, true)
+    mask = morphBinary(mask, w, h, closeRad, false)
+    mask = fillInteriorHoles(mask, w, h)
     mask = morphBinary(mask, w, h, 2, false)
     mask = morphBinary(mask, w, h, 2, true)
 
@@ -447,12 +579,12 @@ object LichAmDocScannerEngine {
           }
         }
         val areaRatio = area.toDouble() / (w * h)
-        if (areaRatio < 0.08 || areaRatio > 0.96) continue
+        if (areaRatio < 0.40 || areaRatio > 0.97) continue
         val mx = sumX / area / w
         val my = sumY / area / h
         val centerDist = hypot(mx - 0.5, my - 0.5)
         val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
-        if (bboxFill < 0.42) continue
+        if (bboxFill < 0.55) continue
         val compScore = areaRatio * (1.25 - centerDist) * bboxFill
         if (compScore > bestScore) {
           bestScore = compScore
@@ -548,25 +680,31 @@ object LichAmDocScannerEngine {
       }
     }
 
-    // 8. Convert to normalized [0..1] + 0.9% inward trim so ZERO blue/black desk sliver remains!
+    // 8. Convert to normalized [0..1] with border-safe gentle trim (never clip text near frame edges!)
     val rawNorm =
       finalPx.map { p ->
+        val nx = clampF((p[0] / w).toFloat(), 0f, 1f)
+        val ny = clampF((p[1] / h).toFloat(), 0f, 1f)
         NormPoint(
-          clampF((p[0] / w).toFloat(), 0.002f, 0.998f),
-          clampF((p[1] / h).toFloat(), 0.002f, 0.998f),
+          if (nx <= 0.025f) 0f else if (nx >= 0.975f) 1f else nx,
+          if (ny <= 0.025f) 0f else if (ny >= 0.975f) 1f else ny,
         )
       }
     val cx = rawNorm.sumOf { it.x.toDouble() }.toFloat() / 4f
     val cy = rawNorm.sumOf { it.y.toDouble() }.toFloat() / 4f
     val trimmed =
       rawNorm.map { p ->
-        NormPoint(
-          clampF(p.x + (cx - p.x) * 0.009f, 0.002f, 0.998f),
-          clampF(p.y + (cy - p.y) * 0.009f, 0.002f, 0.998f),
-        )
+        val tx =
+          if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cx - p.x) * 0.004f, 0.001f, 0.999f)
+        val ty =
+          if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cy - p.y) * 0.004f, 0.001f, 0.999f)
+        NormPoint(tx, ty)
       }
 
     val areaRatio = (bestArea.toDouble() / (w * h)).toFloat()
+    if (!isSafeAutoCropQuad(trimmed, w, h, areaRatio)) {
+      return null
+    }
     val contrastSignal = clampF(((bgSat * 0.5 + abs(220.0 - bgLuma) * 0.6) / 100.0).toFloat(), 0.35f, 1.0f)
     val confidence = clampF((rectangularity * 0.65 + contrastSignal * 0.35).toFloat(), 0f, 1f)
 
@@ -965,16 +1103,21 @@ object LichAmDocScannerEngine {
     var outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     outBmp.setPixels(dPixels, 0, outW, 0, 0, outW, outH)
 
-    // Pass 5: 2D Multi-Band RLSA Text-Line & Margin Straightening Engine (v3.4.1)
+    // Pass 5: Safe Deskew (skipped after PerspectiveTransform; <= 3° median text-line otherwise)
+    //         & Thresholded Curvature Dewarping (conservative default + opt-in Strong Dewarp)
     var appliedDeskew = 0f
     var appliedDewarpPx = 0
+    val perspectiveApplied = isPerspectiveCropApplied(corners)
     val hasManualAdj =
       abs(opts.manualDeg) >= 0.05f || abs(opts.manualArch) >= 0.5f || abs(opts.manualTiltTop) >= 0.5f
-    if ((opts.straightenLines && opts.filterMode != ScanFilterMode.ORIGINAL) || hasManualAdj) {
+    val runAuto = opts.straightenLines && opts.filterMode != ScanFilterMode.ORIGINAL
+    if (runAuto || hasManualAdj) {
       val (straightBmp, deskew, dewarp) =
         straightenTextLines(
           source = outBmp,
-          autoStraighten = opts.straightenLines && opts.filterMode != ScanFilterMode.ORIGINAL,
+          autoStraighten = runAuto,
+          perspectiveApplied = perspectiveApplied,
+          strongDewarp = opts.strongDewarp,
           manualDeg = opts.manualDeg,
           manualArch = opts.manualArch,
           manualTiltTop = opts.manualTiltTop,
@@ -1063,18 +1206,45 @@ object LichAmDocScannerEngine {
     return coef
   }
 
-  private fun dyBasis(s: BasisSample): DoubleArray {
+  /** Pure curvature basis (zero linear u tilt so dewarp can NEVER introduce false skew). */
+  private fun archBasis(s: BasisSample): DoubleArray {
     val u = s.u
     val u2 = u * u
     val u3 = u2 * u
     val v = s.v
     val v2 = v * v
-    return doubleArrayOf(u, u2, u3, u * v, u2 * v, u3 * v, u * v2, u2 * v2)
+    return doubleArrayOf(u2, u3, u2 * v, u3 * v, u2 * v2)
+  }
+
+  /**
+   * Computes allowed vertical dewarp displacement cap and whether curvature is strong enough to activate.
+   * Prevents flat/nearly-flat documents from ever being distorted.
+   */
+  internal fun evaluateDewarpDecision(
+    measuredArchPx: Double,
+    tracedLongLines: Int,
+    varianceReductionRatio: Double,
+    imgHeight: Int,
+    strongDewarp: Boolean,
+  ): Pair<Boolean, Double> {
+    val minLines = if (strongDewarp) 4 else 6
+    val minArchPx = if (strongDewarp) 5.0 else 10.0
+    val maxResidualRatio = if (strongDewarp) 0.80 else 0.65
+    val maxAllowedDy =
+      if (strongDewarp) min(64.0, imgHeight * 0.045) else min(28.0, imgHeight * 0.022)
+
+    val shouldApply =
+      tracedLongLines >= minLines &&
+        measuredArchPx >= minArchPx &&
+        varianceReductionRatio <= maxResidualRatio
+    return shouldApply to maxAllowedDy
   }
 
   private fun straightenTextLines(
     source: Bitmap,
     autoStraighten: Boolean,
+    perspectiveApplied: Boolean,
+    strongDewarp: Boolean,
     manualDeg: Float,
     manualArch: Float,
     manualTiltTop: Float,
@@ -1085,11 +1255,12 @@ object LichAmDocScannerEngine {
 
     var appliedDeskew = 0f
     var appliedDewarpPx = 0
-    var dyCoef = DoubleArray(8)
+    var archCoef = DoubleArray(5)
     var dxLeftCoef: DoubleArray? = null
     var dxRightCoef: DoubleArray? = null
     var marginSpanMinX = w * 0.12
     var marginSpanMaxX = w * 0.88
+    var maxDyLimit = if (strongDewarp) min(64.0, h * 0.045) else min(28.0, h * 0.022)
 
     if (autoStraighten) {
       val sc = min(1.0, 760.0 / w)
@@ -1111,12 +1282,12 @@ object LichAmDocScannerEngine {
         for (x in xPad until dw - xPad) {
           val c = px[row + x]
           val luma = 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
-          if (luma < 192.0) bin[row + x] = 1
+          if (luma < 188.0) bin[row + x] = 1
         }
       }
 
-      // Horizontal RLSA bridges inter-character & inter-word gaps (<= 2.6% width)
-      val maxGap = max(8, (dw * 0.026).roundToInt())
+      // Horizontal RLSA bridges inter-character & inter-word gaps (<= 2.4% width)
+      val maxGap = max(8, (dw * 0.024).roundToInt())
       val rlsa = bin.copyOf()
       for (y in yPad until dh - yPad) {
         val row = y * dw
@@ -1143,16 +1314,19 @@ object LichAmDocScannerEngine {
 
       val visited = ByteArray(dw * dh)
       val queue = IntArray(dw * dh)
-      val minLineW = (dw * 0.18).roundToInt()
-      val maxMedThick = max(8, (dh * 0.026).roundToInt())
-      val maxBboxH = (dh * 0.095).roundToInt()
+      val minLineW = (dw * 0.24).roundToInt()
+      val minCurveLineW = (dw * 0.34).roundToInt()
+      val maxMedThick = max(8, (dh * 0.024).roundToInt())
+      val maxBboxH = (dh * 0.065).roundToInt()
 
       val colMinY = IntArray(dw)
       val colMaxY = IntArray(dw)
-      val dySamples = ArrayList<BasisSample>(1500)
+      val lineAnglesDeg = ArrayList<Double>(64)
+      val lineArchAmplitudes = ArrayList<Double>(64)
+      val archSamples = ArrayList<BasisSample>(1500)
       val bodyLeftPts = ArrayList<BasisSample>(100)
       val bodyRightPts = ArrayList<BasisSample>(100)
-      var tracedLineCount = 0
+      var tracedCurveLines = 0
 
       for (y in yPad until dh - yPad) {
         val row = y * dw
@@ -1224,7 +1398,7 @@ object LichAmDocScannerEngine {
 
           val rawXs = ArrayList<Int>(bw / 4 + 1)
           val rawYs = ArrayList<Double>(bw / 4 + 1)
-          val maxColThick = max(medThick * 2.1, medThick + 6.0)
+          val maxColThick = max(medThick * 2.0, medThick + 5.0)
           cx = minX + 2
           while (cx <= maxX - 2) {
             val t = colMaxY[cx] - colMinY[cx] + 1
@@ -1248,88 +1422,138 @@ object LichAmDocScannerEngine {
             smYs[i] = win[wc ushr 1]
           }
 
-          val midX = dw * 0.5
-          var anchorIdx = rawXs.size ushr 1
-          var bestMidDist = Double.POSITIVE_INFINITY
+          // Fit linear trend y = intercept + slope * x to separate line tilt from pure curvature
+          var sumX = 0.0
+          var sumY = 0.0
           for (i in rawXs.indices) {
-            val d = abs(rawXs[i] - midX)
-            if (d < bestMidDist) {
-              bestMidDist = d
-              anchorIdx = i
+            sumX += rawXs[i]
+            sumY += smYs[i]
+          }
+          val meanX = sumX / rawXs.size
+          val meanY = sumY / rawXs.size
+          var sxx = 0.0
+          var sxy = 0.0
+          for (i in rawXs.indices) {
+            val dx = rawXs[i] - meanX
+            sxx += dx * dx
+            sxy += dx * (smYs[i] - meanY)
+          }
+          if (sxx < 1.0) continue
+          val slope = sxy / sxx
+          val angleDeg = atan2(slope * invScY, invScX) * 180.0 / PI
+
+          // Ignore diagonal lines, creases, and slanted shadows (> 8°)
+          if (abs(angleDeg) > 8.0) continue
+          lineAnglesDeg.add(angleDeg)
+
+          // Measure pure detrended curvature only on long horizontal text lines (>= 34% width)
+          if (bw >= minCurveLineW) {
+            val vNorm = meanY / dh - 0.5
+            val lineWeight = min(2.5, bw.toDouble() / (dw * 0.55))
+            var minRes = Double.POSITIVE_INFINITY
+            var maxRes = Double.NEGATIVE_INFINITY
+            val detrended = DoubleArray(rawXs.size)
+            for (i in rawXs.indices) {
+              val linearY = meanY + slope * (rawXs[i] - meanX)
+              val resFullPx = (smYs[i] - linearY) * invScY
+              detrended[i] = resFullPx
+              if (resFullPx < minRes) minRes = resFullPx
+              if (resFullPx > maxRes) maxRes = resFullPx
+            }
+            val archSpanPx = maxRes - minRes
+            if (archSpanPx <= h * 0.06) {
+              lineArchAmplitudes.add(archSpanPx)
+              for (i in rawXs.indices) {
+                val uNorm = rawXs[i].toDouble() / dw - 0.5
+                archSamples.add(BasisSample(u = uNorm, v = vNorm, value = detrended[i], w = lineWeight))
+              }
+              tracedCurveLines++
             }
           }
-          val yBase =
-            if (minX < midX && maxX > midX) {
-              smYs[anchorIdx]
-            } else {
-              val sortedY = smYs.sortedArray()
-              sortedY[sortedY.size ushr 1]
-            }
 
-          val vNorm = yBase / dh - 0.5
-          val lineWeight = min(2.5, bw.toDouble() / (dw * 0.55))
-          for (i in rawXs.indices) {
-            val uNorm = rawXs[i].toDouble() / dw - 0.5
-            val dyFullPx = (smYs[i] - yBase) * invScY
-            if (abs(dyFullPx) <= h * 0.08) {
-              dySamples.add(BasisSample(u = uNorm, v = vNorm, value = dyFullPx, w = lineWeight))
-            }
-          }
-          tracedLineCount++
-
-          if (bw >= dw * 0.52) {
+          if (strongDewarp && bw >= dw * 0.55) {
+            val vNorm = meanY / dh - 0.5
             bodyLeftPts.add(BasisSample(u = 0.0, v = vNorm, value = minX * invScX, w = 1.0))
             bodyRightPts.add(BasisSample(u = 0.0, v = vNorm, value = maxX * invScX, w = 1.0))
           }
         }
       }
 
-      if (tracedLineCount >= 4 && dySamples.size >= 40) {
-        val sol = fitHuberBasis(dySamples, ::dyBasis, 8, ridge = 1e-3, huberDelta = 3.0)
+      // 1. Safe Deskew: STRICTLY SKIPPED after PerspectiveTransform; <= 3.0° median text-line otherwise
+      appliedDeskew =
+        computeSafeMedianDeskewDeg(
+          lineAnglesDeg = lineAnglesDeg,
+          perspectiveApplied = perspectiveApplied,
+          maxAutoDeg = 3.0,
+        )
+
+      // 2. Thresholded Pure-Curvature Dewarp (zero linear tilt; skipped on flat documents)
+      if (lineArchAmplitudes.isNotEmpty() && archSamples.size >= 40) {
+        lineArchAmplitudes.sort()
+        val medianArchPx = lineArchAmplitudes[lineArchAmplitudes.size ushr 1]
+        val sol = fitHuberBasis(archSamples, ::archBasis, 5, ridge = 2e-3, huberDelta = 3.0)
         if (sol != null) {
           var sqBefore = 0.0
           var sqAfter = 0.0
-          for (s in dySamples) {
-            val phi = dyBasis(s)
+          for (s in archSamples) {
+            val phi = archBasis(s)
             var pred = 0.0
-            for (k in 0 until 8) pred += sol[k] * phi[k]
+            for (k in 0 until 5) pred += sol[k] * phi[k]
             sqBefore += s.value * s.value
             val err = s.value - pred
             sqAfter += err * err
           }
-          if (sqAfter < sqBefore * 0.92) {
-            dyCoef = sol
-            appliedDeskew = ((atan2(dyCoef[0], w.toDouble()) * 180.0 / PI) * 10.0).roundToInt() / 10f
+          val reductionRatio = if (sqBefore > 1e-6) sqAfter / sqBefore else 1.0
+          val (shouldApply, allowedCap) =
+            evaluateDewarpDecision(
+              measuredArchPx = medianArchPx,
+              tracedLongLines = tracedCurveLines,
+              varianceReductionRatio = reductionRatio,
+              imgHeight = h,
+              strongDewarp = strongDewarp,
+            )
+          maxDyLimit = allowedCap
+          if (shouldApply) {
+            archCoef = sol
           }
         }
       }
 
-      fun fitMarginCurve(pts: List<BasisSample>): DoubleArray? {
-        if (pts.size < 6) return null
-        val vals = pts.map { it.value }.sorted()
-        val med = vals[vals.size ushr 1]
-        val tol = w * 0.045
-        val inliers = pts.filter { abs(it.value - med) <= tol }
-        if (inliers.size < 5) return null
-        return fitHuberBasis(inliers, { s -> doubleArrayOf(1.0, s.v, s.v * s.v) }, 3, ridge = 1e-3, huberDelta = 4.0)
-      }
+      // 3. Gentle margin straightening ONLY when user opts into "Làm phẳng mạnh"
+      if (strongDewarp) {
+        fun fitMarginCurve(pts: List<BasisSample>): DoubleArray? {
+          if (pts.size < 6) return null
+          val vals = pts.map { it.value }.sorted()
+          val med = vals[vals.size ushr 1]
+          val tol = w * 0.04
+          val inliers = pts.filter { abs(it.value - med) <= tol }
+          if (inliers.size < 5) return null
+          return fitHuberBasis(
+            inliers,
+            { s -> doubleArrayOf(1.0, s.v, s.v * s.v) },
+            3,
+            ridge = 2e-3,
+            huberDelta = 4.0,
+          )
+        }
 
-      dxLeftCoef = fitMarginCurve(bodyLeftPts)
-      dxRightCoef = fitMarginCurve(bodyRightPts)
-      dxLeftCoef?.let { marginSpanMinX = it[0] }
-      dxRightCoef?.let { marginSpanMaxX = it[0] }
-      if (marginSpanMaxX - marginSpanMinX < w * 0.35) {
-        dxLeftCoef = null
-        dxRightCoef = null
+        dxLeftCoef = fitMarginCurve(bodyLeftPts)
+        dxRightCoef = fitMarginCurve(bodyRightPts)
+        dxLeftCoef?.let { marginSpanMinX = it[0] }
+        dxRightCoef?.let { marginSpanMaxX = it[0] }
+        if (marginSpanMaxX - marginSpanMinX < w * 0.40) {
+          dxLeftCoef = null
+          dxRightCoef = null
+        }
       }
     }
 
     var maxAbsDy = 0.0
     for (v in doubleArrayOf(-0.45, 0.0, 0.45)) {
       for (u in doubleArrayOf(-0.46, 0.46)) {
-        val phi = dyBasis(BasisSample(u, v, 0.0))
+        val phi = archBasis(BasisSample(u, v, 0.0))
         var dy = 0.0
-        for (k in 0 until 8) dy += dyCoef[k] * phi[k]
+        for (k in 0 until 5) dy += archCoef[k] * phi[k]
         if (abs(dy) > maxAbsDy) maxAbsDy = abs(dy)
       }
     }
@@ -1341,13 +1565,17 @@ object LichAmDocScannerEngine {
 
     var working = source
     val manualSpan = abs(manualArch) + abs(manualTiltTop)
-    if (maxAbsDy >= 1.2 || maxAbsDx >= 2.0 || manualSpan >= 0.5f) {
-      appliedDewarpPx = (maxAbsDy * 2.0).roundToInt()
+    val minAutoDyTrigger = if (strongDewarp) 3.0 else 5.0
+    if (maxAbsDy >= minAutoDyTrigger || (strongDewarp && maxAbsDx >= 3.0) || manualSpan >= 0.5f) {
+      val clampedPeakDy = min(maxAbsDy, maxDyLimit)
+      if (maxAbsDy >= minAutoDyTrigger) {
+        appliedDewarpPx = (clampedPeakDy * 2.0).roundToInt()
+      }
       val sp = IntArray(w * h)
       working.getPixels(sp, 0, w, 0, 0, w, h)
       val dp = IntArray(w * h)
-      val maxDy = h * 0.085
-      val maxDx = w * 0.045
+      val maxDy = max(maxDyLimit, abs(manualArch).toDouble() + abs(manualTiltTop).toDouble() + 4.0)
+      val maxDx = min(24.0, w * 0.020)
       val mSpan = max(1.0, marginSpanMaxX - marginSpanMinX)
       val white = 0xFFFFFFFF.toInt()
 
@@ -1366,15 +1594,16 @@ object LichAmDocScannerEngine {
       for (y in 0 until h) {
         val v = y.toDouble() / h - 0.5
         val v2 = v * v
-        val c1 = (dyCoef[0] + dyCoef[3] * v + dyCoef[6] * v2 + manualTiltTop * (-2.0 * v)).toFloat()
-        val c2 = (dyCoef[1] + dyCoef[4] * v + dyCoef[7] * v2 + manualArch * 4.0).toFloat()
-        val c3 = (dyCoef[2] + dyCoef[5] * v).toFloat()
+        // Linear u term ONLY from explicit manualTiltTop slider (never from auto dewarp!)
+        val c1 = (manualTiltTop * (-2.0 * v)).toFloat()
+        val c2 = (archCoef[0] + archCoef[2] * v + archCoef[4] * v2 + manualArch * 4.0).toFloat()
+        val c3 = (archCoef[1] + archCoef[3] * v).toFloat()
 
         val shiftL =
           dxLeftCoef?.let { clampD(it[1] * v + it[2] * v2, -maxDx, maxDx).toFloat() } ?: 0f
         val shiftR =
           dxRightCoef?.let { clampD(it[1] * v + it[2] * v2, -maxDx, maxDx).toFloat() } ?: 0f
-        val useDx = abs(shiftL) > 0.5f || abs(shiftR) > 0.5f
+        val useDx = strongDewarp && (abs(shiftL) > 0.5f || abs(shiftR) > 0.5f)
         val rowOut = y * w
 
         for (x in 0 until w) {
@@ -1437,12 +1666,13 @@ object LichAmDocScannerEngine {
       working = warped
     }
 
-    // Optional Manual Fine Rotation (°)
-    if (abs(manualDeg) >= 0.05f) {
+    // Apply validated safe auto-deskew (<= 3.0°, ONLY if no perspective warp) + explicit manual rotation
+    val totalRotateDeg = -appliedDeskew + manualDeg
+    if (abs(totalRotateDeg) >= 0.05f) {
       val rotBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
       val canvas = Canvas(rotBmp)
       canvas.drawColor(Color.WHITE)
-      val mat = Matrix().apply { postRotate(manualDeg, w / 2f, h / 2f) }
+      val mat = Matrix().apply { postRotate(totalRotateDeg, w / 2f, h / 2f) }
       canvas.drawBitmap(working, mat, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
       if (working !== source) working.recycle()
       working = rotBmp

@@ -345,6 +345,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 originalPath = orig,
                 filterMode = defaultFilter,
                 dewarpEnabled = true,
+                strongDewarpEnabled = false,
                 removeShadowEnabled = true,
                 sharpenTextEnabled = true,
               )
@@ -356,6 +357,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               filterMode = defaultFilter,
               rotationDegrees = 0,
               dewarpEnabled = true,
+              strongDewarpEnabled = false,
               removeShadowEnabled = true,
               sharpenTextEnabled = true,
               straightenSummary = res.straightenSummary,
@@ -430,10 +432,15 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     reprocessCurrentPage(page.copy(rotationDegrees = (page.rotationDegrees + 90) % 360))
   }
 
-  fun toggleDewarpCurrentPage() {
+  fun toggleStrongDewarpCurrentPage() {
     val state = _uiState.value
     val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
-    reprocessCurrentPage(page.copy(dewarpEnabled = !page.dewarpEnabled))
+    reprocessCurrentPage(
+      page.copy(
+        dewarpEnabled = true,
+        strongDewarpEnabled = !page.strongDewarpEnabled,
+      )
+    )
   }
 
   fun toggleRemoveShadowCurrentPage() {
@@ -480,6 +487,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             filterMode = targetPage.filterMode,
             rotationDegrees = targetPage.rotationDegrees,
             dewarpEnabled = targetPage.dewarpEnabled,
+            strongDewarpEnabled = targetPage.strongDewarpEnabled,
             removeShadowEnabled = targetPage.removeShadowEnabled,
             sharpenTextEnabled = targetPage.sharpenTextEnabled,
             manualDeg = targetPage.manualDeg,

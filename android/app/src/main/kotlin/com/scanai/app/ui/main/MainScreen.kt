@@ -459,14 +459,14 @@ private fun ScanTabContent(
 
       FilterAndRotateBar(
         selectedMode = currentPage.filterMode,
-        dewarpEnabled = currentPage.dewarpEnabled,
+        strongDewarpEnabled = currentPage.strongDewarpEnabled,
         removeShadowEnabled = currentPage.removeShadowEnabled,
         sharpenTextEnabled = currentPage.sharpenTextEnabled,
         onSelectMode = { viewModel.applyFilterToCurrentPage(it) },
         onRotate = { viewModel.rotateCurrentPage() },
         onOpenCornerCrop = { showCornerDialog = true },
         onOpenManualStraighten = { showStraightenDialog = true },
-        onToggleDewarp = { viewModel.toggleDewarpCurrentPage() },
+        onToggleStrongDewarp = { viewModel.toggleStrongDewarpCurrentPage() },
         onToggleRemoveShadow = { viewModel.toggleRemoveShadowCurrentPage() },
         onToggleSharpen = { viewModel.toggleSharpenCurrentPage() },
       )
@@ -946,14 +946,14 @@ private fun PagePreviewCard(
 @Composable
 private fun FilterAndRotateBar(
   selectedMode: ScanFilterMode,
-  dewarpEnabled: Boolean,
+  strongDewarpEnabled: Boolean,
   removeShadowEnabled: Boolean,
   sharpenTextEnabled: Boolean,
   onSelectMode: (ScanFilterMode) -> Unit,
   onRotate: () -> Unit,
   onOpenCornerCrop: () -> Unit,
   onOpenManualStraighten: () -> Unit,
-  onToggleDewarp: () -> Unit,
+  onToggleStrongDewarp: () -> Unit,
   onToggleRemoveShadow: () -> Unit,
   onToggleSharpen: () -> Unit,
 ) {
@@ -1014,10 +1014,10 @@ private fun FilterAndRotateBar(
       }
 
       FilterChip(
-        selected = dewarpEnabled,
-        onClick = onToggleDewarp,
+        selected = strongDewarpEnabled,
+        onClick = onToggleStrongDewarp,
         leadingIcon = { Icon(Icons.Default.CropFree, contentDescription = null, modifier = Modifier.size(17.dp)) },
-        label = { Text("Làm thẳng 2D") },
+        label = { Text("Làm phẳng mạnh") },
       )
 
       FilterChip(

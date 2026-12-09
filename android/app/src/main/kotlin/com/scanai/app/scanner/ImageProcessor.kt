@@ -45,6 +45,7 @@ object ImageProcessor {
     originalPath: String,
     filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
     dewarpEnabled: Boolean = true,
+    strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
   ): ProcessedPageResult =
@@ -52,12 +53,9 @@ object ImageProcessor {
       val bitmap = decodeSafeBitmap(originalPath, maxDim = 2400)
       try {
         val detected = LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
-        val corners =
-          if (detected != null && detected.confidence >= 0.45f) {
-            detected.corners
-          } else {
-            LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
-          }
+        val validDetected = detected?.takeIf { it.confidence >= 0.45f }
+        val useAutoCrop = validDetected != null
+        val corners = validDetected?.corners ?: LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
         val rendered =
           LichAmDocScannerEngine.renderWarpedDocument(
             srcBitmap = bitmap,
@@ -68,13 +66,20 @@ object ImageProcessor {
                 removeShadow = removeShadowEnabled,
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
+                strongDewarp = strongDewarpEnabled,
                 maxOutDim = 1800,
               ),
           )
         val outPath = saveBitmapToCache(context, rendered.bitmap)
         rendered.bitmap.recycle()
 
-        val summary = buildStraightenSummary(detected != null, rendered.deskewDeg, rendered.dewarpPx)
+        val summary =
+          buildStraightenSummary(
+            autoCropped = useAutoCrop,
+            deskewDeg = rendered.deskewDeg,
+            dewarpPx = rendered.dewarpPx,
+            strongDewarp = strongDewarpEnabled,
+          )
         ProcessedPageResult(
           processedPath = outPath,
           detectedCorners = corners,
@@ -95,6 +100,7 @@ object ImageProcessor {
     filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
     rotationDegrees: Int = 0,
     dewarpEnabled: Boolean = true,
+    strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
     manualDeg: Float = 0f,
@@ -114,6 +120,7 @@ object ImageProcessor {
                 removeShadow = removeShadowEnabled,
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
+                strongDewarp = strongDewarpEnabled,
                 manualDeg = manualDeg,
                 manualArch = manualArch,
                 manualTiltTop = manualTiltTop,
@@ -133,21 +140,38 @@ object ImageProcessor {
         ProcessedPageResult(
           processedPath = outPath,
           detectedCorners = corners,
-          straightenSummary = buildStraightenSummary(false, rendered.deskewDeg, rendered.dewarpPx),
+          straightenSummary =
+            buildStraightenSummary(
+              autoCropped = LichAmDocScannerEngine.isPerspectiveCropApplied(corners),
+              deskewDeg = rendered.deskewDeg,
+              dewarpPx = rendered.dewarpPx,
+              strongDewarp = strongDewarpEnabled,
+            ),
         )
       } finally {
         srcBitmap.recycle()
       }
     }
 
-  private fun buildStraightenSummary(autoCropped: Boolean, deskewDeg: Float, dewarpPx: Int): String {
+  private fun buildStraightenSummary(
+    autoCropped: Boolean,
+    deskewDeg: Float,
+    dewarpPx: Int,
+    strongDewarp: Boolean,
+  ): String {
     val parts = buildList {
-      if (autoCropped) add("Tự bắt 4 góc giấy")
-      if (abs(deskewDeg) >= 0.2f) add("Chỉnh nghiêng ${deskewDeg}°")
-      if (dewarpPx >= 3) add("Làm phẳng dòng chữ ${dewarpPx}px")
+      if (autoCropped) add("Tự bắt 4 góc giấy") else add("Giữ toàn khung ảnh gốc")
+      if (abs(deskewDeg) >= 0.4f) add("Chỉnh nghiêng nhẹ ${deskewDeg}°")
+      if (dewarpPx >= 6) {
+        add(if (strongDewarp) "Làm phẳng mạnh ${dewarpPx}px" else "Làm phẳng nhẹ ${dewarpPx}px")
+      }
     }
     return parts.joinToString(" • ")
   }
+
+  /** Decodes a preview bitmap with EXIF rotation applied so UI corner handles match CV coordinates. */
+  fun decodeDisplayBitmap(path: String, maxDim: Int = 1400): Bitmap? =
+    runCatching { decodeSafeBitmap(path, maxDim = maxDim) }.getOrNull()
 
   private fun decodeSafeBitmap(path: String, maxDim: Int): Bitmap {
     val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }

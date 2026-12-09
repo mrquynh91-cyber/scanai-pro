@@ -47,6 +47,7 @@ data class ScannedPage(
   val filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
   val rotationDegrees: Int = 0,
   val dewarpEnabled: Boolean = true,
+  val strongDewarpEnabled: Boolean = false,
   val removeShadowEnabled: Boolean = true,
   val sharpenTextEnabled: Boolean = true,
   val manualDeg: Float = 0f,
