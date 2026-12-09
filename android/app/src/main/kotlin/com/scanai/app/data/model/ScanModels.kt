@@ -1,0 +1,266 @@
+package com.scanai.app.data.model
+
+import com.scanai.app.scanner.LichAmDocScannerEngine
+import com.scanai.app.scanner.NormPoint
+import kotlinx.serialization.Serializable
+
+enum class AppBottomTab(val labelVi: String) {
+  SCAN("Scan AI"),
+  GEMINI("Gemini AI"),
+  MEETING("Cuộc họp"),
+  CARD("Danh thiếp"),
+  TOOLS("PDF & Email"),
+}
+
+enum class ScanFilterMode(val labelVi: String) {
+  ORIGINAL("Nguyên gốc"),
+  COLOR_ENHANCED("Màu"),
+  BLACK_AND_WHITE("Đen trắng"),
+  GRAYSCALE("Độ xám"),
+  INK_SAVER("Tiết kiệm mực"),
+}
+
+enum class AiWorkspaceMode(val labelVi: String) {
+  AUDIT("Scan AI (Chính)"),
+  VECTOR_PDF("Tái tạo PDF AI"),
+  CONTRACT("Soi Hợp đồng"),
+  TRANSLATE("Dịch Song ngữ"),
+}
+
+enum class TranslationDirection(val apiValue: String, val labelVi: String) {
+  AUTO("AUTO", "Tự động (Anh ↔ Việt)"),
+  EN_TO_VI("EN_TO_VI", "Anh → Việt"),
+  VI_TO_EN("VI_TO_EN", "Việt → Anh"),
+}
+
+enum class EmailAudience(val apiValue: String, val labelVi: String) {
+  BOSS("BOSS", "Báo cáo Sếp"),
+  CLIENT("CLIENT", "Gửi Khách hàng"),
+  TEAM("TEAM", "Gửi Nội bộ Team"),
+}
+
+data class ScannedPage(
+  val id: String,
+  val originalPath: String,
+  val processedPath: String,
+  val corners: List<NormPoint> = LichAmDocScannerEngine.DEFAULT_FULL_CORNERS,
+  val filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
+  val rotationDegrees: Int = 0,
+  val dewarpEnabled: Boolean = true,
+  val removeShadowEnabled: Boolean = true,
+  val sharpenTextEnabled: Boolean = true,
+  val manualDeg: Float = 0f,
+  val manualArch: Float = 0f,
+  val manualTiltTop: Float = 0f,
+  val straightenSummary: String = "",
+)
+
+data class ImportedTextDocument(
+  val fileName: String,
+  val content: String,
+)
+
+@Serializable
+data class TableData(
+  val title: String = "Bảng dữ liệu",
+  val headers: List<String> = emptyList(),
+  val rows: List<List<String>> = emptyList(),
+)
+
+@Serializable
+data class SlideData(
+  val title: String = "",
+  val bullets: List<String> = emptyList(),
+  val notes: String = "",
+)
+
+@Serializable
+data class TextIssue(
+  val location: String = "",
+  val original: String = "",
+  val suggested: String = "",
+  val reason: String = "",
+  val severity: String = "WARNING",
+)
+
+@Serializable
+data class MathCheck(
+  val expression: String = "",
+  val foundResult: String = "",
+  val expectedResult: String = "",
+  val isCorrect: Boolean = true,
+  val explanation: String = "",
+)
+
+@Serializable
+data class AuditReport(
+  val overallStatus: String = "PASS",
+  val summary: String = "",
+  val punctuationAndSpellingIssues: List<TextIssue> = emptyList(),
+  val mathChecks: List<MathCheck> = emptyList(),
+)
+
+@Serializable
+data class AiAnalysisResult(
+  val documentType: String = "Tài liệu",
+  val extractedText: String = "",
+  val correctedText: String = "",
+  val tables: List<TableData> = emptyList(),
+  val slides: List<SlideData> = emptyList(),
+  val auditReport: AuditReport = AuditReport(),
+)
+
+@Serializable
+data class ContractKeyClause(
+  val sectionRef: String = "",
+  val title: String = "",
+  val summary: String = "",
+)
+
+@Serializable
+data class ContractRiskAlert(
+  val severity: String = "MEDIUM",
+  val category: String = "",
+  val clauseQuote: String = "",
+  val riskExplanation: String = "",
+  val suggestedRevision: String = "",
+)
+
+@Serializable
+data class ContractReviewResult(
+  val contractTitle: String = "Hợp đồng",
+  val parties: List<String> = emptyList(),
+  val overallRiskLevel: String = "MEDIUM",
+  val executiveSummary: String = "",
+  val keyClauses: List<ContractKeyClause> = emptyList(),
+  val riskAlerts: List<ContractRiskAlert> = emptyList(),
+  val negotiationTips: List<String> = emptyList(),
+)
+
+@Serializable
+data class BilingualSegment(
+  val section: String = "",
+  val sourceText: String = "",
+  val translatedText: String = "",
+  val terminologyNotes: String = "",
+)
+
+@Serializable
+data class BilingualTranslationResult(
+  val documentTitle: String = "Tài liệu song ngữ",
+  val detectedSourceLanguage: String = "",
+  val targetLanguage: String = "",
+  val summary: String = "",
+  val segments: List<BilingualSegment> = emptyList(),
+  val fullTranslatedText: String = "",
+)
+
+@Serializable
+data class MeetingActionItem(
+  val task: String = "",
+  val owner: String = "",
+  val deadline: String = "",
+)
+
+@Serializable
+data class MeetingStructureBranch(
+  val topic: String = "",
+  val subPoints: List<String> = emptyList(),
+  val owner: String = "",
+)
+
+@Serializable
+data class MeetingStructureMap(
+  val centralTopic: String = "",
+  val branches: List<MeetingStructureBranch> = emptyList(),
+)
+
+@Serializable
+data class MeetingAnalysisResult(
+  val meetingTitle: String = "Biên bản cuộc họp",
+  val summary: String = "",
+  val transcript: String = "",
+  val keyDecisions: List<String> = emptyList(),
+  val actionItems: List<MeetingActionItem> = emptyList(),
+  val structureMap: MeetingStructureMap = MeetingStructureMap(),
+)
+
+@Serializable
+data class BusinessCardResult(
+  val fullName: String = "",
+  val jobTitle: String = "",
+  val company: String = "",
+  val phones: List<String> = emptyList(),
+  val emails: List<String> = emptyList(),
+  val website: String = "",
+  val address: String = "",
+  val notes: String = "",
+)
+
+@Serializable
+data class EmailDraftResult(
+  val subject: String = "",
+  val body: String = "",
+  val toneSummary: String = "",
+)
+
+enum class ChatContextPin(val labelVi: String) {
+  AUTO_NONE("Hỏi tự do (Không ghim)"),
+  CURRENT_SCAN("Ghim tài liệu đang Scan"),
+  CONTRACT_REVIEW("Ghim kết quả Soi Hợp đồng"),
+  MEETING_MINUTES("Ghim biên bản Cuộc họp"),
+}
+
+@Serializable
+data class ChatMessage(
+  val id: String,
+  val isUser: Boolean,
+  val text: String,
+  val imagePath: String? = null,
+  val timestampMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class SavedChatSession(
+  val id: String,
+  val title: String,
+  val contextLabel: String = "",
+  val savedAtMs: Long = System.currentTimeMillis(),
+  val messages: List<ChatMessage> = emptyList(),
+)
+
+@Serializable
+data class GeminiChatResponse(
+  val reply: String = "",
+  val model: String = "gemini-2.5-flash",
+)
+
+@Serializable
+data class VoiceTranscribeResponse(
+  val transcript: String = "",
+)
+
+data class VectorDocumentResult(
+  val rawHtml: String = "",
+  val isLandscape: Boolean = false,
+  val modelUsed: String = "gemini-2.5-flash",
+)
+
+enum class ExportFormat(val label: String, val extension: String, val mimeType: String) {
+  PDF("PDF (Bản scan)", "pdf", "application/pdf"),
+  EXCEL(
+    "Excel (.xlsx)",
+    "xlsx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ),
+  WORD(
+    "Word (.docx)",
+    "docx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ),
+  POWERPOINT(
+    "PowerPoint (.pptx)",
+    "pptx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ),
+}

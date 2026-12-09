@@ -1,0 +1,854 @@
+package com.scanai.app.data.remote
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.util.Base64
+import com.scanai.app.BuildConfig
+import com.scanai.app.data.model.AiAnalysisResult
+import com.scanai.app.data.model.BilingualTranslationResult
+import com.scanai.app.data.model.BusinessCardResult
+import com.scanai.app.data.model.ChatMessage
+import com.scanai.app.data.model.ContractReviewResult
+import com.scanai.app.data.model.EmailAudience
+import com.scanai.app.data.model.EmailDraftResult
+import com.scanai.app.data.model.GeminiChatResponse
+import com.scanai.app.data.model.MeetingAnalysisResult
+import com.scanai.app.data.model.TranslationDirection
+import com.scanai.app.data.model.VectorDocumentResult
+import com.scanai.app.data.model.VoiceTranscribeResponse
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+data class GeminiEndpointConfig(
+  val proxyUrl: String = "",
+  val proxyToken: String = "",
+  val personalApiKey: String = "",
+  val preferredModel: String = ScanAiApiClient.DEFAULT_MODEL,
+) {
+  val cleanProxyUrl: String get() = proxyUrl.trim().trimEnd('/')
+  val cleanProxyToken: String get() = proxyToken.trim()
+  val cleanPersonalKey: String get() = personalApiKey.replace(Regex("\\s+"), "")
+
+  val useProxy: Boolean get() = cleanPersonalKey.isEmpty() && cleanProxyUrl.isNotEmpty()
+  val isReady: Boolean get() = cleanPersonalKey.isNotEmpty() || cleanProxyUrl.isNotEmpty()
+}
+
+class BackendConfigStore(context: Context) {
+  private val prefs = context.getSharedPreferences("scan_ai_config", Context.MODE_PRIVATE)
+
+  var baseUrl: String
+    get() {
+      val saved = prefs.getString("base_url", null)?.trim().orEmpty()
+      // Auto-migrate old localhost or Hiểu Đơn default to dedicated ScanAI Pro Cloudflare Worker
+      return if (
+        saved.isBlank() ||
+          saved == "http://10.0.2.2:3001" ||
+          saved == "https://hieudon-gemini-proxy.mr-quynh91.workers.dev"
+      ) {
+        BuildConfig.GEMINI_PROXY_URL
+      } else {
+        saved
+      }
+    }
+    set(value) {
+      val clean = value.trim().trimEnd('/')
+      prefs.edit().putString("base_url", clean.ifBlank { BuildConfig.GEMINI_PROXY_URL }).apply()
+    }
+
+  var appToken: String
+    get() {
+      val saved = prefs.getString("app_token", null)
+      return if (saved == null || saved == "scanai-dev-token-change-me") {
+        BuildConfig.GEMINI_PROXY_TOKEN
+      } else {
+        saved.trim()
+      }
+    }
+    set(value) {
+      val clean = value.trim()
+      prefs.edit().putString("app_token", clean.ifBlank { BuildConfig.GEMINI_PROXY_TOKEN }).apply()
+    }
+
+  var personalApiKey: String
+    get() = prefs.getString("personal_api_key", BuildConfig.GEMINI_API_KEY)?.trim().orEmpty()
+    set(value) = prefs.edit().putString("personal_api_key", value.trim()).apply()
+
+  var selectedModel: String
+    get() =
+      prefs.getString("gemini_model", ScanAiApiClient.DEFAULT_MODEL)?.trim()?.ifBlank {
+        ScanAiApiClient.DEFAULT_MODEL
+      } ?: ScanAiApiClient.DEFAULT_MODEL
+    set(value) =
+      prefs
+        .edit()
+        .putString("gemini_model", value.trim().ifBlank { ScanAiApiClient.DEFAULT_MODEL })
+        .apply()
+
+  var otaSource: String
+    get() {
+      val saved = prefs.getString("ota_source", null)?.trim().orEmpty()
+      return saved.ifBlank { BuildConfig.GITHUB_OTA_REPO }
+    }
+    set(value) {
+      val clean = value.trim()
+      prefs.edit().putString("ota_source", clean.ifBlank { BuildConfig.GITHUB_OTA_REPO }).apply()
+    }
+
+  var otaToken: String
+    get() = prefs.getString("ota_token", BuildConfig.GITHUB_OTA_TOKEN)?.trim().orEmpty()
+    set(value) = prefs.edit().putString("ota_token", value.trim()).apply()
+
+  var autoCheckOta: Boolean
+    get() = prefs.getBoolean("auto_check_ota", true)
+    set(value) = prefs.edit().putBoolean("auto_check_ota", value).apply()
+}
+
+object ScanAiApiClient {
+  private const val DIRECT_GEMINI_ORIGIN = "https://generativelanguage.googleapis.com"
+  const val DEFAULT_MODEL = "gemini-4-hydrogen"
+  val SUPPORTED_MODELS =
+    listOf(
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-4-argon",
+      "gemini-4-carbon",
+      "gemini-3.8-flash",
+      "gemini-3.5-flash-lite",
+    )
+  private val EXTRA_FALLBACK_MODELS =
+    listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+
+  private val json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    coerceInputValues = true
+  }
+
+  private val client =
+    OkHttpClient.Builder()
+      .connectTimeout(30, TimeUnit.SECONDS)
+      .readTimeout(150, TimeUnit.SECONDS)
+      .writeTimeout(90, TimeUnit.SECONDS)
+      .build()
+
+  suspend fun checkProxyHealth(proxyUrl: String): String =
+    withContext(Dispatchers.IO) {
+      val clean = proxyUrl.trim().trimEnd('/')
+      if (clean.isEmpty()) error("Chưa nhập đường dẫn Cloudflare Worker.")
+      if (!clean.startsWith("https://", ignoreCase = true)) {
+        error("Chỉ chấp nhận đường dẫn bảo mật HTTPS (https://...).")
+      }
+      val req = Request.Builder().url("$clean/health").get().build()
+      client.newCall(req).execute().use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) {
+          error("Server trả về HTTP ${resp.code}: ${body.take(160)}")
+        }
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+        val ok = obj?.get("ok")?.jsonPrimitive?.booleanOrNull == true
+        val keysBool = obj?.get("keysConfigured")?.jsonPrimitive?.booleanOrNull
+        val keysInt = obj?.get("keysConfigured")?.jsonPrimitive?.intOrNull
+        val hasKeys = (keysBool == true) || ((keysInt ?: 0) > 0)
+        val rateLimited = obj?.get("rateLimitProtected")?.jsonPrimitive?.booleanOrNull == true
+        val exitCountry = obj?.get("exitCountry")?.jsonPrimitive?.contentOrNull
+        val service = obj?.get("service")?.jsonPrimitive?.contentOrNull ?: "Cloudflare Proxy"
+        if (ok) {
+          val badges = buildList {
+            if (hasKeys) add("API Key bảo mật: OK") else add("Chưa cấu hình GEMINI_API_KEYS")
+            if (rateLimited) add("Chống spam Rate Limit")
+            if (!exitCountry.isNullOrBlank()) add("Exit: $exitCountry")
+          }
+          "Kết nối thành công ($service) • ${badges.joinToString(" | ")}"
+        } else {
+          "Server phản hồi: ${body.take(140)}"
+        }
+      }
+    }
+
+  private fun encodeFilePart(filePath: String, mimeType: String): JsonObject {
+    val bytes = File(filePath).readBytes()
+    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+    return buildJsonObject {
+      putJsonObject("inlineData") {
+        put("mimeType", mimeType)
+        put("data", b64)
+      }
+    }
+  }
+
+  private fun buildDocumentParts(
+    imagePaths: List<String>,
+    documentText: String?,
+    instruction: String,
+  ): JsonArray = buildJsonArray {
+    imagePaths.forEach { path ->
+      val f = File(path)
+      if (f.exists() && f.length() > 0) {
+        add(encodeFilePart(path, "image/jpeg"))
+      }
+    }
+    if (!documentText.isNullOrBlank()) {
+      addJsonObject {
+        put(
+          "text",
+          "--- NỘI DUNG TÀI LIỆU ---\n${documentText.trim().take(80_000)}\n--- HẾT NỘI DUNG ---",
+        )
+      }
+    }
+    addJsonObject { put("text", instruction) }
+  }
+
+  private fun callGeminiWithFallback(
+    endpoint: GeminiEndpointConfig,
+    systemPrompt: String,
+    contents: JsonArray,
+    expectJson: Boolean,
+    temperature: Double,
+  ): Pair<String, String> {
+    if (!endpoint.isReady) {
+      error("Chưa cấu hình Cloudflare Worker URL hoặc Gemini API Key trong Cài đặt.")
+    }
+    if (endpoint.useProxy && !endpoint.cleanProxyUrl.startsWith("https://", ignoreCase = true)) {
+      error("Bảo mật HTTPS bắt buộc: URL Cloudflare Proxy phải bắt đầu bằng https://")
+    }
+
+    val payload = buildJsonObject {
+      putJsonObject("systemInstruction") {
+        putJsonArray("parts") {
+          addJsonObject { put("text", systemPrompt) }
+        }
+      }
+      put("contents", contents)
+      putJsonObject("generationConfig") {
+        put("temperature", temperature)
+        if (expectJson) {
+          put("responseMimeType", "application/json")
+        }
+      }
+    }
+
+    val bodyJson = payload.toString()
+    val mediaType = "application/json; charset=utf-8".toMediaType()
+    var lastError = "Không thể kết nối máy chủ Gemini AI"
+
+    // Try user's selected model first, then seamlessly fallback through supported & stable flash models
+    val candidateModels =
+      (listOf(endpoint.preferredModel.trim().ifBlank { DEFAULT_MODEL }) +
+          SUPPORTED_MODELS +
+          EXTRA_FALLBACK_MODELS)
+        .distinct()
+
+    for (model in candidateModels) {
+      val baseOrigin = if (endpoint.useProxy) endpoint.cleanProxyUrl else DIRECT_GEMINI_ORIGIN
+      val url = "$baseOrigin/v1beta/models/$model:generateContent"
+
+      val reqBuilder =
+        Request.Builder()
+          .url(url)
+          .addHeader("Content-Type", "application/json")
+          .post(bodyJson.toRequestBody(mediaType))
+
+      if (endpoint.useProxy) {
+        if (endpoint.cleanProxyToken.isNotEmpty()) {
+          reqBuilder.addHeader("x-scanai-token", endpoint.cleanProxyToken)
+          reqBuilder.addHeader("x-app-token", endpoint.cleanProxyToken)
+        }
+      } else {
+        reqBuilder.addHeader("x-goog-api-key", endpoint.cleanPersonalKey)
+      }
+
+      client.newCall(reqBuilder.build()).execute().use { resp ->
+        val respBody = resp.body?.string().orEmpty()
+        if (resp.isSuccessful) {
+          val text = extractCandidateText(respBody)
+          return text to model
+        }
+        val errMsg = extractApiErrorMessage(respBody, resp.code)
+        lastError = errMsg
+        // Retry next fallback model on 404/429/503
+        if (resp.code !in setOf(404, 429, 503)) {
+          error(errMsg)
+        }
+      }
+    }
+    error(lastError)
+  }
+
+  private fun extractCandidateText(rawResponse: String): String {
+    val root = json.parseToJsonElement(rawResponse).jsonObject
+    val candidates = root["candidates"]?.jsonArray
+    val first = candidates?.firstOrNull()?.jsonObject
+    val parts = first?.get("content")?.jsonObject?.get("parts")?.jsonArray
+    val text =
+      parts
+        ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+        ?.joinToString("")
+        ?.trim()
+    if (text.isNullOrEmpty()) {
+      error("Gemini AI trả về nội dung trống.")
+    }
+    return text
+  }
+
+  private fun extractApiErrorMessage(rawResponse: String, httpCode: Int): String {
+    val parsed =
+      runCatching {
+          json
+            .parseToJsonElement(rawResponse)
+            .jsonObject["error"]
+            ?.jsonObject
+            ?.get("message")
+            ?.jsonPrimitive
+            ?.contentOrNull
+        }
+        .getOrNull()
+    return parsed ?: "HTTP $httpCode: ${rawResponse.take(200)}"
+  }
+
+  private fun cleanJsonResponse(raw: String): String {
+    var trimmed = raw.trim()
+    if (trimmed.startsWith("```")) {
+      val firstNewline = trimmed.indexOf('\n')
+      if (firstNewline != -1) trimmed = trimmed.substring(firstNewline + 1)
+      if (trimmed.endsWith("```")) trimmed = trimmed.removeSuffix("```")
+    }
+    return trimmed.trim()
+  }
+
+  // ==================== 1. SCAN AI & AUDIT ====================
+  suspend fun analyzePages(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+    documentText: String? = null,
+  ): AiAnalysisResult =
+    withContext(Dispatchers.IO) {
+      val systemPrompt =
+        """
+        Bạn là chuyên gia AI OCR & Kiểm toán tài liệu (Scan AI).
+        Hãy đọc toàn bộ tài liệu (ảnh scan hoặc văn bản PDF/Word) và CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "documentType": "Loại tài liệu (vd: Phiếu gửi hàng EMS, Hóa đơn, Hợp đồng...)",
+          "extractedText": "Toàn bộ văn bản gốc đọc được",
+          "correctedText": "Văn bản đã chuẩn hóa sạch lỗi dấu câu/chính tả (không bịa thêm thông tin)",
+          "tables": [{"title": "Tên bảng", "headers": ["Cột 1", "Cột 2"], "rows": [["gt1", "gt2"]]}],
+          "slides": [{"title": "Tiêu đề slide", "bullets": ["Ý 1", "Ý 2"], "notes": "Ghi chú"}],
+          "auditReport": {
+            "overallStatus": "PASS | WARNING | ERROR",
+            "summary": "Tóm tắt kết quả kiểm toán bằng tiếng Việt",
+            "punctuationAndSpellingIssues": [
+              {"location": "Vị trí", "original": "Đoạn gốc", "suggested": "Đề xuất sửa", "reason": "Lý do lỗi dấu chấm/phẩy/chính tả", "severity": "INFO | WARNING | ERROR"}
+            ],
+            "mathChecks": [
+              {"expression": "Biểu thức cộng/trừ/nhân/chia", "foundResult": "Kết quả trên giấy", "expectedResult": "Kết quả đúng", "isCorrect": true, "explanation": "Giải thích"}
+            ]
+          }
+        }
+        LƯU Ý QUAN TRỌNG: Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
+        """.trimIndent()
+
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put(
+            "parts",
+            buildDocumentParts(
+              imagePaths,
+              documentText,
+              "Hãy scan toàn bộ nội dung tài liệu, chuẩn hóa văn bản, trích xuất bảng/slide và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
+            ),
+          )
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.1)
+      json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 2. CONTRACT REVIEW ====================
+  suspend fun reviewContract(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+    documentText: String? = null,
+  ): ContractReviewResult =
+    withContext(Dispatchers.IO) {
+      val systemPrompt =
+        """
+        Bạn là luật sư thương mại cao cấp tại Việt Nam chuyên soi hợp đồng.
+        CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "contractTitle": "Tên hợp đồng",
+          "parties": ["Bên A...", "Bên B..."],
+          "overallRiskLevel": "LOW | MEDIUM | HIGH",
+          "executiveSummary": "Tóm tắt ngắn gọn bằng tiếng Việt",
+          "keyClauses": [{"sectionRef": "Điều 1", "title": "Tên điều khoản", "summary": "Tóm tắt"}],
+          "riskAlerts": [
+            {
+              "severity": "HIGH | MEDIUM | LOW",
+              "category": "Phạt vi phạm / Thời hạn thanh toán / Chấm dứt / Bồi thường / Bảo mật / Pháp lý",
+              "clauseQuote": "Trích dẫn đoạn gây bất lợi",
+              "riskExplanation": "Giải thích rủi ro thực tế",
+              "suggestedRevision": "Đề xuất câu chữ chỉnh sửa cân bằng hơn"
+            }
+          ],
+          "negotiationTips": ["Gợi ý thương lượng 1", "Gợi ý thương lượng 2"]
+        }
+        """.trimIndent()
+
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put(
+            "parts",
+            buildDocumentParts(
+              imagePaths,
+              documentText,
+              "Hãy soi kỹ hợp đồng này: tóm tắt điều khoản chính, cảnh báo toàn bộ điều khoản bất lợi (phạt vi phạm, thời hạn thanh toán, chấm dứt hợp đồng, trách nhiệm bồi thường) và gợi ý thương lượng.",
+            ),
+          )
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.15)
+      json.decodeFromString<ContractReviewResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 3. BILINGUAL TRANSLATION ====================
+  suspend fun translateBilingual(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+    documentText: String? = null,
+    direction: TranslationDirection = TranslationDirection.AUTO,
+  ): BilingualTranslationResult =
+    withContext(Dispatchers.IO) {
+      val dirPrompt =
+        when (direction) {
+          TranslationDirection.EN_TO_VI -> "Dịch từ Tiếng Anh sang Tiếng Việt (giữ nguyên ý, con số, thuật ngữ)."
+          TranslationDirection.VI_TO_EN -> "Dịch từ Tiếng Việt sang Tiếng Anh chuyên nghiệp (giữ nguyên ý, con số, thuật ngữ)."
+          TranslationDirection.AUTO -> "Tự động phát hiện ngôn ngữ Anh <-> Việt; nếu gốc là tiếng Anh dịch sang tiếng Việt, nếu gốc tiếng Việt dịch sang tiếng Anh."
+        }
+      val systemPrompt =
+        """
+        Bạn là biên dịch viên chuyên nghiệp dịch thuật song ngữ Anh – Việt.
+        CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "documentTitle": "Tiêu đề tài liệu",
+          "detectedSourceLanguage": "Tiếng Anh / Tiếng Việt",
+          "targetLanguage": "Tiếng Việt / Tiếng Anh",
+          "summary": "Tóm tắt ngắn",
+          "segments": [
+            {"section": "Mục/Đoạn 1", "sourceText": "Nguyên văn gốc", "translatedText": "Bản dịch giữ nguyên ý", "terminologyNotes": "Ghi chú thuật ngữ nếu có"}
+          ],
+          "fullTranslatedText": "Toàn văn bản dịch hoàn chỉnh"
+        }
+        """.trimIndent()
+
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put("parts", buildDocumentParts(imagePaths, documentText, dirPrompt))
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.15)
+      json.decodeFromString<BilingualTranslationResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 4. MEETING RECORDER & MIND MAP ====================
+  suspend fun analyzeMeeting(
+    endpoint: GeminiEndpointConfig,
+    audioFilePath: String?,
+    audioMimeType: String = "audio/mp4",
+    notesText: String? = null,
+  ): MeetingAnalysisResult =
+    withContext(Dispatchers.IO) {
+      val systemPrompt =
+        """
+        Bạn là Thư ký AI chuyên nghiệp nghe ghi âm cuộc họp, chuyển thành văn bản và vẽ sơ đồ cấu trúc cuộc họp bằng tiếng Việt.
+        CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "meetingTitle": "Tên cuộc họp",
+          "summary": "Tóm tắt súc tích",
+          "transcript": "Bản ghi chi tiết lời thoại cuộc họp",
+          "keyDecisions": ["Quyết định 1", "Quyết định 2"],
+          "actionItems": [{"task": "Đầu việc", "owner": "Người phụ trách", "deadline": "Hạn chót"}],
+          "structureMap": {
+            "centralTopic": "Chủ đề trung tâm cuộc họp",
+            "branches": [
+              {"topic": "Nhánh chủ đề 1", "subPoints": ["Ý con 1", "Ý con 2"], "owner": "Người/Nhóm phụ trách"}
+            ]
+          }
+        }
+        """.trimIndent()
+
+      val parts = buildJsonArray {
+        audioFilePath?.let { path ->
+          val f = File(path)
+          if (f.exists() && f.length() > 0) {
+            add(encodeFilePart(path, audioMimeType))
+          }
+        }
+        if (!notesText.isNullOrBlank()) {
+          addJsonObject { put("text", "Ghi chú bổ sung: ${notesText.trim()}") }
+        }
+        addJsonObject {
+          put(
+            "text",
+            "Hãy nghe toàn bộ cuộc họp, chuyển thành văn bản (transcript), tổng hợp quyết định, đầu việc và vẽ sơ đồ cấu trúc cuộc họp (structureMap).",
+          )
+        }
+      }
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put("parts", parts)
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.2)
+      json.decodeFromString<MeetingAnalysisResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 5. BUSINESS CARD ====================
+  suspend fun extractBusinessCard(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+  ): BusinessCardResult =
+    withContext(Dispatchers.IO) {
+      val systemPrompt =
+        """
+        Bạn là AI chuyên đọc danh thiếp (Business Card OCR).
+        CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "fullName": "Họ và tên",
+          "jobTitle": "Chức vụ",
+          "company": "Tên công ty",
+          "phones": ["0901234567"],
+          "emails": ["email@company.com"],
+          "website": "https://...",
+          "address": "Địa chỉ",
+          "notes": "Ghi chú khác nếu có"
+        }
+        """.trimIndent()
+
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put(
+            "parts",
+            buildDocumentParts(
+              imagePaths,
+              null,
+              "Đọc chính xác thông tin danh thiếp này để lưu vào Danh bạ điện thoại.",
+            ),
+          )
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.1)
+      json.decodeFromString<BusinessCardResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 6. QUICK EMAIL ====================
+  suspend fun draftQuickEmail(
+    endpoint: GeminiEndpointConfig,
+    sourceContent: String,
+    audience: EmailAudience,
+    extraInstruction: String? = null,
+  ): EmailDraftResult =
+    withContext(Dispatchers.IO) {
+      val audienceDesc =
+        when (audience) {
+          EmailAudience.BOSS -> "Báo cáo Sếp / Lãnh đạo (ngắn gọn, rõ số liệu/rủi ro, có đề xuất)"
+          EmailAudience.CLIENT -> "Gửi Khách hàng / Đối tác (trang trọng, thiện chí, rõ bước tiếp theo)"
+          EmailAudience.TEAM -> "Gửi Nội bộ Team (rõ đầu việc, người phụ trách và hạn chót)"
+        }
+      val systemPrompt =
+        """
+        Bạn là trợ lý soạn Email công việc chuyên nghiệp bằng tiếng Việt.
+        CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
+        {
+          "subject": "Tiêu đề email rõ ràng",
+          "body": "Nội dung email hoàn chỉnh sẵn sàng gửi (có lời chào và chữ ký mẫu)",
+          "toneSummary": "Phong cách email (vd: Chuyên nghiệp - Báo cáo Sếp)"
+        }
+        """.trimIndent()
+
+      val prompt =
+        buildString {
+          appendLine("Đối tượng nhận: $audienceDesc")
+          if (!extraInstruction.isNullOrBlank()) appendLine("Yêu cầu thêm: ${extraInstruction.trim()}")
+          appendLine("--- NỘI DUNG TÀI LIỆU / BIÊN BẢN ---")
+          appendLine(sourceContent.trim().take(60_000))
+          appendLine("--- HẾT ---")
+          appendLine("Hãy soạn 1 email hoàn chỉnh dựa trên nội dung trên, không bịa thêm số liệu.")
+        }
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          putJsonArray("parts") { addJsonObject { put("text", prompt) } }
+        }
+      }
+      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.3)
+      json.decodeFromString<EmailDraftResult>(cleanJsonResponse(text))
+    }
+
+  // ==================== 7. GEMINI AI CHAT ====================
+  suspend fun sendChatMessage(
+    endpoint: GeminiEndpointConfig,
+    message: String,
+    history: List<ChatMessage>,
+    contextText: String? = null,
+    imagePath: String? = null,
+  ): GeminiChatResponse =
+    withContext(Dispatchers.IO) {
+      val systemPrompt =
+        """
+        Bạn là Trợ lý Gemini AI thông minh tích hợp trong ứng dụng Scan AI.
+        Hỗ trợ hỏi đáp mọi vấn đề về văn bản, tài liệu scan, hóa đơn/phép tính, hợp đồng, dịch thuật Anh–Việt, biên bản cuộc họp và công việc hằng ngày.
+        Trả lời bằng tiếng Việt rõ ràng, mạch lạc, dùng gạch đầu dòng và in đậm (**...**) các ý chính để dễ đọc trên điện thoại.
+        """.trimIndent()
+
+      val contents = buildJsonArray {
+        history.takeLast(14).forEach { msg ->
+          if (msg.text.isNotBlank()) {
+            addJsonObject {
+              put("role", if (msg.isUser) "user" else "model")
+              putJsonArray("parts") { addJsonObject { put("text", msg.text) } }
+            }
+          }
+        }
+        addJsonObject {
+          put("role", "user")
+          putJsonArray("parts") {
+            imagePath?.let { path ->
+              val f = File(path)
+              if (f.exists() && f.length() > 0) add(encodeFilePart(path, "image/jpeg"))
+            }
+            val prompt =
+              if (!contextText.isNullOrBlank()) {
+                "--- NGỮ CẢNH ĐƯỢC GHIM ---\n${contextText.trim().take(40_000)}\n--- HẾT NGỮ CẢNH ---\n\nCâu hỏi: $message"
+              } else {
+                message.ifBlank { "Phân tích hình ảnh này giúp tôi." }
+              }
+            addJsonObject { put("text", prompt) }
+          }
+        }
+      }
+      val (reply, usedModel) =
+        callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = false, temperature = 0.35)
+      GeminiChatResponse(reply = reply, model = usedModel)
+    }
+
+  // ==================== 8. VOICE TRANSCRIPTION ====================
+  suspend fun transcribeVoice(
+    endpoint: GeminiEndpointConfig,
+    audioFilePath: String,
+    mimeType: String = "audio/mp4",
+  ): VoiceTranscribeResponse =
+    withContext(Dispatchers.IO) {
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          putJsonArray("parts") {
+            add(encodeFilePart(audioFilePath, mimeType))
+            addJsonObject {
+              put(
+                "text",
+                "Nghe đoạn ghi âm này và chép lại CHÍNH XÁC thành văn bản tiếng Việt (giữ nguyên từ tiếng Anh nếu có). Chỉ trả về đúng lời nói, không thêm lời giải thích.",
+              )
+            }
+          }
+        }
+      }
+      val (transcript, _) =
+        callGeminiWithFallback(
+          endpoint,
+          systemPrompt = "Bạn là bộ chuyển giọng nói thành văn bản chính xác.",
+          contents = contents,
+          expectJson = false,
+          temperature = 0.05,
+        )
+      VoiceTranscribeResponse(transcript = transcript.trim())
+    }
+
+  // ==================== 9. TÁI TẠO TÀI LIỆU THÀNH PDF VECTOR (HTML5 + CSS + BARCODE/QR) ====================
+  private fun encodeResizedJpegPart(filePath: String, maxEdge: Int = 1600, quality: Int = 85): JsonObject {
+    val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+    var bmp = BitmapFactory.decodeFile(filePath, opts) ?: error("Không đọc được ảnh: $filePath")
+    val exifDeg =
+      runCatching {
+          when (ExifInterface(filePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+          }
+        }
+        .getOrDefault(0f)
+    if (exifDeg != 0f) {
+      val m = Matrix().apply { postRotate(exifDeg) }
+      val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+      if (rot !== bmp) bmp.recycle()
+      bmp = rot
+    }
+    if (bmp.width > maxEdge || bmp.height > maxEdge) {
+      val scale = maxEdge.toFloat() / maxOf(bmp.width, bmp.height)
+      val scaled =
+        Bitmap.createScaledBitmap(
+          bmp,
+          (bmp.width * scale).roundToInt().coerceAtLeast(1),
+          (bmp.height * scale).roundToInt().coerceAtLeast(1),
+          true,
+        )
+      if (scaled !== bmp) bmp.recycle()
+      bmp = scaled
+    }
+    val baos = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+    bmp.recycle()
+    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+    return buildJsonObject {
+      putJsonObject("inlineData") {
+        put("mimeType", "image/jpeg")
+        put("data", b64)
+      }
+    }
+  }
+
+  private fun stripHtmlFence(raw: String): String {
+    var s = raw.trim()
+    val fenceRegex = Regex("^```(?:html|HTML)?\\s*\\n?")
+    s = s.replace(fenceRegex, "")
+    if (s.endsWith("```")) s = s.removeSuffix("```")
+    val docStart = s.indexOf("<!DOCTYPE", ignoreCase = true).takeIf { it >= 0 }
+      ?: s.indexOf("<html", ignoreCase = true).takeIf { it >= 0 }
+    if (docStart != null && docStart > 0) {
+      s = s.substring(docStart)
+    }
+    val docEnd = s.lastIndexOf("</html>", ignoreCase = true)
+    if (docEnd != -1) {
+      s = s.substring(0, docEnd + 7)
+    }
+    return s.trim()
+  }
+
+  suspend fun reconstructVectorDocument(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+    documentText: String? = null,
+    onStageChange: ((String) -> Unit)? = null,
+  ): VectorDocumentResult =
+    withContext(Dispatchers.IO) {
+      onStageChange?.invoke("Đang tối ưu ảnh (1600px) & đọc tài liệu...")
+
+      val systemPrompt =
+        """
+        Bạn là chuyên gia số hóa & tái tạo tài liệu in ấn thành mã HTML5/CSS vector siêu sắc nét.
+        Nhiệm vụ của bạn khi nhận ảnh chụp tài liệu (phiếu gửi hàng EMS, hóa đơn, biên lai, hợp đồng, bảng biểu...):
+
+        QUY TẮC BẮT BUỘC:
+        1. NHẬN DIỆN HƯỚNG GIẤY & KHUNG TRANG:
+           - Tự nhận diện tài liệu gốc là giấy NGANG (landscape) hay DỌC (portrait).
+           - Bắt buộc đặt thẻ `<meta name="scanai-orientation" content="landscape">` (nếu ngang) hoặc `<meta name="scanai-orientation" content="portrait">` (nếu dọc) trong `<head>`.
+           - Cấu hình `@page { size: A4 landscape; margin: 8mm; }` (hoặc `A4 portrait` khớp tỷ lệ tài liệu gốc).
+           - Nền trắng tuyệt đối (`background: #FFFFFF; color: #000000;`), sử dụng font: `font-family: 'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;`.
+        2. PHÂN CẤP TYPOGRAPHY & ĐƯỜNG KẺ CHUẨN PHIẾU IN (TUYỆT ĐỐI KHÔNG IN ĐẬM TRÀN LAN):
+           - **Khung bảng mảnh sắc nét:**
+             * Bảng chính: `table { width: 100%; border-collapse: collapse; table-layout: fixed; border: 1.2px solid #000; page-break-inside: avoid; break-inside: avoid; }`
+             * Ô bên trong: `td, th { box-sizing: border-box; border: 0.75px solid #222; padding: 5px 7px; vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; }`
+             * Khai báo rõ `width` theo `%` cho các cột (`<colgroup>`) tổng đúng 100%, không bao giờ tràn/đè cột.
+           - **Phân cấp độ đậm nhạt rõ ràng:**
+             * Tiêu đề chính (VD: "Đến: 793501..."): `font-size: 15px; font-weight: 700; color: #000;`
+             * Nhãn mục (VD: "1. Họ tên, địa chỉ người gửi:", "8. Tổng cước:", "9. Khối lượng:"): `font-size: 10.5px; font-weight: 600; color: #222;`
+             * Nội dung dữ liệu (Tên, địa chỉ, nội dung hàng hóa, ghi chú): `font-size: 11px; font-weight: 400; line-height: 1.35; color: #000;` (**chữ thường mảnh, KHÔNG in đậm tràn lan**).
+             * Số liệu quan trọng (Tiền cước, COD, khối lượng, đơn giá): dùng class `.num` với `text-align: right; font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 400;` — **CHỈ in đậm (`font-weight: 700`) con số tổng cước / tổng tiền quan trọng nhất**.
+             * Chữ ghi chú nhỏ / Footer / Hotline: `font-size: 9.5px; font-weight: 400; color: #333; line-height: 1.3;`
+           - **Header 1 hàng ngang gọn đẹp:** Logo/Tên dịch vụ (trái) + Mã vạch (giữa) + Ô SL/mã phụ (phải) đặt trong 1 hàng có `padding-top: 8px;` để không cắt đỉnh mã vạch.
+        3. CHÍNH XÁC 100% NỘI DUNG — TUYỆT ĐỐI KHÔNG BỊA SỐ LIỆU:
+           - Đọc đúng 100% tiếng Việt có dấu, con số, mã vận đơn, SĐT, địa chỉ, tiền COD, ngày giờ, trọng lượng, thuế VAT.
+           - Nếu vùng nào quá mờ không đọc chắc chắn được, PHẢI điền `[Kiểm tra lại]` (không tự bịa).
+           - Ô chữ ký tay / dấu mộc để trống gọn gàng kèm nhãn in (vd: "Chữ ký người gửi", "Dấu bưu cục").
+        4. MÃ VẠCH (BARCODE) & MÃ QR — KHÔNG TỰ VẼ SVG & KHÔNG LẶP MÃ:
+           - TUYỆT ĐỐI KHÔNG tự vẽ đường nét SVG hay ảnh cho mã vạch hoặc mã QR.
+           - Xuất ĐÚNG thẻ placeholder chuẩn:
+             * Mã vạch: `<svg class="ai-barcode" data-value="MÃ_VẬN_ĐƠN_CHÍNH_XÁC"></svg>`
+             * Mã QR: `<div class="ai-qrcode" data-value="NỘI_DUNG_QR_HOẶC_MÃ_VẬN_ĐƠN"></div>`
+           - QUAN TRỌNG: Thư viện JsBarcode đã tự in dòng chữ mã vận đơn ngay bên dưới mã vạch — TUYỆT ĐỐI KHÔNG viết thêm dòng text lặp lại mã vận đơn phía dưới thẻ `<svg class="ai-barcode">`.
+           - Ô chứa mã QR để vừa vặn (`width: 84px; text-align: center; vertical-align: middle;`).
+        5. ĐẦU RA:
+           - CHỈ trả về DUY NHẤT 1 tài liệu HTML5 + CSS hoàn chỉnh (`<!DOCTYPE html>...</html>`), KHÔNG thêm bất kỳ lời giải thích nào bên ngoài mã HTML.
+        """.trimIndent()
+
+      val parts = buildJsonArray {
+        imagePaths.forEach { path ->
+          val f = File(path)
+          if (f.exists() && f.length() > 0) {
+            add(encodeResizedJpegPart(path, maxEdge = 1600, quality = 85))
+          }
+        }
+        if (!documentText.isNullOrBlank()) {
+          addJsonObject {
+            put("text", "--- NỘI DUNG VĂN BẢN ---\n${documentText.trim().take(60_000)}\n--- HẾT ---")
+          }
+        }
+        addJsonObject {
+          put(
+            "text",
+            "Hãy tái tạo toàn bộ tài liệu này thành 1 file HTML5 + CSS nền trắng tinh chuẩn in PDF vector, giữ đúng bố cục bảng biểu, chính xác 100% chữ tiếng Việt & con số, dùng placeholder .ai-barcode và .ai-qrcode cho mã vạch/QR.",
+          )
+        }
+      }
+
+      onStageChange?.invoke("Gemini AI đang dựng lại bảng biểu & bố cục...")
+      val contents = buildJsonArray {
+        addJsonObject {
+          put("role", "user")
+          put("parts", parts)
+        }
+      }
+
+      val (rawResponse, usedModel) =
+        callGeminiWithFallback(
+          endpoint = endpoint,
+          systemPrompt = systemPrompt,
+          contents = contents,
+          expectJson = false,
+          temperature = 0.1,
+        )
+
+      onStageChange?.invoke("Đang tạo mã vạch/QR chuẩn & hoàn tất...")
+      val cleanHtml = stripHtmlFence(rawResponse)
+      val isLandscape =
+        cleanHtml.contains("content=\"landscape\"", ignoreCase = true) ||
+          cleanHtml.contains("content='landscape'", ignoreCase = true) ||
+          cleanHtml.contains("A4 landscape", ignoreCase = true) ||
+          cleanHtml.contains("A5 landscape", ignoreCase = true)
+
+      VectorDocumentResult(
+        rawHtml = cleanHtml,
+        isLandscape = isLandscape,
+        modelUsed = usedModel,
+      )
+    }
+}

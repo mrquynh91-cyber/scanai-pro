@@ -1,0 +1,25 @@
+# Secrets, keystores, and local config (NEVER commit!)
+*.jks
+*.keystore
+*keystore-github-secrets*
+*.env
+.env.*
+!.env.example
+local.properties
+android/local.properties
+google-services.json
+
+# Android build outputs & caches
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+*.apk
+*.aab
+
+# Node / Backend / Wrangler
+node_modules/
+backend/dist/
+cloudflare-worker/.wrangler/
+.dev.vars

@@ -1,0 +1,1324 @@
+package com.scanai.app.ui.main
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.scanai.app.BuildConfig
+import com.scanai.app.data.local.ChatHistoryStore
+import com.scanai.app.data.model.AiAnalysisResult
+import com.scanai.app.data.model.AiWorkspaceMode
+import com.scanai.app.data.model.AppBottomTab
+import com.scanai.app.data.model.BilingualTranslationResult
+import com.scanai.app.data.model.BusinessCardResult
+import com.scanai.app.data.model.ChatContextPin
+import com.scanai.app.data.model.ChatMessage
+import com.scanai.app.data.model.ContractReviewResult
+import com.scanai.app.data.model.EmailAudience
+import com.scanai.app.data.model.EmailDraftResult
+import com.scanai.app.data.model.ExportFormat
+import com.scanai.app.data.model.ImportedTextDocument
+import com.scanai.app.data.model.MeetingAnalysisResult
+import com.scanai.app.data.model.SavedChatSession
+import com.scanai.app.data.model.ScanFilterMode
+import com.scanai.app.data.model.ScannedPage
+import com.scanai.app.data.model.TranslationDirection
+import com.scanai.app.data.model.VectorDocumentResult
+import com.scanai.app.data.remote.BackendConfigStore
+import com.scanai.app.data.remote.GeminiEndpointConfig
+import com.scanai.app.data.remote.ScanAiApiClient
+import com.scanai.app.export.DocumentExporter
+import com.scanai.app.export.PdfCompressionLevel
+import com.scanai.app.export.PdfToolOutcome
+import com.scanai.app.export.PdfToolkit
+import com.scanai.app.meeting.MeetingAudioRecorder
+import com.scanai.app.ota.OtaReleaseInfo
+import com.scanai.app.ota.OtaUpdateState
+import com.scanai.app.ota.OtaUpdater
+import com.scanai.app.scanner.DocumentImportHelper
+import com.scanai.app.scanner.ImageProcessor
+import com.scanai.app.scanner.ImportedDocument
+import com.scanai.app.scanner.LichAmDocScannerEngine
+import com.scanai.app.scanner.NormPoint
+import com.scanai.app.util.DeviceActionHelper
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class ScanAiUiState(
+  val currentTab: AppBottomTab = AppBottomTab.SCAN,
+
+  // Tab 1: Scan AI (Main) + Contract / Translate add-ons
+  val pages: List<ScannedPage> = emptyList(),
+  val importedTextDoc: ImportedTextDocument? = null,
+  val selectedPageIndex: Int = 0,
+  val activeMode: AiWorkspaceMode = AiWorkspaceMode.AUDIT,
+  val translationDirection: TranslationDirection = TranslationDirection.AUTO,
+  val isProcessingImage: Boolean = false,
+  val isAnalyzingAi: Boolean = false,
+  val isExporting: Boolean = false,
+  val aiResult: AiAnalysisResult? = null,
+  val vectorResult: VectorDocumentResult? = null,
+  val vectorProgressStage: String? = null,
+  val vectorErrorMessage: String? = null,
+  val contractResult: ContractReviewResult? = null,
+  val translationResult: BilingualTranslationResult? = null,
+  val useCorrectedText: Boolean = true,
+  val editableText: String = "",
+  val editableTranslationText: String = "",
+
+  // Tab 2: Gemini AI Chat (like Hiểu Đơn)
+  val chatMessages: List<ChatMessage> = emptyList(),
+  val savedChatSessions: List<SavedChatSession> = emptyList(),
+  val chatContextPin: ChatContextPin = ChatContextPin.AUTO_NONE,
+  val isChatReplying: Boolean = false,
+  val geminiModelName: String = ScanAiApiClient.DEFAULT_MODEL,
+
+  // Tab 3: Meeting Recorder & Mind Map AI
+  val isRecordingMeeting: Boolean = false,
+  val recordingSeconds: Int = 0,
+  val recordedAudioPath: String? = null,
+  val recordedAudioMime: String = "audio/mp4",
+  val meetingNotesInput: String = "",
+  val isAnalyzingMeeting: Boolean = false,
+  val meetingResult: MeetingAnalysisResult? = null,
+
+  // Tab 3: Business Card Scanner -> Save to Contacts
+  val businessCardImagePath: String? = null,
+  val isScanningCard: Boolean = false,
+  val businessCardResult: BusinessCardResult? = null,
+
+  // Tab 4: PDF Toolkit (Merge / Split / Compress) & 1-Tap Quick Email
+  val isRunningPdfTool: Boolean = false,
+  val splitPdfUri: Uri? = null,
+  val splitPdfName: String = "",
+  val splitPdfTotalPages: Int = 0,
+  val splitPageRange: String = "1-2",
+  val compressLevel: PdfCompressionLevel = PdfCompressionLevel.ZALO_LITE,
+  val lastPdfToolOutcome: PdfToolOutcome? = null,
+
+  val emailAudience: EmailAudience = EmailAudience.BOSS,
+  val emailSourceContent: String = "",
+  val emailExtraInstruction: String = "",
+  val isDraftingEmail: Boolean = false,
+  val emailDraft: EmailDraftResult? = null,
+
+  // Global Config, OTA & Feedback
+  val backendUrl: String = "",
+  val appToken: String = "",
+  val personalApiKey: String = "",
+  val isCheckingProxyHealth: Boolean = false,
+  val proxyHealthResult: String? = null,
+  val otaSource: String = BuildConfig.GITHUB_OTA_REPO,
+  val otaToken: String = BuildConfig.GITHUB_OTA_TOKEN,
+  val autoCheckOta: Boolean = true,
+  val otaState: OtaUpdateState = OtaUpdateState.Idle,
+  val showOtaStartupPrompt: Boolean = false,
+  val statusMessage: String? = null,
+  val errorMessage: String? = null,
+  val lastExportedFile: File? = null,
+) {
+  val endpointConfig: GeminiEndpointConfig
+    get() =
+      GeminiEndpointConfig(
+        proxyUrl = backendUrl,
+        proxyToken = appToken,
+        personalApiKey = personalApiKey,
+        preferredModel = geminiModelName,
+      )
+  val hasAnyDocument: Boolean
+    get() = pages.isNotEmpty() || importedTextDoc != null
+
+  val hasResultForActiveMode: Boolean
+    get() =
+      when (activeMode) {
+        AiWorkspaceMode.AUDIT -> aiResult != null
+        AiWorkspaceMode.VECTOR_PDF -> vectorResult != null
+        AiWorkspaceMode.CONTRACT -> contractResult != null
+        AiWorkspaceMode.TRANSLATE -> translationResult != null
+      }
+}
+
+class ScanAiViewModel(application: Application) : AndroidViewModel(application) {
+  private val configStore = BackendConfigStore(application)
+  private val chatHistoryStore = ChatHistoryStore(application)
+  private val audioRecorder = MeetingAudioRecorder(application)
+  private val otaUpdater = OtaUpdater(application)
+  private var recordingTimerJob: Job? = null
+
+  private val _uiState =
+    MutableStateFlow(
+      ScanAiUiState(
+        backendUrl = configStore.baseUrl,
+        appToken = configStore.appToken,
+        personalApiKey = configStore.personalApiKey,
+        geminiModelName = configStore.selectedModel,
+        otaSource = configStore.otaSource,
+        otaToken = configStore.otaToken,
+        autoCheckOta = configStore.autoCheckOta,
+        savedChatSessions = chatHistoryStore.loadSessions(),
+      )
+    )
+  val uiState: StateFlow<ScanAiUiState> = _uiState.asStateFlow()
+
+  init {
+    viewModelScope.launch {
+      otaUpdater.state.collect { st ->
+        _uiState.update { it.copy(otaState = st) }
+      }
+    }
+    if (configStore.autoCheckOta && configStore.otaSource.isNotBlank()) {
+      viewModelScope.launch {
+        val result =
+          otaUpdater.checkForUpdate(
+            source = configStore.otaSource,
+            currentVersion = BuildConfig.VERSION_NAME,
+            githubToken = configStore.otaToken,
+            silentOnError = true,
+          )
+        if (result.getOrNull() is OtaUpdateState.UpdateAvailable) {
+          _uiState.update { it.copy(showOtaStartupPrompt = true) }
+        }
+      }
+    }
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    recordingTimerJob?.cancel()
+    audioRecorder.release()
+  }
+
+  fun selectTab(tab: AppBottomTab) {
+    _uiState.update { it.copy(currentTab = tab) }
+  }
+
+  fun updateBackendConfig(
+    selectedModel: String,
+    url: String,
+    token: String,
+    personalKey: String = "",
+  ) {
+    configStore.selectedModel = selectedModel
+    configStore.baseUrl = url
+    configStore.appToken = token
+    configStore.personalApiKey = personalKey
+    _uiState.update {
+      it.copy(
+        geminiModelName = configStore.selectedModel,
+        backendUrl = configStore.baseUrl,
+        appToken = configStore.appToken,
+        personalApiKey = configStore.personalApiKey,
+        proxyHealthResult = null,
+        statusMessage = "Đã lưu cấu hình Gemini (${configStore.selectedModel}).",
+      )
+    }
+  }
+
+  fun checkCloudflareProxyHealth(url: String) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isCheckingProxyHealth = true, proxyHealthResult = null) }
+      try {
+        val msg = ScanAiApiClient.checkProxyHealth(url)
+        _uiState.update { it.copy(isCheckingProxyHealth = false, proxyHealthResult = msg) }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(
+            isCheckingProxyHealth = false,
+            proxyHealthResult = "Lỗi kết nối: ${e.message}",
+          )
+        }
+      }
+    }
+  }
+
+  fun clearMessages() {
+    _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
+  }
+
+  // ==================== TAB 1: SCAN AI / CONTRACT / TRANSLATE ====================
+  fun selectMode(mode: AiWorkspaceMode) {
+    _uiState.update { it.copy(activeMode = mode) }
+  }
+
+  fun selectTranslationDirection(direction: TranslationDirection) {
+    _uiState.update { it.copy(translationDirection = direction) }
+  }
+
+  fun clearImportedTextDocument() {
+    _uiState.update {
+      it.copy(
+        importedTextDoc = null,
+        aiResult = null,
+        vectorResult = null,
+        vectorErrorMessage = null,
+        contractResult = null,
+        translationResult = null,
+      )
+    }
+  }
+
+  fun importPdfOrWordUri(uri: Uri) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
+      try {
+        when (val imported = DocumentImportHelper.importDocument(ctx, uri)) {
+          is ImportedDocument.PdfPages -> {
+            val newPages =
+              imported.imagePaths.map { path ->
+                ScannedPage(
+                  id = UUID.randomUUID().toString(),
+                  originalPath = path,
+                  processedPath = path,
+                  filterMode = ScanFilterMode.ORIGINAL,
+                  rotationDegrees = 0,
+                )
+              }
+            val note =
+              if (imported.totalPdfPages > newPages.size) {
+                "Đã mở ${imported.fileName} (${newPages.size}/${imported.totalPdfPages} trang đầu)."
+              } else {
+                "Đã mở ${imported.fileName} (${newPages.size} trang PDF)."
+              }
+            _uiState.update { state ->
+              state.copy(
+                pages = newPages,
+                importedTextDoc = null,
+                selectedPageIndex = 0,
+                isProcessingImage = false,
+                aiResult = null,
+                vectorResult = null,
+                vectorErrorMessage = null,
+                contractResult = null,
+                translationResult = null,
+                statusMessage = note,
+              )
+            }
+          }
+          is ImportedDocument.WordText -> {
+            _uiState.update { state ->
+              state.copy(
+                pages = emptyList(),
+                importedTextDoc = ImportedTextDocument(imported.fileName, imported.extractedText),
+                selectedPageIndex = 0,
+                isProcessingImage = false,
+                aiResult = null,
+                vectorResult = null,
+                vectorErrorMessage = null,
+                contractResult = null,
+                translationResult = null,
+                statusMessage = "Đã mở file ${imported.fileName} (${imported.extractedText.length} ký tự).",
+              )
+            }
+          }
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isProcessingImage = false, errorMessage = e.message ?: "Không thể mở tài liệu")
+        }
+      }
+    }
+  }
+
+  fun addScannedUris(uris: List<Uri>, defaultFilter: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED) {
+    if (uris.isEmpty()) return
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
+      try {
+        val newPages =
+          uris.map { uri ->
+            val orig = ImageProcessor.saveUriToCache(ctx, uri)
+            val res =
+              ImageProcessor.autoDetectAndProcessPage(
+                context = ctx,
+                originalPath = orig,
+                filterMode = defaultFilter,
+                dewarpEnabled = true,
+                removeShadowEnabled = true,
+                sharpenTextEnabled = true,
+              )
+            ScannedPage(
+              id = UUID.randomUUID().toString(),
+              originalPath = orig,
+              processedPath = res.processedPath,
+              corners = res.detectedCorners,
+              filterMode = defaultFilter,
+              rotationDegrees = 0,
+              dewarpEnabled = true,
+              removeShadowEnabled = true,
+              sharpenTextEnabled = true,
+              straightenSummary = res.straightenSummary,
+            )
+          }
+        _uiState.update { state ->
+          val combined = state.pages + newPages
+          state.copy(
+            pages = combined,
+            importedTextDoc = null,
+            selectedPageIndex = if (state.pages.isEmpty()) 0 else state.pages.size,
+            isProcessingImage = false,
+            aiResult = null,
+            vectorResult = null,
+            vectorErrorMessage = null,
+            contractResult = null,
+            translationResult = null,
+            statusMessage = "Đã thêm ${newPages.size} trang scan.",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isProcessingImage = false, errorMessage = e.message ?: "Lỗi xử lý ảnh")
+        }
+      }
+    }
+  }
+
+  fun selectPage(index: Int) {
+    _uiState.update { state ->
+      if (index in state.pages.indices) state.copy(selectedPageIndex = index) else state
+    }
+  }
+
+  fun removeCurrentPage() {
+    _uiState.update { state ->
+      if (state.pages.isEmpty()) return@update state
+      val mutable = state.pages.toMutableList()
+      mutable.removeAt(state.selectedPageIndex)
+      val nextIdx =
+        when {
+          mutable.isEmpty() -> 0
+          state.selectedPageIndex >= mutable.size -> mutable.lastIndex
+          else -> state.selectedPageIndex
+        }
+      state.copy(
+        pages = mutable,
+        selectedPageIndex = nextIdx,
+        aiResult = null,
+        vectorResult = null,
+        vectorErrorMessage = null,
+        contractResult = null,
+        translationResult = null,
+      )
+    }
+  }
+
+  fun applyFilterToCurrentPage(mode: ScanFilterMode) {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(
+      page.copy(
+        filterMode = mode,
+        removeShadowEnabled = if (mode == ScanFilterMode.ORIGINAL) false else page.removeShadowEnabled,
+      )
+    )
+  }
+
+  fun rotateCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(page.copy(rotationDegrees = (page.rotationDegrees + 90) % 360))
+  }
+
+  fun toggleDewarpCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(page.copy(dewarpEnabled = !page.dewarpEnabled))
+  }
+
+  fun toggleRemoveShadowCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(page.copy(removeShadowEnabled = !page.removeShadowEnabled))
+  }
+
+  fun toggleSharpenCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(page.copy(sharpenTextEnabled = !page.sharpenTextEnabled))
+  }
+
+  fun updateCurrentPageCorners(newCorners: List<NormPoint>) {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    if (newCorners.size != 4) return
+    reprocessCurrentPage(page.copy(corners = newCorners))
+  }
+
+  fun updateManualStraighten(manualDeg: Float, manualArch: Float, manualTiltTop: Float) {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(
+      page.copy(
+        manualDeg = manualDeg,
+        manualArch = manualArch,
+        manualTiltTop = manualTiltTop,
+      )
+    )
+  }
+
+  private fun reprocessCurrentPage(targetPage: ScannedPage) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
+      try {
+        val res =
+          ImageProcessor.processPage(
+            context = ctx,
+            originalPath = targetPage.originalPath,
+            corners = targetPage.corners,
+            filterMode = targetPage.filterMode,
+            rotationDegrees = targetPage.rotationDegrees,
+            dewarpEnabled = targetPage.dewarpEnabled,
+            removeShadowEnabled = targetPage.removeShadowEnabled,
+            sharpenTextEnabled = targetPage.sharpenTextEnabled,
+            manualDeg = targetPage.manualDeg,
+            manualArch = targetPage.manualArch,
+            manualTiltTop = targetPage.manualTiltTop,
+          )
+        _uiState.update { s ->
+          val updated =
+            s.pages.mapIndexed { idx, p ->
+              if (idx == s.selectedPageIndex) {
+                targetPage.copy(
+                  processedPath = res.processedPath,
+                  straightenSummary = res.straightenSummary,
+                )
+              } else p
+            }
+          s.copy(pages = updated, isProcessingImage = false)
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isProcessingImage = false, errorMessage = e.message ?: "Lỗi xử lý ảnh")
+        }
+      }
+    }
+  }
+
+  fun runActiveAiAction() {
+    val state = _uiState.value
+    if (!state.hasAnyDocument) {
+      _uiState.update {
+        it.copy(errorMessage = "Vui lòng chụp ảnh scan hoặc mở file PDF / Word trước.")
+      }
+      return
+    }
+    val imagePaths = state.pages.map { it.processedPath }
+    val docText = state.importedTextDoc?.content
+
+    viewModelScope.launch {
+      _uiState.update { it.copy(isAnalyzingAi = true, errorMessage = null, statusMessage = null) }
+      try {
+        when (state.activeMode) {
+          AiWorkspaceMode.AUDIT -> {
+            val result =
+              ScanAiApiClient.analyzePages(
+                endpoint = state.endpointConfig,
+                imagePaths = imagePaths,
+                documentText = docText,
+              )
+            _uiState.update {
+              it.copy(
+                isAnalyzingAi = false,
+                aiResult = result,
+                useCorrectedText = true,
+                editableText = result.correctedText.ifBlank { result.extractedText },
+                statusMessage = "Gemini AI đã đọc & kiểm toán lỗi xong!",
+              )
+            }
+          }
+          AiWorkspaceMode.VECTOR_PDF -> {
+            _uiState.update {
+              it.copy(
+                vectorErrorMessage = null,
+                vectorProgressStage = "Đang đọc tài liệu...",
+              )
+            }
+            val vectorDoc =
+              ScanAiApiClient.reconstructVectorDocument(
+                endpoint = state.endpointConfig,
+                imagePaths = imagePaths,
+                documentText = docText,
+                onStageChange = { stage ->
+                  _uiState.update { it.copy(vectorProgressStage = stage) }
+                },
+              )
+            _uiState.update {
+              it.copy(
+                isAnalyzingAi = false,
+                vectorResult = vectorDoc,
+                vectorProgressStage = null,
+                vectorErrorMessage = null,
+                statusMessage = "Đã tái tạo tài liệu PDF Vector sắc nét! Bạn có thể bấm 'Sửa chữ nhanh' trước khi lưu.",
+              )
+            }
+          }
+          AiWorkspaceMode.CONTRACT -> {
+            val review =
+              ScanAiApiClient.reviewContract(
+                endpoint = state.endpointConfig,
+                imagePaths = imagePaths,
+                documentText = docText,
+              )
+            _uiState.update {
+              it.copy(
+                isAnalyzingAi = false,
+                contractResult = review,
+                statusMessage = "Đã soi xong hợp đồng — Phát hiện ${review.riskAlerts.size} lưu ý/rủi ro.",
+              )
+            }
+          }
+          AiWorkspaceMode.TRANSLATE -> {
+            val translation =
+              ScanAiApiClient.translateBilingual(
+                endpoint = state.endpointConfig,
+                imagePaths = imagePaths,
+                documentText = docText,
+                direction = state.translationDirection,
+              )
+            _uiState.update {
+              it.copy(
+                isAnalyzingAi = false,
+                translationResult = translation,
+                editableTranslationText = translation.fullTranslatedText,
+                statusMessage = "Đã dịch song ngữ ${translation.detectedSourceLanguage} → ${translation.targetLanguage}!",
+              )
+            }
+          }
+        }
+      } catch (e: Exception) {
+        val err = e.message ?: "Lỗi kết nối mạng hoặc quá thời gian phản hồi (timeout)."
+        _uiState.update {
+          it.copy(
+            isAnalyzingAi = false,
+            vectorProgressStage = null,
+            vectorErrorMessage = if (state.activeMode == AiWorkspaceMode.VECTOR_PDF) err else it.vectorErrorMessage,
+            errorMessage = "Lỗi kết nối Gemini Server: $err",
+          )
+        }
+      }
+    }
+  }
+
+  fun toggleCorrectedText(useCorrected: Boolean) {
+    val result = _uiState.value.aiResult ?: return
+    _uiState.update {
+      it.copy(
+        useCorrectedText = useCorrected,
+        editableText =
+          if (useCorrected) result.correctedText.ifBlank { result.extractedText }
+          else result.extractedText,
+      )
+    }
+  }
+
+  fun updateEditableText(newText: String) {
+    _uiState.update { it.copy(editableText = newText) }
+  }
+
+  fun updateEditableTranslationText(newText: String) {
+    _uiState.update { it.copy(editableTranslationText = newText) }
+  }
+
+  fun exportDocument(format: ExportFormat) {
+    val state = _uiState.value
+    if (format == ExportFormat.PDF && !state.hasAnyDocument) {
+      _uiState.update { it.copy(errorMessage = "Chưa có tài liệu nào để xuất PDF.") }
+      return
+    }
+    if (format != ExportFormat.PDF && !state.hasResultForActiveMode) {
+      _uiState.update {
+        it.copy(
+          errorMessage = "Hãy chạy Gemini AI ở mục '${state.activeMode.labelVi}' trước khi xuất ${format.label}."
+        )
+      }
+      return
+    }
+
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+      try {
+        val effectiveAiResult =
+          state.aiResult?.let { res ->
+            if (state.useCorrectedText) res.copy(correctedText = state.editableText)
+            else res.copy(extractedText = state.editableText)
+          }
+        val effectiveTranslation =
+          state.translationResult?.copy(fullTranslatedText = state.editableTranslationText)
+
+        val file =
+          DocumentExporter.export(
+            context = ctx,
+            format = format,
+            mode = state.activeMode,
+            pages = state.pages,
+            aiResult = effectiveAiResult,
+            contractResult = state.contractResult,
+            translationResult = effectiveTranslation,
+            useCorrectedText = state.useCorrectedText,
+          )
+        _uiState.update {
+          it.copy(
+            isExporting = false,
+            lastExportedFile = file,
+            statusMessage = "Đã xuất thành công: ${file.name}",
+          )
+        }
+        DocumentExporter.shareOrOpenFile(ctx, file, format.mimeType)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isExporting = false, errorMessage = "Lỗi xuất file: ${e.message}")
+        }
+      }
+    }
+  }
+
+  // ==================== TAB 2: MEETING RECORDER & MIND MAP ====================
+  fun startMeetingRecording() {
+    try {
+      audioRecorder.startRecording()
+      recordingTimerJob?.cancel()
+      _uiState.update {
+        it.copy(
+          isRecordingMeeting = true,
+          recordingSeconds = 0,
+          recordedAudioPath = null,
+          statusMessage = "Đang ghi âm cuộc họp...",
+        )
+      }
+      recordingTimerJob =
+        viewModelScope.launch {
+          while (true) {
+            delay(1000L)
+            _uiState.update { it.copy(recordingSeconds = it.recordingSeconds + 1) }
+          }
+        }
+    } catch (e: Exception) {
+      _uiState.update {
+        it.copy(isRecordingMeeting = false, errorMessage = "Không thể bắt đầu ghi âm: ${e.message}")
+      }
+    }
+  }
+
+  fun stopMeetingRecording() {
+    recordingTimerJob?.cancel()
+    val file = audioRecorder.stopRecording()
+    _uiState.update {
+      it.copy(
+        isRecordingMeeting = false,
+        recordedAudioPath = file?.absolutePath,
+        recordedAudioMime = "audio/mp4",
+        statusMessage =
+          if (file != null) "Đã lưu bản ghi (${PdfToolkit.formatSize(file.length())}). Bấm 'Phân tích Cuộc họp AI'."
+          else "Không thu được âm thanh.",
+      )
+    }
+  }
+
+  fun importMeetingAudioUri(uri: Uri) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      try {
+        val mime = ctx.contentResolver.getType(uri) ?: "audio/mp4"
+        val outFile =
+          withContext(Dispatchers.IO) {
+            val dir = File(ctx.cacheDir, "meetings").apply { mkdirs() }
+            val f = File(dir, "imported_${UUID.randomUUID()}.m4a")
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+              FileOutputStream(f).use { output -> input.copyTo(output) }
+            } ?: error("Không thể đọc file âm thanh.")
+            f
+          }
+        _uiState.update {
+          it.copy(
+            recordedAudioPath = outFile.absolutePath,
+            recordedAudioMime = mime,
+            statusMessage = "Đã nạp file ghi âm (${PdfToolkit.formatSize(outFile.length())}).",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(errorMessage = "Lỗi mở file âm thanh: ${e.message}") }
+      }
+    }
+  }
+
+  fun updateMeetingNotesInput(text: String) {
+    _uiState.update { it.copy(meetingNotesInput = text) }
+  }
+
+  fun analyzeMeetingWithAi() {
+    val state = _uiState.value
+    if (state.recordedAudioPath == null && state.meetingNotesInput.isBlank()) {
+      _uiState.update {
+        it.copy(errorMessage = "Hãy ghi âm cuộc họp, chọn file âm thanh hoặc nhập ghi chú trước.")
+      }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(isAnalyzingMeeting = true, errorMessage = null) }
+      try {
+        val result =
+          ScanAiApiClient.analyzeMeeting(
+            endpoint = state.endpointConfig,
+            audioFilePath = state.recordedAudioPath,
+            audioMimeType = state.recordedAudioMime,
+            notesText = state.meetingNotesInput,
+          )
+        _uiState.update {
+          it.copy(
+            isAnalyzingMeeting = false,
+            meetingResult = result,
+            statusMessage = "AI đã chuyển cuộc họp thành văn bản & sơ đồ cấu trúc!",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isAnalyzingMeeting = false, errorMessage = "Lỗi phân tích cuộc họp: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun exportMeetingDocument(format: ExportFormat) {
+    val meeting = _uiState.value.meetingResult ?: return
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+      try {
+        val file = DocumentExporter.exportMeeting(ctx, format, meeting)
+        _uiState.update {
+          it.copy(isExporting = false, statusMessage = "Đã xuất biên bản họp: ${file.name}")
+        }
+        DocumentExporter.shareOrOpenFile(ctx, file, format.mimeType)
+      } catch (e: Exception) {
+        _uiState.update { it.copy(isExporting = false, errorMessage = "Lỗi xuất biên bản: ${e.message}") }
+      }
+    }
+  }
+
+  // ==================== TAB 3: BUSINESS CARD -> CONTACTS ====================
+  fun scanBusinessCardUri(uri: Uri) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isScanningCard = true, errorMessage = null) }
+      try {
+        val orig = ImageProcessor.saveUriToCache(ctx, uri)
+        val res = ImageProcessor.autoDetectAndProcessPage(ctx, orig, ScanFilterMode.COLOR_ENHANCED)
+        _uiState.update { it.copy(businessCardImagePath = res.processedPath) }
+        val card =
+          ScanAiApiClient.extractBusinessCard(
+            endpoint = _uiState.value.endpointConfig,
+            imagePaths = listOf(res.processedPath),
+          )
+        _uiState.update {
+          it.copy(
+            isScanningCard = false,
+            businessCardResult = card,
+            statusMessage = "AI đã đọc xong danh thiếp! Kiểm tra và bấm lưu vào Danh bạ.",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isScanningCard = false, errorMessage = "Lỗi đọc danh thiếp: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun updateBusinessCard(updated: BusinessCardResult) {
+    _uiState.update { it.copy(businessCardResult = updated) }
+  }
+
+  fun saveBusinessCardToContacts() {
+    val card = _uiState.value.businessCardResult ?: return
+    try {
+      DeviceActionHelper.openInsertContact(getApplication(), card)
+    } catch (e: Exception) {
+      _uiState.update { it.copy(errorMessage = "Không thể mở ứng dụng Danh bạ: ${e.message}") }
+    }
+  }
+
+  // ==================== TAB 4: PDF TOOLS & 1-TAP QUICK EMAIL ====================
+  fun mergeSelectedPdfs(uris: List<Uri>) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRunningPdfTool = true, errorMessage = null) }
+      try {
+        val outcome = PdfToolkit.mergePdfs(ctx, uris)
+        _uiState.update {
+          it.copy(
+            isRunningPdfTool = false,
+            lastPdfToolOutcome = outcome,
+            statusMessage = outcome.summary,
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(isRunningPdfTool = false, errorMessage = e.message ?: "Lỗi ghép PDF") }
+      }
+    }
+  }
+
+  fun selectPdfForSplit(uri: Uri) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      try {
+        val (name, count) =
+          withContext(Dispatchers.IO) {
+            PdfToolkit.getUriDisplayName(ctx, uri) to PdfToolkit.getPdfPageCount(ctx, uri)
+          }
+        _uiState.update {
+          it.copy(
+            splitPdfUri = uri,
+            splitPdfName = name,
+            splitPdfTotalPages = count,
+            splitPageRange = if (count >= 2) "1-2" else "1",
+            statusMessage = "Đã chọn $name ($count trang). Nhập khoảng trang cần tách.",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(errorMessage = "Không đọc được file PDF: ${e.message}") }
+      }
+    }
+  }
+
+  fun updateSplitPageRange(range: String) {
+    _uiState.update { it.copy(splitPageRange = range) }
+  }
+
+  fun executeSplitPdf() {
+    val state = _uiState.value
+    val uri = state.splitPdfUri ?: run {
+      _uiState.update { it.copy(errorMessage = "Hãy chọn file PDF cần tách trước.") }
+      return
+    }
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRunningPdfTool = true, errorMessage = null) }
+      try {
+        val outcome = PdfToolkit.splitPdf(ctx, uri, state.splitPageRange)
+        _uiState.update {
+          it.copy(
+            isRunningPdfTool = false,
+            lastPdfToolOutcome = outcome,
+            statusMessage = outcome.summary,
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(isRunningPdfTool = false, errorMessage = e.message ?: "Lỗi tách PDF") }
+      }
+    }
+  }
+
+  fun selectCompressLevel(level: PdfCompressionLevel) {
+    _uiState.update { it.copy(compressLevel = level) }
+  }
+
+  fun compressSelectedPdf(uri: Uri) {
+    val ctx = getApplication<Application>()
+    val level = _uiState.value.compressLevel
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRunningPdfTool = true, errorMessage = null) }
+      try {
+        val outcome = PdfToolkit.compressPdf(ctx, uri, level)
+        _uiState.update {
+          it.copy(
+            isRunningPdfTool = false,
+            lastPdfToolOutcome = outcome,
+            statusMessage = outcome.summary,
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(isRunningPdfTool = false, errorMessage = e.message ?: "Lỗi nén PDF") }
+      }
+    }
+  }
+
+  fun shareLastPdfOutcome() {
+    val file = _uiState.value.lastPdfToolOutcome?.outputFile ?: return
+    DocumentExporter.shareOrOpenFile(getApplication(), file, ExportFormat.PDF.mimeType)
+  }
+
+  // ---- 1-Tap Quick Email ----
+  fun selectEmailAudience(audience: EmailAudience) {
+    _uiState.update { it.copy(emailAudience = audience) }
+  }
+
+  fun updateEmailSourceContent(content: String) {
+    _uiState.update { it.copy(emailSourceContent = content) }
+  }
+
+  fun updateEmailExtraInstruction(extra: String) {
+    _uiState.update { it.copy(emailExtraInstruction = extra) }
+  }
+
+  fun updateDraftSubject(subject: String) {
+    _uiState.update { s -> s.copy(emailDraft = s.emailDraft?.copy(subject = subject)) }
+  }
+
+  fun updateDraftBody(body: String) {
+    _uiState.update { s -> s.copy(emailDraft = s.emailDraft?.copy(body = body)) }
+  }
+
+  /**
+   * 1-tap jump from Scan AI / Contract / Translate / Meeting directly into Quick Email composer and draft immediately.
+   */
+  fun jumpToQuickEmailFromCurrentContext(sourceText: String, audience: EmailAudience = _uiState.value.emailAudience) {
+    _uiState.update {
+      it.copy(
+        currentTab = AppBottomTab.TOOLS,
+        emailSourceContent = sourceText,
+        emailAudience = audience,
+      )
+    }
+    draftQuickEmailWithAi(sourceOverride = sourceText, audienceOverride = audience)
+  }
+
+  fun fillEmailSourceFromLatestWork() {
+    val s = _uiState.value
+    val autoText =
+      when {
+        s.meetingResult != null -> buildString {
+          appendLine("Biên bản cuộc họp: ${s.meetingResult.meetingTitle}")
+          appendLine("Tóm tắt: ${s.meetingResult.summary}")
+          if (s.meetingResult.keyDecisions.isNotEmpty()) {
+            appendLine("Quyết định chính:\n- ${s.meetingResult.keyDecisions.joinToString("\n- ")}")
+          }
+          if (s.meetingResult.actionItems.isNotEmpty()) {
+            appendLine(
+              "Đầu việc:\n" +
+                s.meetingResult.actionItems.joinToString("\n") {
+                  "- ${it.task} (Phụ trách: ${it.owner}, Hạn: ${it.deadline})"
+                }
+            )
+          }
+        }
+        s.contractResult != null -> buildString {
+          appendLine("Hợp đồng: ${s.contractResult.contractTitle} (Rủi ro: ${s.contractResult.overallRiskLevel})")
+          appendLine("Tóm tắt: ${s.contractResult.executiveSummary}")
+          if (s.contractResult.riskAlerts.isNotEmpty()) {
+            appendLine(
+              "Điểm lưu ý/rủi ro:\n" +
+                s.contractResult.riskAlerts.joinToString("\n") {
+                  "- [${it.severity}] ${it.category}: ${it.riskExplanation} -> Đề xuất: ${it.suggestedRevision}"
+                }
+            )
+          }
+        }
+        s.aiResult != null -> buildString {
+          appendLine("Tài liệu: ${s.aiResult.documentType}")
+          appendLine("Kiểm tra AI (${s.aiResult.auditReport.overallStatus}): ${s.aiResult.auditReport.summary}")
+          appendLine(s.editableText.ifBlank { s.aiResult.correctedText.ifBlank { s.aiResult.extractedText } })
+        }
+        s.translationResult != null -> s.editableTranslationText.ifBlank { s.translationResult.fullTranslatedText }
+        s.importedTextDoc != null -> s.importedTextDoc.content
+        else -> ""
+      }
+    if (autoText.isBlank()) {
+      _uiState.update { it.copy(errorMessage = "Chưa có tài liệu scan hoặc biên bản họp nào để nạp.") }
+    } else {
+      _uiState.update { it.copy(emailSourceContent = autoText, statusMessage = "Đã nạp nội dung từ tài liệu/cuộc họp gần nhất.") }
+    }
+  }
+
+  fun draftQuickEmailWithAi(
+    sourceOverride: String? = null,
+    audienceOverride: EmailAudience? = null,
+  ) {
+    val state = _uiState.value
+    val content = (sourceOverride ?: state.emailSourceContent).trim()
+    val audience = audienceOverride ?: state.emailAudience
+    if (content.isBlank()) {
+      _uiState.update {
+        it.copy(errorMessage = "Hãy nạp nội dung từ tài liệu/cuộc họp hoặc nhập tóm tắt trước khi soạn Email.")
+      }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(isDraftingEmail = true, errorMessage = null) }
+      try {
+        val draft =
+          ScanAiApiClient.draftQuickEmail(
+            endpoint = state.endpointConfig,
+            sourceContent = content,
+            audience = audience,
+            extraInstruction = state.emailExtraInstruction,
+          )
+        _uiState.update {
+          it.copy(
+            isDraftingEmail = false,
+            emailDraft = draft,
+            statusMessage = "AI đã soạn xong Email (${audience.labelVi})!",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isDraftingEmail = false, errorMessage = "Lỗi soạn Email AI: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun openDraftInEmailApp() {
+    val draft = _uiState.value.emailDraft ?: return
+    DeviceActionHelper.openEmailClient(getApplication(), draft.subject, draft.body)
+  }
+
+  fun copyDraftEmail() {
+    val draft = _uiState.value.emailDraft ?: return
+    DeviceActionHelper.copyToClipboard(
+      getApplication(),
+      "Email AI",
+      "Tiêu đề: ${draft.subject}\n\n${draft.body}",
+    )
+    _uiState.update { it.copy(statusMessage = "Đã sao chép nội dung Email vào bộ nhớ tạm.") }
+  }
+
+  // ==================== GEMINI AI CHAT TAB (HIỂU ĐƠN STYLE) ====================
+  fun selectChatContextPin(pin: ChatContextPin) {
+    _uiState.update { it.copy(chatContextPin = pin) }
+  }
+
+  private fun resolvePinnedChatContext(state: ScanAiUiState): String? {
+    return when (state.chatContextPin) {
+      ChatContextPin.AUTO_NONE -> null
+      ChatContextPin.CURRENT_SCAN -> {
+        state.editableText.ifBlank {
+          state.aiResult?.correctedText?.ifBlank { state.aiResult.extractedText }
+            ?: state.importedTextDoc?.content
+        }
+      }
+      ChatContextPin.CONTRACT_REVIEW -> {
+        state.contractResult?.let { c ->
+          buildString {
+            appendLine("Hợp đồng: ${c.contractTitle} (Mức rủi ro: ${c.overallRiskLevel})")
+            appendLine("Tóm tắt: ${c.executiveSummary}")
+            c.keyClauses.forEach { appendLine("- [${it.sectionRef}] ${it.title}: ${it.summary}") }
+            c.riskAlerts.forEach {
+              appendLine("CẢNH BÁO [${it.severity}] ${it.category}: ${it.riskExplanation} -> Đề xuất: ${it.suggestedRevision}")
+            }
+          }
+        }
+      }
+      ChatContextPin.MEETING_MINUTES -> {
+        state.meetingResult?.let { m ->
+          buildString {
+            appendLine("Cuộc họp: ${m.meetingTitle}")
+            appendLine("Tóm tắt: ${m.summary}")
+            if (m.keyDecisions.isNotEmpty()) appendLine("Quyết định: ${m.keyDecisions.joinToString("; ")}")
+            m.actionItems.forEach { appendLine("- Việc: ${it.task} (${it.owner}, hạn ${it.deadline})") }
+            appendLine("Transcript:\n${m.transcript}")
+          }
+        }
+      }
+    }
+  }
+
+  fun sendGeminiChatMessage(question: String, imageUri: Uri? = null) {
+    val trimmed = question.trim()
+    if (trimmed.isEmpty() && imageUri == null) return
+
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isChatReplying = true, errorMessage = null) }
+      try {
+        val savedImgPath =
+          if (imageUri != null) {
+            val orig = ImageProcessor.saveUriToCache(ctx, imageUri)
+            ImageProcessor.processPage(
+              context = ctx,
+              originalPath = orig,
+              corners = LichAmDocScannerEngine.DEFAULT_FULL_CORNERS,
+              filterMode = ScanFilterMode.ORIGINAL,
+              dewarpEnabled = false,
+              removeShadowEnabled = false,
+              sharpenTextEnabled = false,
+            ).processedPath
+          } else null
+
+        val userMsg =
+          ChatMessage(
+            id = UUID.randomUUID().toString(),
+            isUser = true,
+            text = trimmed.ifEmpty { "Phân tích hình ảnh này giúp tôi" },
+            imagePath = savedImgPath,
+          )
+        val historyBefore = _uiState.value.chatMessages
+        _uiState.update { it.copy(chatMessages = it.chatMessages + userMsg) }
+
+        val state = _uiState.value
+        val pinnedContext = resolvePinnedChatContext(state)
+        val response =
+          ScanAiApiClient.sendChatMessage(
+            endpoint = state.endpointConfig,
+            message = userMsg.text,
+            history = historyBefore,
+            contextText = pinnedContext,
+            imagePath = savedImgPath,
+          )
+        val aiMsg =
+          ChatMessage(
+            id = UUID.randomUUID().toString(),
+            isUser = false,
+            text = response.reply,
+          )
+        _uiState.update {
+          it.copy(
+            isChatReplying = false,
+            geminiModelName = response.model.ifBlank { it.geminiModelName },
+            chatMessages = it.chatMessages + aiMsg,
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(
+            isChatReplying = false,
+            errorMessage = "Lỗi hỏi đáp Gemini AI: ${e.message}",
+          )
+        }
+      }
+    }
+  }
+
+  fun transcribeVoiceForChat(audioFile: File, onResult: (String) -> Unit) {
+    val state = _uiState.value
+    viewModelScope.launch {
+      try {
+        val resp =
+          ScanAiApiClient.transcribeVoice(
+            endpoint = state.endpointConfig,
+            audioFilePath = audioFile.absolutePath,
+            mimeType = "audio/mp4",
+          )
+        onResult(resp.transcript)
+      } catch (e: Exception) {
+        _uiState.update { it.copy(errorMessage = "Không thể nhận dạng giọng nói: ${e.message}") }
+        onResult("")
+      }
+    }
+  }
+
+  fun saveCurrentChatSession(title: String) {
+    val state = _uiState.value
+    if (state.chatMessages.isEmpty()) return
+    val cleanTitle =
+      title.trim().ifEmpty {
+        state.chatMessages.firstOrNull { it.isUser }?.text?.take(48) ?: "Hội thoại Gemini AI"
+      }
+    val session =
+      SavedChatSession(
+        id = UUID.randomUUID().toString(),
+        title = cleanTitle,
+        contextLabel = state.chatContextPin.labelVi,
+        messages = state.chatMessages,
+      )
+    val updated = listOf(session) + state.savedChatSessions
+    chatHistoryStore.saveSessions(updated)
+    _uiState.update {
+      it.copy(
+        savedChatSessions = updated,
+        statusMessage = "Đã lưu lịch sử trò chuyện \"$cleanTitle\".",
+      )
+    }
+  }
+
+  fun loadSavedChatSession(session: SavedChatSession) {
+    _uiState.update {
+      it.copy(
+        chatMessages = session.messages,
+        statusMessage = "Đã mở lại hội thoại \"${session.title}\".",
+      )
+    }
+  }
+
+  fun deleteSavedChatSession(sessionId: String) {
+    val updated = _uiState.value.savedChatSessions.filterNot { it.id == sessionId }
+    chatHistoryStore.saveSessions(updated)
+    _uiState.update {
+      it.copy(savedChatSessions = updated, statusMessage = "Đã xóa hội thoại khỏi lịch sử.")
+    }
+  }
+
+  fun clearCurrentChat() {
+    _uiState.update {
+      it.copy(chatMessages = emptyList(), statusMessage = "Đã bắt đầu cuộc trò chuyện mới.")
+    }
+  }
+
+  fun showInfoMessage(message: String) {
+    _uiState.update { it.copy(statusMessage = message) }
+  }
+
+  fun showErrorMessage(message: String) {
+    _uiState.update { it.copy(errorMessage = message) }
+  }
+
+  // ==================== OTA UPDATE (GITHUB RELEASES + OTA-MANIFEST.JSON) ====================
+  fun updateOtaConfig(source: String, token: String, autoCheck: Boolean) {
+    configStore.otaSource = source
+    configStore.otaToken = token
+    configStore.autoCheckOta = autoCheck
+    _uiState.update {
+      it.copy(
+        otaSource = configStore.otaSource,
+        otaToken = configStore.otaToken,
+        autoCheckOta = configStore.autoCheckOta,
+        statusMessage = "Đã lưu cấu hình cập nhật OTA.",
+      )
+    }
+  }
+
+  fun dismissOtaStartupPrompt() {
+    _uiState.update { it.copy(showOtaStartupPrompt = false) }
+  }
+
+  fun checkOtaUpdateManual(sourceOverride: String? = null, tokenOverride: String? = null) {
+    val src = (sourceOverride ?: _uiState.value.otaSource).trim()
+    val tok = (tokenOverride ?: _uiState.value.otaToken).trim()
+    viewModelScope.launch {
+      otaUpdater.checkForUpdate(
+        source = src,
+        currentVersion = BuildConfig.VERSION_NAME,
+        githubToken = tok,
+        silentOnError = false,
+      )
+    }
+  }
+
+  fun downloadAndInstallOta(release: OtaReleaseInfo) {
+    val token = _uiState.value.otaToken
+    viewModelScope.launch {
+      val result = otaUpdater.downloadApk(release, token)
+      result.onSuccess { apkFile -> installDownloadedApk(apkFile) }
+    }
+  }
+
+  fun installDownloadedApk(apkFile: File) {
+    val app = getApplication<Application>()
+    try {
+      if (!otaUpdater.canRequestPackageInstalls()) {
+        _uiState.update {
+          it.copy(
+            statusMessage = "Hãy bật quyền 'Cài đặt ứng dụng không rõ nguồn gốc' cho ScanAI Pro rồi bấm Cài đặt lại."
+          )
+        }
+        app.startActivity(otaUpdater.createUnknownSourcesSettingsIntent())
+        return
+      }
+      app.startActivity(otaUpdater.createInstallApkIntent(apkFile))
+    } catch (e: Exception) {
+      _uiState.update { it.copy(errorMessage = "Không thể mở trình cài đặt APK: ${e.message}") }
+    }
+  }
+}
