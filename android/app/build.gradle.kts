@@ -13,10 +13,14 @@ val localProps = Properties().apply {
   }
 }
 
+fun readRawConfig(name: String, defaultValue: String = ""): String {
+  val fromLocal = localProps.getProperty(name)?.trim()?.takeIf { it.isNotEmpty() }
+  val fromEnv = System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
+  return fromLocal ?: fromEnv ?: defaultValue
+}
+
 fun readConfig(name: String, defaultValue: String = ""): String {
-  return (localProps.getProperty(name) ?: System.getenv(name) ?: defaultValue)
-    .trim()
-    .replace("\"", "\\\"")
+  return readRawConfig(name, defaultValue).replace("\"", "\\\"")
 }
 
 val appVersionName = readConfig("APP_VERSION_NAME", "1.0.0")
@@ -49,12 +53,12 @@ android {
 
   signingConfigs {
     create("release") {
-      val storePath = readConfig("RELEASE_STORE_FILE")
+      val storePath = readRawConfig("RELEASE_STORE_FILE")
       if (storePath.isNotEmpty()) {
         storeFile = file(storePath)
-        storePassword = readConfig("RELEASE_STORE_PASSWORD")
-        keyAlias = readConfig("RELEASE_KEY_ALIAS")
-        keyPassword = readConfig("RELEASE_KEY_PASSWORD")
+        storePassword = readRawConfig("RELEASE_STORE_PASSWORD")
+        keyAlias = readRawConfig("RELEASE_KEY_ALIAS")
+        keyPassword = readRawConfig("RELEASE_KEY_PASSWORD")
       }
     }
   }

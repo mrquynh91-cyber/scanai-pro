@@ -29,10 +29,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Determine version metadata
         id: version
@@ -50,19 +53,32 @@ jobs:
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore fixed release keystore for seamless OTA updates
+      - name: Restore & verify fixed release keystore for seamless OTA updates
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > app/scanai-release.jks
-            echo "Restored fixed release keystore."
-          else
-            echo "::error::Chua cau hinh GitHub Secret ANDROID_KEYSTORE_BASE64 (can 4 secrets: ANDROID_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) de ky APK OTA dong nhat!"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing GitHub Secret ANDROID_KEYSTORE_BASE64."
             exit 1
           fi
+          if [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "::error::Missing one of RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD secrets."
+            exit 1
+          fi
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > app/scanai-release.jks; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not valid Base64. Please re-copy the full single-line Base64 value from keystore-github-secrets.txt."
+            exit 1
+          fi
+          if ! keytool -list -keystore app/scanai-release.jks -storepass "$RELEASE_STORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Keystore verification failed (invalid ANDROID_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, or RELEASE_KEY_ALIAS). Re-check the 4 signing secrets in GitHub Settings."
+            exit 1
+          fi
+          echo "Verified fixed release keystore successfully (size=$(wc -c < app/scanai-release.jks) bytes)."
 
-      - name: Ensure Android SDK licenses
+      - name: Ensure Android SDK licenses & platform 36
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
@@ -82,7 +98,13 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          if ! ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
+            SUMMARY=$(grep -E -A 6 "FAILURE:|What went wrong:|Caused by:|OutOfMemoryError" gradle-build.log | head -n 30 | tr '\n' ' ')
+            echo "::error::Gradle build failed: ${SUMMARY}"
+            exit 1
+          fi
 
       - name: Rename Signed OTA APK
         run: |
