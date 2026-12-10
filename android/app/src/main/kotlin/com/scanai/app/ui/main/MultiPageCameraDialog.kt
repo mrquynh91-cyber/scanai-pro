@@ -1,0 +1,750 @@
+package com.scanai.app.ui.main
+
+import android.net.Uri
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.Surface
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil.compose.AsyncImage
+import com.scanai.app.scanner.AutoCapturePhase
+import com.scanai.app.scanner.AutoCaptureStateMachine
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.delay
+
+/**
+ * Full-screen in-app CameraX continuous multi-page scanner.
+ *
+ * Unlike external TakePicture intents or ML Kit Document Scanner (whose auto-capture can exit
+ * after 1 page on some GMS/OEM builds), this scanner stays open continuously inside ScanAI Pro:
+ * - Supports both "Chụp thủ công" (instant 1-tap shutter, zero confirmation screen) and
+ *   "Tự động chụp" (steady hold auto-capture + smart page-swap gate so it captures page 1 -> 2 -> 3...).
+ * - Only closes when the user explicitly taps "Xong (N)" or "✕".
+ */
+@Composable
+fun MultiPageCameraDialog(
+  initialAutoCapture: Boolean = false,
+  onDone: (List<Uri>) -> Unit,
+  onDismiss: () -> Unit,
+  onFallbackSystemCamera: () -> Unit,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val haptic = LocalHapticFeedback.current
+
+  val capturedUris = remember { mutableStateListOf<Uri>() }
+  var isAutoCapture by remember { mutableStateOf(initialAutoCapture) }
+  var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
+  var isCapturing by remember { mutableStateOf(false) }
+  var showShutterFlash by remember { mutableStateOf(false) }
+  var cameraError by remember { mutableStateOf<String?>(null) }
+  var statusHint by remember { mutableStateOf("Bấm nút chụp hoặc bật Tự động chụp") }
+  var holdProgress by remember { mutableStateOf(0f) }
+  var autoPhase by remember { mutableStateOf(AutoCapturePhase.SEARCHING) }
+  var focusPoint by remember { mutableStateOf<Offset?>(null) }
+  var showLastPreviewMenu by remember { mutableStateOf(false) }
+
+  val captureBusyFlag = remember { AtomicBoolean(false) }
+  val autoCaptureEnabledFlag = remember { AtomicBoolean(initialAutoCapture) }
+  val stateMachine = remember { AutoCaptureStateMachine() }
+  val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+  var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
+  var cameraRef by remember { mutableStateOf<Camera?>(null) }
+  var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+  LaunchedEffect(isAutoCapture) {
+    autoCaptureEnabledFlag.set(isAutoCapture)
+    stateMachine.reset()
+    holdProgress = 0f
+    autoPhase = AutoCapturePhase.SEARCHING
+    statusHint =
+      if (isAutoCapture) {
+        "Đưa trang tài liệu vào khung và giữ yên..."
+      } else {
+        "Bấm nút chụp để quét liên tiếp nhiều trang"
+      }
+  }
+
+  LaunchedEffect(showShutterFlash) {
+    if (showShutterFlash) {
+      delay(130)
+      showShutterFlash = false
+    }
+  }
+
+  LaunchedEffect(focusPoint) {
+    if (focusPoint != null) {
+      delay(900)
+      focusPoint = null
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      runCatching { cameraProviderRef?.unbindAll() }
+      runCatching { analysisExecutor.shutdown() }
+    }
+  }
+
+  fun captureOnePage(fromAuto: Boolean) {
+    val imageCapture = imageCaptureRef ?: return
+    if (!captureBusyFlag.compareAndSet(false, true)) return
+
+    isCapturing = true
+    showShutterFlash = true
+    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+
+    if (!fromAuto) {
+      stateMachine.notifyManualCapture(SystemClock.elapsedRealtime())
+    }
+
+    val dir = File(context.cacheDir, "batch_scans").apply { mkdirs() }
+    val outFile = File(dir, "page_${System.currentTimeMillis()}_${capturedUris.size + 1}.jpg")
+    val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
+    imageCapture.flashMode = flashMode
+
+    imageCapture.takePicture(
+      outputOptions,
+      ContextCompat.getMainExecutor(context),
+      object : ImageCapture.OnImageSavedCallback {
+        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+          val uri =
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+          capturedUris.add(uri)
+          isCapturing = false
+          captureBusyFlag.set(false)
+          holdProgress = 0f
+          statusHint =
+            if (isAutoCapture) {
+              "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
+            } else {
+              "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
+            }
+        }
+
+        override fun onError(exception: ImageCaptureException) {
+          isCapturing = false
+          captureBusyFlag.set(false)
+          statusHint = "Lỗi chụp ảnh: ${exception.message ?: "Thử chụp lại"}"
+        }
+      },
+    )
+  }
+
+  val animatedHold by animateFloatAsState(targetValue = holdProgress, label = "autoHoldProgress")
+
+  Dialog(
+    onDismissRequest = {
+      if (capturedUris.isEmpty()) {
+        onDismiss()
+      } else {
+        onDone(capturedUris.toList())
+      }
+    },
+    properties =
+      DialogProperties(
+        usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false,
+        dismissOnBackPress = true,
+        dismissOnClickOutside = false,
+      ),
+  ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+      if (cameraError == null) {
+        AndroidView(
+          modifier = Modifier.fillMaxSize(),
+          factory = { ctx ->
+            val previewView =
+              PreviewView(ctx).apply {
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+              }
+
+            previewView.setOnTouchListener { view, event ->
+              if (event.action == MotionEvent.ACTION_UP) {
+                focusPoint = Offset(event.x, event.y)
+                val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                val action =
+                  FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                    .build()
+                runCatching { cameraRef?.cameraControl?.startFocusAndMetering(action) }
+                view.performClick()
+              }
+              true
+            }
+
+            val mainExecutor = ContextCompat.getMainExecutor(ctx)
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+            cameraProviderFuture.addListener(
+              {
+                try {
+                  val cameraProvider = cameraProviderFuture.get()
+                  cameraProviderRef = cameraProvider
+
+                  val preview =
+                    Preview.Builder().build().also {
+                      it.surfaceProvider = previewView.surfaceProvider
+                    }
+
+                  val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
+                  val imageCapture =
+                    ImageCapture.Builder()
+                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                      .setTargetRotation(rotation)
+                      .setFlashMode(flashMode)
+                      .build()
+                  imageCaptureRef = imageCapture
+
+                  var lastAnalyzedMs = 0L
+                  val imageAnalysis =
+                    ImageAnalysis.Builder()
+                      .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                      .build()
+                      .also { analysis ->
+                        analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                          try {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 150L) {
+                              lastAnalyzedMs = nowMs
+                              val grid = extract16x16LumaGrid(imageProxy)
+                              val decision =
+                                stateMachine.onFrame(
+                                  grid = grid,
+                                  nowMs = nowMs,
+                                  isCaptureBusy = captureBusyFlag.get(),
+                                )
+                              mainExecutor.execute {
+                                if (autoCaptureEnabledFlag.get()) {
+                                  autoPhase = decision.phase
+                                  holdProgress = decision.holdProgress
+                                  if (!captureBusyFlag.get()) {
+                                    statusHint =
+                                      if (
+                                        decision.phase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE &&
+                                          capturedUris.isNotEmpty()
+                                      ) {
+                                        "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
+                                      } else {
+                                        decision.hintText
+                                      }
+                                  }
+                                  if (decision.shouldCapture) {
+                                    captureOnePage(fromAuto = true)
+                                  }
+                                }
+                              }
+                            }
+                          } finally {
+                            imageProxy.close()
+                          }
+                        }
+                      }
+
+                  cameraProvider.unbindAll()
+                  cameraRef =
+                    cameraProvider.bindToLifecycle(
+                      lifecycleOwner,
+                      CameraSelector.DEFAULT_BACK_CAMERA,
+                      preview,
+                      imageCapture,
+                      imageAnalysis,
+                    )
+                } catch (e: Exception) {
+                  cameraError = e.message ?: "Không thể khởi động CameraX trên thiết bị này."
+                }
+              },
+              mainExecutor,
+            )
+
+            previewView
+          },
+        )
+      } else {
+        Column(
+          modifier = Modifier.fillMaxSize().padding(28.dp),
+          verticalArrangement = Arrangement.Center,
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Text(
+            text = "Không mở được camera liên tiếp",
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+          )
+          Spacer(Modifier.height(8.dp))
+          Text(
+            text = cameraError.orEmpty(),
+            color = Color(0xFFCBD5E1),
+            style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.Center,
+          )
+          Spacer(Modifier.height(16.dp))
+          Button(onClick = onFallbackSystemCamera) { Text("Chuyển sang Camera hệ thống") }
+        }
+      }
+
+      // Subtle corner framing guide (turns bright green when auto-capture is locking on!)
+      Canvas(modifier = Modifier.fillMaxSize()) {
+        val marginX = size.width * 0.08f
+        val marginTop = size.height * 0.16f
+        val marginBottom = size.height * 0.28f
+        val left = marginX
+        val right = size.width - marginX
+        val top = marginTop
+        val bottom = size.height - marginBottom
+        val cornerLen = 36.dp.toPx()
+        val strokeW = 3.dp.toPx()
+
+        val frameColor =
+          when {
+            !isAutoCapture -> Color.White.copy(alpha = 0.55f)
+            autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
+            autoPhase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE -> Color(0xFF38BDF8)
+            else -> Color.White.copy(alpha = 0.72f)
+          }
+
+        // Top-Left
+        drawLine(frameColor, Offset(left, top), Offset(left + cornerLen, top), strokeW, StrokeCap.Round)
+        drawLine(frameColor, Offset(left, top), Offset(left, top + cornerLen), strokeW, StrokeCap.Round)
+        // Top-Right
+        drawLine(frameColor, Offset(right, top), Offset(right - cornerLen, top), strokeW, StrokeCap.Round)
+        drawLine(frameColor, Offset(right, top), Offset(right, top + cornerLen), strokeW, StrokeCap.Round)
+        // Bottom-Left
+        drawLine(frameColor, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeW, StrokeCap.Round)
+        drawLine(frameColor, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeW, StrokeCap.Round)
+        // Bottom-Right
+        drawLine(frameColor, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeW, StrokeCap.Round)
+        drawLine(frameColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeW, StrokeCap.Round)
+
+        // Tap-to-focus ring
+        focusPoint?.let { pt ->
+          drawCircle(
+            color = Color(0xFFFACC15),
+            radius = 28.dp.toPx(),
+            center = pt,
+            style = Stroke(width = 2.dp.toPx()),
+          )
+        }
+      }
+
+      // White camera shutter flash effect
+      AnimatedVisibility(
+        visible = showShutterFlash,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.fillMaxSize(),
+      ) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.42f)))
+      }
+
+      // TOP BAR: Close, Live Status Pill, Flash
+      Column(
+        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          IconButton(
+            onClick = { onDismiss() },
+            modifier = Modifier.size(42.dp).background(Color(0x88000000), CircleShape),
+          ) {
+            Icon(Icons.Default.Close, contentDescription = "Đóng", tint = Color.White)
+          }
+
+          Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xAA0F172A),
+            border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+          ) {
+            Text(
+              text =
+                if (capturedUris.isEmpty()) "Quét nhiều trang liên tiếp"
+                else "Đã chụp ${capturedUris.size} trang",
+              color = Color.White,
+              style = MaterialTheme.typography.labelLarge,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            )
+          }
+
+          IconButton(
+            onClick = {
+              flashMode =
+                when (flashMode) {
+                  ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                  ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
+                  else -> ImageCapture.FLASH_MODE_AUTO
+                }
+              imageCaptureRef?.flashMode = flashMode
+            },
+            modifier = Modifier.size(42.dp).background(Color(0x88000000), CircleShape),
+          ) {
+            Icon(
+              imageVector =
+                when (flashMode) {
+                  ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                  ImageCapture.FLASH_MODE_OFF -> Icons.Default.FlashOff
+                  else -> Icons.Default.FlashAuto
+                },
+              contentDescription = "Đèn flash",
+              tint = if (flashMode == ImageCapture.FLASH_MODE_ON) Color(0xFFFACC15) else Color.White,
+            )
+          }
+        }
+
+        // Dynamic guidance pill
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color =
+            when {
+              isAutoCapture && autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xCC166534)
+              isAutoCapture && autoPhase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE -> Color(0xCC0C4A6E)
+              else -> Color(0xAA000000)
+            },
+        ) {
+          Text(
+            text = statusHint,
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
+
+      // Optional quick delete popup for the last captured thumbnail
+      if (showLastPreviewMenu && capturedUris.isNotEmpty()) {
+        Surface(
+          modifier =
+            Modifier.align(Alignment.BottomStart)
+              .navigationBarsPadding()
+              .padding(start = 16.dp, bottom = 165.dp),
+          shape = RoundedCornerShape(14.dp),
+          color = Color(0xEE1E293B),
+          border = BorderStroke(1.dp, Color(0xFF475569)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = "Trang ${capturedUris.size}",
+              color = Color.White,
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+            )
+            Button(
+              onClick = {
+                capturedUris.removeAt(capturedUris.lastIndex)
+                showLastPreviewMenu = false
+                statusHint =
+                  if (capturedUris.isEmpty()) "Đã xóa ảnh vừa chụp"
+                  else "Còn ${capturedUris.size} trang • Tiếp tục chụp"
+              },
+              colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("Xóa trang cuối", style = MaterialTheme.typography.labelSmall)
+            }
+          }
+        }
+      }
+
+      // BOTTOM CONTROL PANEL: Mode Toggle + Thumbnail / Shutter / Xong (N)
+      Column(
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .background(Color(0xD9000000))
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        // Manual / Auto-Capture Segmented Pill
+        Surface(
+          shape = RoundedCornerShape(24.dp),
+          color = Color(0xFF1F2937),
+          border = BorderStroke(1.dp, Color(0xFF334155)),
+        ) {
+          Row(modifier = Modifier.padding(3.dp)) {
+            Surface(
+              shape = RoundedCornerShape(20.dp),
+              color = if (!isAutoCapture) Color.White else Color.Transparent,
+              modifier = Modifier.clickable { isAutoCapture = false },
+            ) {
+              Text(
+                text = "Chụp thủ công",
+                color = if (!isAutoCapture) Color.Black else Color(0xFFCBD5E1),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+              )
+            }
+            Surface(
+              shape = RoundedCornerShape(20.dp),
+              color = if (isAutoCapture) Color.White else Color.Transparent,
+              modifier = Modifier.clickable { isAutoCapture = true },
+            ) {
+              Text(
+                text = "Tự động chụp",
+                color = if (isAutoCapture) Color.Black else Color(0xFFCBD5E1),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+              )
+            }
+          }
+        }
+
+        // Bottom Action Row: Thumbnail(N) | Shutter Ring | Done(N)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          // Left: Last captured thumbnail + badge
+          Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+          ) {
+            if (capturedUris.isNotEmpty()) {
+              Box(
+                modifier =
+                  Modifier.size(56.dp)
+                    .clickable { showLastPreviewMenu = !showLastPreviewMenu },
+              ) {
+                AsyncImage(
+                  model = capturedUris.last(),
+                  contentDescription = "Trang vừa chụp",
+                  contentScale = ContentScale.Crop,
+                  modifier =
+                    Modifier.fillMaxSize()
+                      .clip(RoundedCornerShape(10.dp))
+                      .border(1.5.dp, Color.White, RoundedCornerShape(10.dp)),
+                )
+                Surface(
+                  shape = CircleShape,
+                  color = Color(0xFF2563EB),
+                  modifier = Modifier.align(Alignment.TopEnd).size(22.dp),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Text(
+                      text = "${capturedUris.size}",
+                      color = Color.White,
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
+                }
+              }
+            } else {
+              Spacer(Modifier.size(56.dp))
+            }
+          }
+
+          // Center: Big Shutter Button with Auto-Capture progress ring
+          Box(
+            modifier =
+              Modifier.size(78.dp)
+                .clip(CircleShape)
+                .clickable(enabled = !isCapturing && cameraError == null) {
+                  captureOnePage(fromAuto = false)
+                },
+            contentAlignment = Alignment.Center,
+          ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+              drawCircle(
+                color = Color.White.copy(alpha = 0.35f),
+                style = Stroke(width = 4.dp.toPx()),
+              )
+              if (isAutoCapture && animatedHold > 0.01f) {
+                drawArc(
+                  color = Color(0xFF22C55E),
+                  startAngle = -90f,
+                  sweepAngle = 360f * animatedHold,
+                  useCenter = false,
+                  style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round),
+                )
+              } else {
+                drawCircle(
+                  color = Color.White,
+                  style = Stroke(width = 3.5.dp.toPx()),
+                )
+              }
+            }
+            Box(
+              modifier =
+                Modifier.size(62.dp)
+                  .clip(CircleShape)
+                  .background(if (isCapturing) Color(0xFF94A3B8) else Color.White),
+              contentAlignment = Alignment.Center,
+            ) {
+              if (isCapturing) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(24.dp),
+                  strokeWidth = 2.5.dp,
+                  color = Color(0xFF0F172A),
+                )
+              }
+            }
+          }
+
+          // Right: Done / Xong (N) Button
+          Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterEnd,
+          ) {
+            Button(
+              onClick = { onDone(capturedUris.toList()) },
+              enabled = capturedUris.isNotEmpty() && !isCapturing,
+              shape = RoundedCornerShape(22.dp),
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = Color(0xFF2563EB),
+                  contentColor = Color.White,
+                  disabledContainerColor = Color(0xFF334155),
+                  disabledContentColor = Color(0xFF94A3B8),
+                ),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+              Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(
+                text = if (capturedUris.isEmpty()) "Xong" else "Xong (${capturedUris.size})",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Samples a fast 16x16 luma grid from the center 70% of a CameraX YUV_420_888 ImageProxy.
+ * Runs in < 1ms with almost zero allocations.
+ */
+private fun extract16x16LumaGrid(imageProxy: ImageProxy): IntArray {
+  val out = IntArray(256)
+  val plane = imageProxy.planes.firstOrNull() ?: return out
+  val buffer = plane.buffer
+  val rowStride = plane.rowStride
+  val pixelStride = plane.pixelStride
+  val w = imageProxy.width
+  val h = imageProxy.height
+  if (w <= 0 || h <= 0) return out
+
+  val startX = (w * 0.15f).toInt()
+  val spanX = (w * 0.70f).toInt().coerceAtLeast(16)
+  val startY = (h * 0.15f).toInt()
+  val spanY = (h * 0.70f).toInt().coerceAtLeast(16)
+
+  var idx = 0
+  val limit = buffer.limit()
+  for (gy in 0 until 16) {
+    val py = (startY + (gy * spanY) / 16).coerceIn(0, h - 1)
+    val rowOffset = py * rowStride
+    for (gx in 0 until 16) {
+      val px = (startX + (gx * spanX) / 16).coerceIn(0, w - 1)
+      val pos = rowOffset + px * pixelStride
+      out[idx++] = if (pos in 0 until limit) (buffer.get(pos).toInt() and 0xFF) else 0
+    }
+  }
+  return out
+}

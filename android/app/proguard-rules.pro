@@ -25,3 +25,10 @@
 -keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
+
+# Keep CameraX providers & camera2 implementation (loaded via reflection / metadata)
+-keep class androidx.camera.camera2.** { *; }
+-keep class androidx.camera.core.** { *; }
+-keep class androidx.camera.lifecycle.** { *; }
+-keep class androidx.camera.view.** { *; }
+-keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }

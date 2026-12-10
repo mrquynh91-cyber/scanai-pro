@@ -1,8 +1,11 @@
 package com.scanai.app.ui.main
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
@@ -174,12 +177,14 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     }
   }
 
-  // Direct Camera capture (single-page OR continuous multi-page batch loop!)
+  // Direct Camera capture (single-page OR fallback system-camera batch loop!)
   // Using rememberSaveable ensures camera state survives ColorOS/Android activity recreation.
   var pendingDirectCameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
   var isBatchCaptureActive by rememberSaveable { mutableStateOf(false) }
   var batchCapturedCount by rememberSaveable { mutableStateOf(0) }
-  var triggerNextBatchShot by remember { mutableStateOf(false) }
+  // Monotonic token (never mutated inside LaunchedEffect!) so LaunchedEffect never cancels itself during delay()
+  var batchShotToken by rememberSaveable { mutableStateOf(0) }
+  var showMultiPageCamera by remember { mutableStateOf(false) }
 
   val directCameraLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -190,8 +195,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
         if (isBatchCaptureActive) {
           batchCapturedCount += 1
           viewModel.showInfoMessage("Đã chụp trang $batchCapturedCount • Tiếp tục chụp trang ${batchCapturedCount + 1}...")
-          // Automatically re-open camera for the next page (never exits after 1 photo!)
-          triggerNextBatchShot = true
+          // Increment monotonic token so LaunchedEffect safely waits 260ms and re-opens camera
+          batchShotToken += 1
         }
       } else {
         if (isBatchCaptureActive && batchCapturedCount > 0) {
@@ -212,14 +217,34 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     directCameraLauncher.launch(uri)
   }
 
-  LaunchedEffect(triggerNextBatchShot) {
-    if (triggerNextBatchShot && isBatchCaptureActive) {
-      triggerNextBatchShot = false
+  LaunchedEffect(batchShotToken) {
+    if (batchShotToken > 0 && isBatchCaptureActive) {
       // Brief pause lets OEM Camera HAL (ColorOS/Oppo) release the sensor cleanly before reopening
-      kotlinx.coroutines.delay(240)
+      kotlinx.coroutines.delay(260)
       if (isBatchCaptureActive) {
         launchDirectCameraScan(batchMode = true, resetCount = false)
       }
+    }
+  }
+
+  val cameraPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        showMultiPageCamera = true
+      } else {
+        // Fallback to continuous system-camera loop if runtime CAMERA permission is denied
+        launchDirectCameraScan(batchMode = true)
+      }
+    }
+
+  fun openMultiPageScanner() {
+    val hasCameraPerm =
+      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+    if (hasCameraPerm) {
+      showMultiPageCamera = true
+    } else {
+      cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
   }
 
@@ -318,8 +343,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
               }
-              IconButton(onClick = { launchDirectCameraScan() }) {
-                Icon(Icons.Default.AddAPhoto, contentDescription = "Chụp thêm trang")
+              IconButton(onClick = { openMultiPageScanner() }) {
+                Icon(Icons.Default.AddAPhoto, contentDescription = "Chụp thêm nhiều trang")
               }
             }
             IconButton(onClick = { showSettingsDialog = true }) {
@@ -373,7 +398,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               uiState = uiState,
               viewModel = viewModel,
               onDirectCameraClick = { launchDirectCameraScan(batchMode = false) },
-              onMlKitScanClick = { launchDirectCameraScan(batchMode = true) },
+              onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
               onGalleryClick = {
                 galleryLauncher.launch(
@@ -438,6 +463,23 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       onSave = { model, url, token, personalKey ->
         viewModel.updateBackendConfig(model, url, token, personalKey)
         showSettingsDialog = false
+      },
+    )
+  }
+
+  if (showMultiPageCamera) {
+    MultiPageCameraDialog(
+      initialAutoCapture = false,
+      onDone = { uris ->
+        showMultiPageCamera = false
+        if (uris.isNotEmpty()) {
+          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED)
+        }
+      },
+      onDismiss = { showMultiPageCamera = false },
+      onFallbackSystemCamera = {
+        showMultiPageCamera = false
+        launchDirectCameraScan(batchMode = true)
       },
     )
   }
@@ -798,7 +840,7 @@ private fun EmptyScanHero(
           }
         }
         Text(
-          text = "Mẹo: Bấm \"Nhiều trang\" để chụp liên tiếp từng tờ (bấm Quay lại/X khi chụp xong).",
+          text = "Mẹo: Bấm \"Nhiều trang\" để chụp liên tiếp (hỗ trợ Thủ công & Tự động chụp), bấm Xong khi hoàn tất.",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
