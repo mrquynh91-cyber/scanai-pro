@@ -172,14 +172,14 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     directCameraLauncher.launch(uri)
   }
 
-  // Document Scanner launcher (ML Kit multi-page option)
+  // Document Scanner launcher (Google ML Kit neural 4-corner crop -> skipAutoCrop=true so it is NEVER double-cropped!)
   val scannerLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
       if (result.resultCode == Activity.RESULT_OK) {
         val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
         val uris = scanResult?.pages?.map { it.imageUri }.orEmpty()
         if (uris.isNotEmpty()) {
-          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED)
+          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED, skipAutoCrop = true)
         }
       }
     }

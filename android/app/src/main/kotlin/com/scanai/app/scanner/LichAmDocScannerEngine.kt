@@ -504,6 +504,11 @@ object LichAmDocScannerEngine {
     val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
     val bgSat = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
 
+    // Guard against double-cropping an ALREADY-cropped white document (e.g. from ML Kit or tight photo):
+    // If even the darkest 20% of the outer frame is already light neutral paper, there is NO desk border
+    // to crop — running Otsu would split the paper along a gray fold crease and chop off text!
+    if (bgLuma > 148.0 && bgSat < 32) return null
+
     // 2. Compute "Paperness" channel (0..255)
     val score = IntArray(w * h)
     for (p in 0 until w * h) {
@@ -613,6 +618,23 @@ object LichAmDocScannerEngine {
       }
     }
     if (bestLabel == 0) return null
+
+    // Verify true paper-vs-background luminance separation (prevents cropping white-on-white creases)
+    var paperLumaSum = 0.0
+    var paperLumaCnt = 0
+    for (y in 0 until h) {
+      val dstRow = (y + pad) * pw + pad
+      val srcRow = y * w
+      for (x in 0 until w) {
+        if (labels[dstRow + x] == bestLabel) {
+          val c = px[srcRow + x]
+          paperLumaSum += 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
+          paperLumaCnt++
+        }
+      }
+    }
+    val meanPaperLuma = if (paperLumaCnt > 0) paperLumaSum / paperLumaCnt else bgLuma
+    if (meanPaperLuma - bgLuma < 32.0 && bgSat < 32) return null
 
     // 5. Outer contour pixels (guaranteed closed inside 20px black padding!)
     val boundary = ArrayList<DoubleArray>(pw * 4)
@@ -806,16 +828,17 @@ object LichAmDocScannerEngine {
    */
   internal fun enhanceLabLightness(lNorm: Float, mode: ScanFilterMode): Float {
     val lClamped = clampF(lNorm, 0f, 255f)
-    // 1. Gamma correction (gamma = 1.42) restores faint gray strokes in glared areas to dark ink
-    val lGamma = 255f * (lClamped / 255f).pow(1.42f)
+    // 1. Gamma correction (gamma = 1.45) restores faint gray strokes in glared areas to dark crisp ink
+    val lGamma = 255f * (lClamped / 255f).pow(1.45f)
 
     return when (mode) {
       ScanFilterMode.COLOR_ENHANCED -> {
-        // 2. Only whiten genuinely bright paper (>= 242 -> 255) with smooth transition 226..242
+        // 2. Smooth white floor (>= 242 -> 255, smooth transition 224..242) wipes residual paper grain
+        //    after Morphological Closing while keeping all small/faint text strokes (< 224) dark & sharp!
         when {
           lGamma >= 242f -> 255f
-          lGamma > 226f -> {
-            val t = (lGamma - 226f) / 16f
+          lGamma > 224f -> {
+            val t = (lGamma - 224f) / 18f
             val smooth = t * t * (3f - 2f * t)
             lGamma + (255f - lGamma) * smooth
           }
@@ -824,10 +847,10 @@ object LichAmDocScannerEngine {
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
         when {
-          lGamma >= 234f -> 255f
+          lGamma >= 232f -> 255f
           lGamma <= 118f -> 12f
           else -> {
-            val t = (lGamma - 118f) / 116f
+            val t = (lGamma - 118f) / 114f
             val smooth = t * t * (3f - 2f * t)
             12f + smooth * 243f
           }
@@ -836,8 +859,8 @@ object LichAmDocScannerEngine {
       ScanFilterMode.GRAYSCALE -> {
         when {
           lGamma >= 242f -> 255f
-          lGamma > 226f -> {
-            val t = (lGamma - 226f) / 16f
+          lGamma > 224f -> {
+            val t = (lGamma - 224f) / 18f
             lGamma + (255f - lGamma) * (t * t * (3f - 2f * t))
           }
           else -> lGamma
@@ -886,11 +909,11 @@ object LichAmDocScannerEngine {
     val (aOut, bOut) =
       when (mode) {
         ScanFilterMode.COLOR_ENHANCED -> {
-          if (l255 >= 246f && chroma < 8f) {
-            0f to 0f // Keep bright paper neutral white
+          if (l255 >= 244f && chroma < 9f) {
+            0f to 0f // Keep bright paper pure neutral #FFFFFF
           } else {
-            // Boost Saturation +22% in LAB so red company stamps & blue ink stay rich & vivid
-            (aLab * 1.22f) to (bLab * 1.22f)
+            // Boost Saturation +25% in LAB so red company stamps & blue ink stay rich & vivid
+            (aLab * 1.25f) to (bLab * 1.25f)
           }
         }
         ScanFilterMode.BLACK_AND_WHITE,
@@ -930,9 +953,13 @@ object LichAmDocScannerEngine {
   )
 
   private fun buildLabLBackgroundMap(labL: FloatArray, w: Int, h: Int): LumaBackgroundMap {
-    val step = max(4, (max(w, h) / 200f).roundToInt())
-    val gw = max(16, (w + step - 1) / step)
-    val gh = max(16, (h + step - 1) / step)
+    // High-resolution grid (~360 cells on long side) + TRUE Morphological Closing (Dilate -> Erode):
+    // - Dilate bridges thin dark text strokes (2–6px) so text NEVER bleaches out
+    // - Erode pulls the bright side of sharp fold creases right back to the crease line so
+    //   95%+ of gray paper fold shadows vanish to pure snow-white #FFFFFF (OPPO Find X9 grade)!
+    val step = max(2, (max(w, h) / 360f).roundToInt())
+    val gw = max(24, (w + step - 1) / step)
+    val gh = max(24, (h + step - 1) / step)
     val bgL = FloatArray(gw * gh)
 
     for (gy in 0 until gh) {
@@ -949,9 +976,9 @@ object LichAmDocScannerEngine {
           while (x < x1) {
             val lv = labL[row + x]
             if (lv > maxL) maxL = lv
-            x += 2
+            x += 1
           }
-          y += 2
+          y += 1
         }
         bgL[gy * gw + gx] = maxL
       }
@@ -976,6 +1003,31 @@ object LichAmDocScannerEngine {
         for (x in 0 until gw) {
           var m = 0f
           for (k in a..b) if (tmp[k * gw + x] > m) m = tmp[k * gw + x]
+          dst[y * gw + x] = m
+        }
+      }
+      return dst
+    }
+
+    fun erode1D(src: FloatArray, rad: Int): FloatArray {
+      val tmp = FloatArray(gw * gh)
+      val dst = FloatArray(gw * gh)
+      for (y in 0 until gh) {
+        val row = y * gw
+        for (x in 0 until gw) {
+          var m = 255f
+          val a = max(0, x - rad)
+          val b = min(gw - 1, x + rad)
+          for (k in a..b) if (src[row + k] < m) m = src[row + k]
+          tmp[row + x] = m
+        }
+      }
+      for (y in 0 until gh) {
+        val a = max(0, y - rad)
+        val b = min(gh - 1, y + rad)
+        for (x in 0 until gw) {
+          var m = 255f
+          for (k in a..b) if (tmp[k * gw + x] < m) m = tmp[k * gw + x]
           dst[y * gw + x] = m
         }
       }
@@ -1015,11 +1067,9 @@ object LichAmDocScannerEngine {
       return dst
     }
 
-    // Smooth dual-scale L-channel background map: tracks glare & shadows while preserving thin text
-    val fine = blur1D(dilate1D(bgL, 2), 2)
-    val macro = blur1D(blur1D(dilate1D(bgL, 4), 4), 3)
-    val blended = FloatArray(gw * gh) { i -> fine[i] * 0.72f + macro[i] * 0.28f }
-    return LumaBackgroundMap(gw, gh, blended)
+    // Morphological Closing (rad=4 on ~360px grid ≈ 20px at 1800px) + gentle 2px smoothing
+    val closed = blur1D(erode1D(dilate1D(bgL, 4), 4), 2)
+    return LumaBackgroundMap(gw, gh, closed)
   }
 
   /**

@@ -48,11 +48,12 @@ object ImageProcessor {
     strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
+    skipAutoCrop: Boolean = false,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
       val bitmap = decodeSafeBitmap(originalPath, maxDim = 2400)
       try {
-        val detected = LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
+        val detected = if (skipAutoCrop) null else LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
         val validDetected = detected?.takeIf { it.confidence >= 0.45f }
         val useAutoCrop = validDetected != null
         val corners = validDetected?.corners ?: LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
@@ -75,7 +76,7 @@ object ImageProcessor {
 
         val summary =
           buildStraightenSummary(
-            autoCropped = useAutoCrop,
+            autoCropped = useAutoCrop || skipAutoCrop,
             deskewDeg = rendered.deskewDeg,
             dewarpPx = rendered.dewarpPx,
             strongDewarp = strongDewarpEnabled,

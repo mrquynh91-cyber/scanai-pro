@@ -330,7 +330,11 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun addScannedUris(uris: List<Uri>, defaultFilter: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED) {
+  fun addScannedUris(
+    uris: List<Uri>,
+    defaultFilter: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
+    skipAutoCrop: Boolean = false,
+  ) {
     if (uris.isEmpty()) return
     val ctx = getApplication<Application>()
     viewModelScope.launch {
@@ -348,6 +352,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 strongDewarpEnabled = false,
                 removeShadowEnabled = true,
                 sharpenTextEnabled = true,
+                skipAutoCrop = skipAutoCrop,
               )
             ScannedPage(
               id = UUID.randomUUID().toString(),
@@ -521,20 +526,25 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update { it.copy(activeMode = AiWorkspaceMode.AUDIT, isProcessingImage = true, errorMessage = null) }
     viewModelScope.launch {
       try {
+        // Preserve existing valid corners (never double-crop an ML Kit or user-adjusted page!)
         val res =
-          ImageProcessor.autoDetectAndProcessPage(
+          ImageProcessor.processPage(
             context = ctx,
             originalPath = page.originalPath,
+            corners = page.corners,
             filterMode = ScanFilterMode.COLOR_ENHANCED,
+            rotationDegrees = page.rotationDegrees,
             dewarpEnabled = true,
             strongDewarpEnabled = false,
             removeShadowEnabled = true,
             sharpenTextEnabled = true,
+            manualDeg = 0f,
+            manualArch = 0f,
+            manualTiltTop = 0f,
           )
         val restoredPage =
           page.copy(
             processedPath = res.processedPath,
-            corners = res.detectedCorners,
             filterMode = ScanFilterMode.COLOR_ENHANCED,
             dewarpEnabled = true,
             strongDewarpEnabled = false,
@@ -576,25 +586,30 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       _uiState.update { it.copy(isAnalyzingAi = true, errorMessage = null, statusMessage = null) }
       try {
         // In Scan AI (Chính) mode: ensure current page is first restored to OPPO Find X9 snow-white standard
+        // while preserving its exact corners (no double-crop!)
         var workingPages = state.pages
         if (state.activeMode == AiWorkspaceMode.AUDIT && workingPages.isNotEmpty()) {
           val curIdx = state.selectedPageIndex.coerceIn(0, workingPages.lastIndex)
           val curPage = workingPages[curIdx]
           if (curPage.filterMode != ScanFilterMode.COLOR_ENHANCED || !curPage.removeShadowEnabled || curPage.strongDewarpEnabled) {
             val res =
-              ImageProcessor.autoDetectAndProcessPage(
+              ImageProcessor.processPage(
                 context = ctx,
                 originalPath = curPage.originalPath,
+                corners = curPage.corners,
                 filterMode = ScanFilterMode.COLOR_ENHANCED,
+                rotationDegrees = curPage.rotationDegrees,
                 dewarpEnabled = true,
                 strongDewarpEnabled = false,
                 removeShadowEnabled = true,
                 sharpenTextEnabled = true,
+                manualDeg = 0f,
+                manualArch = 0f,
+                manualTiltTop = 0f,
               )
             val updatedCur =
               curPage.copy(
                 processedPath = res.processedPath,
-                corners = res.detectedCorners,
                 filterMode = ScanFilterMode.COLOR_ENHANCED,
                 dewarpEnabled = true,
                 strongDewarpEnabled = false,
