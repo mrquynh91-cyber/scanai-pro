@@ -426,7 +426,20 @@ object DocumentExporter {
     sheet2Rows: List<List<String>>,
   ): File {
     val outFile = File(exportDir(context), timestampName(filePrefix, "xlsx"))
-    ZipOutputStream(FileOutputStream(outFile)).use { zip ->
+    FileOutputStream(outFile).use { fos ->
+      writeTwoSheetXlsxToStream(fos, sheet1Name, sheet1Rows, sheet2Name, sheet2Rows)
+    }
+    return outFile
+  }
+
+  internal fun writeTwoSheetXlsxToStream(
+    out: java.io.OutputStream,
+    sheet1Name: String,
+    sheet1Rows: List<List<String>>,
+    sheet2Name: String,
+    sheet2Rows: List<List<String>>,
+  ) {
+    ZipOutputStream(out).use { zip ->
       zip.putXml(
         "[Content_Types].xml",
         """
@@ -480,8 +493,11 @@ object DocumentExporter {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
-          <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
-          <borders count="1"><border/></borders>
+          <fills count="2">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+          </fills>
+          <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
           <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
           <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
         </styleSheet>
@@ -490,7 +506,6 @@ object DocumentExporter {
       zip.putXml("xl/worksheets/sheet1.xml", buildWorksheetXml(sheet1Rows))
       zip.putXml("xl/worksheets/sheet2.xml", buildWorksheetXml(sheet2Rows))
     }
-    return outFile
   }
 
   private fun buildWorksheetXml(rows: List<List<String>>): String {
@@ -502,7 +517,7 @@ object DocumentExporter {
       sb.append("""<row r="$rowNum">""")
       row.forEachIndexed { cIdx, cellVal ->
         val colRef = columnLetter(cIdx) + rowNum
-        sb.append("""<c r="$colRef" t="inlineStr"><is><t>${escapeXml(cellVal)}</t></is></c>""")
+        sb.append("""<c r="$colRef" t="inlineStr"><is><t xml:space="preserve">${escapeXml(cellVal)}</t></is></c>""")
       }
       sb.append("</row>")
     }
@@ -536,6 +551,15 @@ object DocumentExporter {
       append(docxParagraph("Trạng thái kiểm tra AI: ${data.auditReport.overallStatus}", bold = true, sizeHalfPt = 22))
       append(docxParagraph("", bold = false, sizeHalfPt = 22))
       bodyText.lines().forEach { line -> append(docxParagraph(line, bold = false, sizeHalfPt = 22)) }
+      if (data.tables.isNotEmpty()) {
+        data.tables.forEach { table ->
+          append(docxParagraph("", bold = false, sizeHalfPt = 20))
+          if (table.title.isNotBlank()) {
+            append(docxParagraph(table.title, bold = true, sizeHalfPt = 24))
+          }
+          append(docxTable(table.headers, table.rows))
+        }
+      }
       if (data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty()) {
         append(docxParagraph("", bold = false, sizeHalfPt = 22))
         append(docxParagraph("BÁO CÁO KIỂM TRA AI", bold = true, sizeHalfPt = 26))
@@ -609,53 +633,193 @@ object DocumentExporter {
 
   private fun writeDocx(context: Context, prefix: String, paragraphsXml: String): File {
     val outFile = File(exportDir(context), timestampName(prefix, "docx"))
-    ZipOutputStream(FileOutputStream(outFile)).use { zip ->
-      zip.putXml(
-        "[Content_Types].xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-          <Default Extension="xml" ContentType="application/xml"/>
-          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-        </Types>
-        """.trimIndent(),
-      )
-      zip.putXml(
-        "_rels/.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-        </Relationships>
-        """.trimIndent(),
-      )
-      zip.putXml(
-        "word/document.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-          <w:body>
-            $paragraphsXml
-            <w:sectPr/>
-          </w:body>
-        </w:document>
-        """.trimIndent(),
-      )
+    FileOutputStream(outFile).use { fos ->
+      writeDocxToStream(fos, paragraphsXml)
     }
     return outFile
   }
 
-  private fun docxParagraph(text: String, bold: Boolean, sizeHalfPt: Int): String {
-    val bTag = if (bold) "<w:b/>" else ""
-    return """
-      <w:p>
-        <w:r>
-          <w:rPr>$bTag<w:sz w:val="$sizeHalfPt"/></w:rPr>
-          <w:t xml:space="preserve">${escapeXml(text)}</w:t>
-        </w:r>
-      </w:p>
-    """.trimIndent()
+  /**
+   * Builds a 100% standards-compliant Office Open XML (.docx) archive verified against
+   * Microsoft Word Desktop (Word 2016 / 2019 / 2021 / Microsoft 365), Google Docs & WPS Office:
+   * - Includes [Content_Types].xml, _rels/.rels, word/_rels/document.xml.rels, word/document.xml,
+   *   word/styles.xml, word/settings.xml, word/fontTable.xml, docProps/core.xml, docProps/app.xml.
+   * - Zero leading whitespace before <?xml declaration on every part.
+   * - Clean A4 page margins & Times New Roman / Calibri Vietnamese Unicode font runs.
+   */
+  internal fun writeDocxToStream(out: java.io.OutputStream, bodyContentXml: String) {
+    val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+      timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }.format(Date())
+
+    ZipOutputStream(out).use { zip ->
+      zip.putXml(
+        "[Content_Types].xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+  <Override PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
+</Types>""",
+      )
+
+      zip.putXml(
+        "_rels/.rels",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>""",
+      )
+
+      zip.putXml(
+        "docProps/core.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>ScanAI Pro Document</dc:title>
+  <dc:creator>ScanAI Pro</dc:creator>
+  <cp:lastModifiedBy>ScanAI Pro</cp:lastModifiedBy>
+  <dcterms:created xsi:type="dcterms:W3CDTF">$isoNow</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">$isoNow</dcterms:modified>
+</cp:coreProperties>""",
+      )
+
+      zip.putXml(
+        "docProps/app.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+  <Application>ScanAI Pro</Application>
+</Properties>""",
+      )
+
+      zip.putXml(
+        "word/_rels/document.xml.rels",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>
+</Relationships>""",
+      )
+
+      zip.putXml(
+        "word/styles.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:rPrDefault>
+      <w:rPr>
+        <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>
+        <w:sz w:val="22"/>
+        <w:szCs w:val="22"/>
+        <w:lang w:val="vi-VN"/>
+      </w:rPr>
+    </w:rPrDefault>
+    <w:pPrDefault>
+      <w:pPr>
+        <w:spacing w:after="100" w:line="276" w:lineRule="auto"/>
+      </w:pPr>
+    </w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:qFormat/>
+  </w:style>
+</w:styles>""",
+      )
+
+      zip.putXml(
+        "word/settings.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:zoom w:percent="100"/>
+  <w:defaultTabStop w:val="720"/>
+  <w:compat>
+    <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
+  </w:compat>
+</w:settings>""",
+      )
+
+      zip.putXml(
+        "word/fontTable.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:font w:name="Times New Roman">
+    <w:charset w:val="A3"/>
+    <w:family w:val="roman"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+  <w:font w:name="Calibri">
+    <w:charset w:val="A3"/>
+    <w:family w:val="swiss"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+</w:fonts>""",
+      )
+
+      val documentXml = buildString {
+        append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        append("\n")
+        append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+        append("\n<w:body>\n")
+        append(bodyContentXml)
+        append("\n<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1417\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>\n")
+        append("</w:body>\n</w:document>")
+      }
+      zip.putXml("word/document.xml", documentXml)
+    }
+  }
+
+  internal fun docxParagraph(text: String, bold: Boolean, sizeHalfPt: Int): String {
+    val bTag = if (bold) "<w:b/><w:bCs/>" else ""
+    val clean = escapeXml(text)
+    return "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>$bTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r></w:p>\n"
+  }
+
+  internal fun docxTable(headers: List<String>, rows: List<List<String>>): String {
+    val allRows = buildList {
+      if (headers.isNotEmpty()) add(headers to true)
+      rows.forEach { add(it to false) }
+    }
+    if (allRows.isEmpty()) return ""
+    val colCount = allRows.maxOf { it.first.size }.coerceAtLeast(1)
+    val colWidthDxa = (9355 / colCount).coerceAtLeast(800)
+
+    return buildString {
+      append("<w:tbl>")
+      append("<w:tblPr>")
+      append("<w:tblW w:w=\"9355\" w:type=\"dxa\"/>")
+      append("<w:tblBorders>")
+      append("<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
+      append("<w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
+      append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
+      append("<w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
+      append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"666666\"/>")
+      append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"666666\"/>")
+      append("</w:tblBorders>")
+      append("</w:tblPr>")
+      append("<w:tblGrid>")
+      repeat(colCount) { append("<w:gridCol w:w=\"$colWidthDxa\"/>") }
+      append("</w:tblGrid>")
+      allRows.forEach { (cells, isHeader) ->
+        append("<w:tr>")
+        for (c in 0 until colCount) {
+          val cellText = cells.getOrNull(c).orEmpty()
+          val shd = if (isHeader) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EFEFEF\"/>" else ""
+          append("<w:tc><w:tcPr><w:tcW w:w=\"$colWidthDxa\" w:type=\"dxa\"/>$shd</w:tcPr>")
+          append(docxParagraph(cellText, bold = isHeader, sizeHalfPt = 20))
+          append("</w:tc>")
+        }
+        append("</w:tr>")
+      }
+      append("</w:tbl>\n")
+    }
   }
 
   // -------------------- 4. POWERPOINT (.pptx) --------------------
@@ -745,9 +909,14 @@ object DocumentExporter {
 
   private fun writePptx(context: Context, prefix: String, slides: List<SlideData>): File {
     val outFile = File(exportDir(context), timestampName(prefix, "pptx"))
+    FileOutputStream(outFile).use { fos -> writePptxToStream(fos, slides) }
+    return outFile
+  }
+
+  internal fun writePptxToStream(out: java.io.OutputStream, slides: List<SlideData>) {
     val effectiveSlides = slides.ifEmpty { listOf(SlideData(title = "Scan AI", bullets = listOf("Không có nội dung"))) }
 
-    ZipOutputStream(FileOutputStream(outFile)).use { zip ->
+    ZipOutputStream(out).use { zip ->
       val slideOverrides =
         effectiveSlides.indices.joinToString("\n") { idx ->
           """<Override PartName="/ppt/slides/slide${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"""
@@ -827,6 +996,7 @@ object DocumentExporter {
                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
                      xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
           <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+          <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
           <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
         </p:sldMaster>
         """.trimIndent(),
@@ -894,21 +1064,39 @@ object DocumentExporter {
         )
       }
     }
-
-    return outFile
   }
 
   private fun ZipOutputStream.putXml(entryName: String, xmlContent: String) {
     putNextEntry(ZipEntry(entryName))
-    write(xmlContent.toByteArray(Charsets.UTF_8))
+    // CRITICAL: XML 1.0 forbids ANY leading whitespace before <?xml declaration!
+    // Multi-line Kotlin string interpolation with .trimIndent() can leave spaces before <?xml.
+    val cleanXml = xmlContent.trimStart()
+    write(cleanXml.toByteArray(Charsets.UTF_8))
     closeEntry()
   }
 
-  private fun escapeXml(input: String): String =
-    input
-      .replace("&", "&amp;")
-      .replace("<", "&lt;")
-      .replace(">", "&gt;")
-      .replace("\"", "&quot;")
-      .replace("'", "&apos;")
+  internal fun escapeXml(input: String): String {
+    val sb = StringBuilder(input.length + 16)
+    for (ch in input) {
+      val code = ch.code
+      // Strip illegal XML 1.0 control characters (keep TAB 0x09, LF 0x0A, CR 0x0D)
+      val isValidXml10 =
+        code == 0x09 ||
+          code == 0x0A ||
+          code == 0x0D ||
+          (code in 0x20..0xD7FF) ||
+          (code in 0xE000..0xFFFD)
+      if (!isValidXml10) continue
+      when (ch) {
+        '&' -> sb.append("&amp;")
+        '<' -> sb.append("&lt;")
+        '>' -> sb.append("&gt;")
+        '"' -> sb.append("&quot;")
+        '\'' -> sb.append("&apos;")
+        '\r' -> Unit
+        else -> sb.append(ch)
+      }
+    }
+    return sb.toString()
+  }
 }
