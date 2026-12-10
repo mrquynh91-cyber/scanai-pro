@@ -179,11 +179,13 @@ object SmartPdfEditorEngine {
   }
 
   private suspend fun detectTextLinesOffline(bitmap: Bitmap): List<DetectedTextLine> {
-    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
     return try {
+      val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+      recognizer = client
       val visionText =
         suspendCancellableCoroutine { cont ->
-          recognizer
+          client
             .process(InputImage.fromBitmap(bitmap, 0))
             .addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
             .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
@@ -214,11 +216,11 @@ object SmartPdfEditorEngine {
         }
       }
       lines
-    } catch (_: Exception) {
-      // Never block opening a PDF if OCR fails on a pure-image page; user can still use Freehand Box / Add Text
+    } catch (_: Throwable) {
+      // Never block opening a PDF if OCR fails; user can still use Freehand Box / Add Text
       emptyList()
     } finally {
-      runCatching { recognizer.close() }
+      runCatching { recognizer?.close() }
     }
   }
 

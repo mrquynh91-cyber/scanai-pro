@@ -15,3 +15,13 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep class com.scanai.app.data.model.** { *; }
+
+# Keep Google ML Kit Text Recognition, Document Scanner & Firebase ComponentRegistrar (loaded via reflection)
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_text_common.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_text_bundled_common.** { *; }
+-keep class com.google.android.gms.internal.mlkit_common.** { *; }
+-keep class com.google.firebase.components.** { *; }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
