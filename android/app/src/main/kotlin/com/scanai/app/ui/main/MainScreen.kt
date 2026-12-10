@@ -1599,7 +1599,7 @@ private fun BackendSettingsDialog(
         }
 
         Text(
-          text = "Chọn model Gemini 4 / 3.8 (mặc định gemini-4-hydrogen nhanh & chính xác)",
+          text = "Chọn model Gemini (mặc định gemini-3.5-flash-lite phản hồi nhanh ~1–3 giây)",
           style = MaterialTheme.typography.bodySmall,
           color = Color(0xFF475569),
         )

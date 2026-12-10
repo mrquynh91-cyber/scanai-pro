@@ -100,14 +100,34 @@ class BackendConfigStore(context: Context) {
     set(value) = prefs.edit().putString("personal_api_key", value.trim()).apply()
 
   var selectedModel: String
-    get() =
-      prefs.getString("gemini_model", ScanAiApiClient.DEFAULT_MODEL)?.trim()?.ifBlank {
-        ScanAiApiClient.DEFAULT_MODEL
-      } ?: ScanAiApiClient.DEFAULT_MODEL
+    get() {
+      val saved = prefs.getString("gemini_model", null)?.trim().orEmpty()
+      if (!prefs.getBoolean("migrated_fast_model_v102", false)) {
+        val migrated =
+          if (
+            saved.isBlank() ||
+              saved == "gemini-4-hydrogen" ||
+              saved == "gemini-4-argon" ||
+              saved == "gemini-2.5-flash"
+          ) {
+            ScanAiApiClient.DEFAULT_MODEL
+          } else {
+            saved
+          }
+        prefs
+          .edit()
+          .putString("gemini_model", migrated)
+          .putBoolean("migrated_fast_model_v102", true)
+          .apply()
+        return migrated
+      }
+      return saved.ifBlank { ScanAiApiClient.DEFAULT_MODEL }
+    }
     set(value) =
       prefs
         .edit()
         .putString("gemini_model", value.trim().ifBlank { ScanAiApiClient.DEFAULT_MODEL })
+        .putBoolean("migrated_fast_model_v102", true)
         .apply()
 
   var otaSource: String
@@ -131,18 +151,26 @@ class BackendConfigStore(context: Context) {
 
 object ScanAiApiClient {
   private const val DIRECT_GEMINI_ORIGIN = "https://generativelanguage.googleapis.com"
-  const val DEFAULT_MODEL = "gemini-4-hydrogen"
+  const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
   val SUPPORTED_MODELS =
     listOf(
+      "gemini-3.5-flash-lite",
+      "gemini-flash-lite-latest",
+      "gemini-3.8-flash",
       "gemini-4-hydrogen",
       "gemini-4-neon",
-      "gemini-4-argon",
       "gemini-4-carbon",
-      "gemini-3.8-flash",
-      "gemini-3.5-flash-lite",
     )
-  private val EXTRA_FALLBACK_MODELS =
-    listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+  private val FAST_FALLBACK_MODELS =
+    listOf(
+      "gemini-3.5-flash-lite",
+      "gemini-flash-lite-latest",
+      "gemini-3.8-flash",
+      "gemini-flash-latest",
+    )
+
+  /** Caches models that recently returned 404/429/503 so we never waste round-trips retrying them. */
+  private val modelCooldownUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
   private val json = Json {
     ignoreUnknownKeys = true
@@ -152,9 +180,9 @@ object ScanAiApiClient {
 
   private val client =
     OkHttpClient.Builder()
-      .connectTimeout(30, TimeUnit.SECONDS)
-      .readTimeout(150, TimeUnit.SECONDS)
-      .writeTimeout(90, TimeUnit.SECONDS)
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(90, TimeUnit.SECONDS)
+      .writeTimeout(45, TimeUnit.SECONDS)
       .build()
 
   suspend fun checkProxyHealth(proxyUrl: String): String =
@@ -206,11 +234,13 @@ object ScanAiApiClient {
     imagePaths: List<String>,
     documentText: String?,
     instruction: String,
+    maxImageEdge: Int = 1280,
+    jpegQuality: Int = 78,
   ): JsonArray = buildJsonArray {
     imagePaths.forEach { path ->
       val f = File(path)
       if (f.exists() && f.length() > 0) {
-        add(encodeFilePart(path, "image/jpeg"))
+        add(encodeResizedJpegPart(path, maxEdge = maxImageEdge, quality = jpegQuality))
       }
     }
     if (!documentText.isNullOrBlank()) {
@@ -224,12 +254,33 @@ object ScanAiApiClient {
     addJsonObject { put("text", instruction) }
   }
 
+  internal fun buildOrderedCandidateModels(
+    preferredModel: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ): List<String> {
+    val cleanPreferred = preferredModel.trim().ifBlank { DEFAULT_MODEL }
+    val ordered = (listOf(cleanPreferred) + FAST_FALLBACK_MODELS).distinct()
+    val healthy = ordered.filter { (modelCooldownUntilMs[it] ?: 0L) <= nowMs }
+    return if (healthy.isNotEmpty()) healthy else ordered
+  }
+
+  private fun markModelCooldown(model: String, httpCode: Int) {
+    val durationMs =
+      when (httpCode) {
+        404 -> 30 * 60_000L // Model unavailable on key -> skip for 30 min
+        429, 503 -> 3 * 60_000L // Overloaded / quota exceeded -> skip for 3 min
+        else -> return
+      }
+    modelCooldownUntilMs[model] = System.currentTimeMillis() + durationMs
+  }
+
   private fun callGeminiWithFallback(
     endpoint: GeminiEndpointConfig,
     systemPrompt: String,
     contents: JsonArray,
     expectJson: Boolean,
     temperature: Double,
+    maxOutputTokens: Int? = null,
   ): Pair<String, String> {
     if (!endpoint.isReady) {
       error("Chưa cấu hình Cloudflare Worker URL hoặc Gemini API Key trong Cài đặt.")
@@ -250,6 +301,9 @@ object ScanAiApiClient {
         if (expectJson) {
           put("responseMimeType", "application/json")
         }
+        if (maxOutputTokens != null) {
+          put("maxOutputTokens", maxOutputTokens)
+        }
       }
     }
 
@@ -257,12 +311,8 @@ object ScanAiApiClient {
     val mediaType = "application/json; charset=utf-8".toMediaType()
     var lastError = "Không thể kết nối máy chủ Gemini AI"
 
-    // Try user's selected model first, then seamlessly fallback through supported & stable flash models
-    val candidateModels =
-      (listOf(endpoint.preferredModel.trim().ifBlank { DEFAULT_MODEL }) +
-          SUPPORTED_MODELS +
-          EXTRA_FALLBACK_MODELS)
-        .distinct()
+    // Try healthy preferred model first, then immediately jump to live-verified fast models
+    val candidateModels = buildOrderedCandidateModels(endpoint.preferredModel)
 
     for (model in candidateModels) {
       val baseOrigin = if (endpoint.useProxy) endpoint.cleanProxyUrl else DIRECT_GEMINI_ORIGIN
@@ -286,13 +336,16 @@ object ScanAiApiClient {
       client.newCall(reqBuilder.build()).execute().use { resp ->
         val respBody = resp.body?.string().orEmpty()
         if (resp.isSuccessful) {
+          modelCooldownUntilMs.remove(model)
           val text = extractCandidateText(respBody)
           return text to model
         }
         val errMsg = extractApiErrorMessage(respBody, resp.code)
         lastError = errMsg
-        // Retry next fallback model on 404/429/503
-        if (resp.code !in setOf(404, 429, 503)) {
+        // Cache failing model on 404/429/503 and jump immediately to fast fallback
+        if (resp.code in setOf(404, 429, 503)) {
+          markModelCooldown(model, resp.code)
+        } else {
           error(errMsg)
         }
       }
@@ -643,7 +696,9 @@ object ScanAiApiClient {
           putJsonArray("parts") {
             imagePath?.let { path ->
               val f = File(path)
-              if (f.exists() && f.length() > 0) add(encodeFilePart(path, "image/jpeg"))
+              if (f.exists() && f.length() > 0) {
+                add(encodeResizedJpegPart(path, maxEdge = 1280, quality = 78))
+              }
             }
             val prompt =
               if (!contextText.isNullOrBlank()) {
@@ -804,7 +859,7 @@ object ScanAiApiClient {
         imagePaths.forEach { path ->
           val f = File(path)
           if (f.exists() && f.length() > 0) {
-            add(encodeResizedJpegPart(path, maxEdge = 1600, quality = 85))
+            add(encodeResizedJpegPart(path, maxEdge = 1500, quality = 82))
           }
         }
         if (!documentText.isNullOrBlank()) {
@@ -835,6 +890,7 @@ object ScanAiApiClient {
           contents = contents,
           expectJson = false,
           temperature = 0.1,
+          maxOutputTokens = 8192,
         )
 
       onStageChange?.invoke("Đang tạo mã vạch/QR chuẩn & hoàn tất...")
