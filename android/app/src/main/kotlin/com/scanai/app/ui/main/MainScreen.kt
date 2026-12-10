@@ -786,7 +786,7 @@ private fun EmptyScanHero(
           ) {
             Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Thư viện ảnh", maxLines = 1)
+            Text("Thư viện", maxLines = 1)
           }
           OutlinedButton(
             onClick = onMlKitScanClick,
@@ -795,7 +795,7 @@ private fun EmptyScanHero(
           ) {
             Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Quét nhiều trang", maxLines = 1)
+            Text("Nhiều trang", maxLines = 1)
           }
         }
       }

@@ -216,4 +216,19 @@ class LichAmDocScannerGuardsTest {
     val sb = outStamp and 0xFF
     assertTrue("Expected vivid red stamp preserved in LAB (R=$sr, G=$sg, B=$sb)", sr - sg >= 65 && sr - sb >= 65)
   }
+
+  @Test
+  fun zhang3dAspectRatioRecoversTrueA5PortraitFromForeshortenedTrapezoid() {
+    // Real obliquely photographed portrait A5 EMS receipt (topW=392, botW=587, sideH~620 -> naive W/H=0.934!)
+    val tiltedTrapezoid =
+      listOf(
+        doubleArrayOf(210.0, 210.0), // TL
+        doubleArrayOf(602.0, 210.0), // TR
+        doubleArrayOf(700.0, 825.0), // BR
+        doubleArrayOf(113.0, 825.0), // BL
+      )
+    val recovered = LichAmDocScannerEngine.estimateTruePerspectiveAspectRatio(tiltedTrapezoid, 810, 1080)
+    // True ISO A5 portrait aspect ratio is ~0.707; Zhang 3D must un-squish naive 0.934 down near 0.60..0.78!
+    assertTrue("Expected Zhang 3D ratio near A5 portrait (0.60..0.78), got $recovered", recovered in 0.60..0.78)
+  }
 }

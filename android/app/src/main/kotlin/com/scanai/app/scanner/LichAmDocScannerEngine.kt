@@ -1139,6 +1139,85 @@ object LichAmDocScannerEngine {
   }
 
   /**
+   * Zhang & He (Microsoft Research) closed-form 3D projective rectangle aspect-ratio recovery.
+   * When a document is photographed at an oblique pitch angle (strong trapezoid foreshortening),
+   * naive 2D edge lengths (max(topW, botW) / max(leftH, rightH)) squish the sheet toward a square.
+   * This recovers the TRUE physical width/height ratio (e.g. exact 1:1.414 A4/A5 proportions &
+   * perfectly round stamp circles) from the 4 corners [TL, TR, BR, BL] in pixel coordinates!
+   */
+  internal fun estimateTruePerspectiveAspectRatio(
+    srcPts: List<DoubleArray>,
+    imgW: Int,
+    imgH: Int,
+  ): Double {
+    val topW = hypot(srcPts[1][0] - srcPts[0][0], srcPts[1][1] - srcPts[0][1])
+    val botW = hypot(srcPts[2][0] - srcPts[3][0], srcPts[2][1] - srcPts[3][1])
+    val leftH = hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1])
+    val rightH = hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1])
+    val avgW = (topW + botW) * 0.5
+    val avgH = (leftH + rightH) * 0.5
+    val fallback2D = (avgW / max(1.0, avgH)).coerceIn(0.35, 2.85)
+
+    // If perspective foreshortening is negligible (camera nearly perpendicular overhead), 2D ratio is exact
+    val wAsym = abs(topW - botW) / max(1.0, max(topW, botW))
+    val hAsym = abs(leftH - rightH) / max(1.0, max(leftH, rightH))
+    if (max(wAsym, hAsym) < 0.04) {
+      return fallback2D
+    }
+
+    val u0 = imgW * 0.5
+    val v0 = imgH * 0.5
+    // m1=TL, m2=TR, m3=BL, m4=BR centered at image principal point
+    val m1 = doubleArrayOf(srcPts[0][0] - u0, srcPts[0][1] - v0, 1.0)
+    val m2 = doubleArrayOf(srcPts[1][0] - u0, srcPts[1][1] - v0, 1.0)
+    val m3 = doubleArrayOf(srcPts[3][0] - u0, srcPts[3][1] - v0, 1.0)
+    val m4 = doubleArrayOf(srcPts[2][0] - u0, srcPts[2][1] - v0, 1.0)
+
+    fun cross3(a: DoubleArray, b: DoubleArray): DoubleArray =
+      doubleArrayOf(
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+      )
+    fun dot3(a: DoubleArray, b: DoubleArray): Double = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    val m1xm4 = cross3(m1, m4)
+    val m2xm4 = cross3(m2, m4)
+    val m3xm4 = cross3(m3, m4)
+    val d2 = dot3(m2xm4, m3)
+    val d3 = dot3(m3xm4, m2)
+    if (abs(d2) < 1e-9 || abs(d3) < 1e-9) return fallback2D
+
+    val k2 = dot3(m1xm4, m3) / d2
+    val k3 = dot3(m1xm4, m2) / d3
+    val n2 = doubleArrayOf(k2 * m2[0] - m1[0], k2 * m2[1] - m1[1], k2 * m2[2] - m1[2])
+    val n3 = doubleArrayOf(k3 * m3[0] - m1[0], k3 * m3[1] - m1[1], k3 * m3[2] - m1[2])
+
+    val longEdge = max(imgW, imgH).toDouble()
+    val fPrior = 0.85 * longEdge // Typical 24mm-equivalent smartphone main lens
+    val denom = n2[2] * n3[2]
+    val f2 =
+      if (abs(denom) > 1e-6) {
+        val f2Est = -(n2[0] * n3[0] + n2[1] * n3[1]) / denom
+        if (f2Est > 0.0 && f2Est.isFinite()) {
+          clampD(f2Est, (0.55 * longEdge) * (0.55 * longEdge), (1.80 * longEdge) * (1.80 * longEdge))
+        } else {
+          fPrior * fPrior
+        }
+      } else {
+        fPrior * fPrior
+      }
+
+    val numSq = n2[0] * n2[0] + n2[1] * n2[1] + f2 * n2[2] * n2[2]
+    val denSq = n3[0] * n3[0] + n3[1] * n3[1] + f2 * n3[2] * n3[2]
+    if (numSq <= 1e-9 || denSq <= 1e-9) return fallback2D
+
+    val zhangRatio = sqrt(numSq / denSq)
+    if (!zhangRatio.isFinite()) return fallback2D
+    return clampD(zhangRatio, 0.38, 2.65)
+  }
+
+  /**
    * Full 5-Pass Document Restoration matching Lịch Âm VN v3.4.1 (OPPO Find X9 AI-Grade).
    */
   fun renderWarpedDocument(
@@ -1156,8 +1235,23 @@ object LichAmDocScannerEngine {
     val leftH = hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1])
     val rightH = hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1])
 
-    var outW = max(240, max(topW, botW).roundToInt())
-    var outH = max(240, max(leftH, rightH).roundToInt())
+    // Recover TRUE 3D physical paper aspect ratio (fixes foreshortened/squished output on angled shots!)
+    val trueAspect = estimateTruePerspectiveAspectRatio(srcPts, sw, sh)
+    val baseW = max(topW, botW)
+    val baseH = max(leftH, rightH)
+    var outW: Int
+    var outH: Int
+    if (trueAspect >= 1.0) {
+      // Landscape sheet: anchor on longest edge and compute exact height from 3D ratio
+      val targetW = max(baseW, baseH * trueAspect)
+      outW = max(240, targetW.roundToInt())
+      outH = max(240, (targetW / trueAspect).roundToInt())
+    } else {
+      // Portrait sheet: anchor on longest edge and compute exact width from 3D ratio
+      val targetH = max(baseH, baseW / trueAspect)
+      outH = max(240, targetH.roundToInt())
+      outW = max(240, (targetH * trueAspect).roundToInt())
+    }
     val scale = min(1.0, opts.maxOutDim.toDouble() / max(outW, outH))
     outW = max(200, (outW * scale).roundToInt())
     outH = max(200, (outH * scale).roundToInt())
