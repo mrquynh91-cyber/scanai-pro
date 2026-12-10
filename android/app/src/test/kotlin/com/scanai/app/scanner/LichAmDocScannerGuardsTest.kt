@@ -231,4 +231,47 @@ class LichAmDocScannerGuardsTest {
     // True ISO A5 portrait aspect ratio is ~0.707; Zhang 3D must un-squish naive 0.934 down near 0.60..0.78!
     assertTrue("Expected Zhang 3D ratio near A5 portrait (0.60..0.78), got $recovered", recovered in 0.60..0.78)
   }
+
+  @Test
+  fun houghQuadDetectorIsolatesMainReceiptWhenAdjacentWhitePaperTouchesCorner() {
+    // Reproduce exact user scenario: 240x320 blue desk (score=20, luma=135),
+    // main white EMS receipt at x=75..195, y=80..235 (score=245, luma=248),
+    // PLUS a second white sheet overlapping bottom-left x=15..80, y=185..310 (touching at x=75..80!)
+    val w = 240
+    val h = 320
+    val score = IntArray(w * h) { 20 }
+    val luma = FloatArray(w * h) { 135f }
+
+    // Draw second touching white paper on bottom-left
+    for (y in 185..310) {
+      for (x in 15..80) {
+        score[y * w + x] = 240
+        luma[y * w + x] = 245f
+      }
+    }
+    // Draw subtle dark shadow seam along left edge of main receipt where papers touch
+    for (y in 185..235) {
+      for (x in 74..76) {
+        score[y * w + x] = 95
+        luma[y * w + x] = 140f
+      }
+    }
+    // Draw main EMS receipt (76..196, 80..235)
+    for (y in 80..235) {
+      for (x in 76..196) {
+        score[y * w + x] = 245
+        luma[y * w + x] = 248f
+      }
+    }
+
+    val result = LichAmDocScannerEngine.detectPaperCornersHough(score, luma, w, h)
+    assertTrue("Expected Hough fallback to detect main receipt despite touching paper", result != null)
+    val corners = result!!.corners
+    assertEquals(4, corners.size)
+    // Check TL ≈ (76/240=0.317, 80/320=0.250) and BR ≈ (196/240=0.817, 235/320=0.734)
+    assertTrue("TL.x=${corners[0].x} should be near 0.317 (not dragged left to 0.06!)", corners[0].x in 0.27f..0.36f)
+    assertTrue("TL.y=${corners[0].y} should be near 0.250", corners[0].y in 0.21f..0.29f)
+    assertTrue("BR.x=${corners[2].x} should be near 0.817", corners[2].x in 0.77f..0.86f)
+    assertTrue("BR.y=${corners[2].y} should be near 0.734 (not dragged down to 0.97!)", corners[2].y in 0.69f..0.78f)
+  }
 }

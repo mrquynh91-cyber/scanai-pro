@@ -286,7 +286,7 @@ fun MultiPageCameraDialog(
                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                           try {
                             val nowMs = SystemClock.elapsedRealtime()
-                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 150L) {
+                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 110L) {
                               lastAnalyzedMs = nowMs
                               val grid = extract16x16LumaGrid(imageProxy)
                               val decision =

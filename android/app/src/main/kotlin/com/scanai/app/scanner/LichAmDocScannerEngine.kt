@@ -777,7 +777,14 @@ object LichAmDocScannerEngine {
       }
     }
 
-    val finalPadded = bestFinalPadded ?: return null
+    val finalPadded = bestFinalPadded
+    if (finalPadded == null || bestCandRect < 0.85) {
+      val houghResult = detectPaperCornersHough(score, lumaArr, w, h)
+      if (houghResult != null && (finalPadded == null || houghResult.confidence >= bestCandRect.toFloat())) {
+        return houghResult
+      }
+      if (finalPadded == null) return null
+    }
 
     // 4. Subtract 20px padding -> convert to normalized [0..1] + clean inward trim on interior edges
     //    so dark corner wedges at the top/sides are 100% eliminated without clipping edge text!
@@ -803,12 +810,336 @@ object LichAmDocScannerEngine {
 
     val areaRatio = clampF((bestCandArea.toDouble() / (w * h)).toFloat(), 0f, 0.99f)
     if (!isSafeAutoCropQuad(trimmed, w, h, areaRatio)) {
-      return null
+      return detectPaperCornersHough(score, lumaArr, w, h)
     }
     val contrastSignal = clampF(((bgSat * 0.5 + abs(220.0 - bgLuma) * 0.6) / 100.0).toFloat(), 0.35f, 1.0f)
     val confidence = clampF((bestCandRect * 0.65 + contrastSignal * 0.35).toFloat(), 0f, 1f)
 
     return PaperDetectionResult(corners = trimmed, confidence = confidence, areaRatio = areaRatio)
+  }
+
+  /**
+   * Stage-2 Polar-Hough 4-Edge Quad Detector (handles touching/overlapping adjacent white papers,
+   * cluttered desks, cards, cables, and rotated receipts where connected-component blobs merge
+   * into an L-shape!).
+   *
+   * Uses gradient-oriented polar Hough voting on the combined paperness + luma-seam gradient,
+   * intersects roughly-perpendicular parallel line pairs, and ranks candidate quads by interior
+   * white-paper uniformity, 4-edge outward contrast, and center proximity.
+   */
+  internal fun detectPaperCornersHough(
+    score: IntArray,
+    lumaArr: FloatArray,
+    w: Int,
+    h: Int,
+  ): PaperDetectionResult? {
+    if (w < 40 || h < 40 || score.size < w * h || lumaArr.size < w * h) return null
+
+    // 1. Light 3x3 box blur on score & luma to suppress inner text strokes while keeping outer paper edges
+    val sBlur = FloatArray(w * h)
+    val lBlur = FloatArray(w * h)
+    for (y in 0 until h) {
+      val ym = max(0, y - 1) * w
+      val y0 = y * w
+      val yp = min(h - 1, y + 1) * w
+      for (x in 0 until w) {
+        val xm = max(0, x - 1)
+        val xp = min(w - 1, x + 1)
+        sBlur[y0 + x] =
+          (score[ym + xm] + score[ym + x] + score[ym + xp] +
+            score[y0 + xm] + score[y0 + x] + score[y0 + xp] +
+            score[yp + xm] + score[yp + x] + score[yp + xp]) / 9f
+        lBlur[y0 + x] =
+          (lumaArr[ym + xm] + lumaArr[ym + x] + lumaArr[ym + xp] +
+            lumaArr[y0 + xm] + lumaArr[y0 + x] + lumaArr[y0 + xp] +
+            lumaArr[yp + xm] + lumaArr[yp + x] + lumaArr[yp + xp]) / 9f
+      }
+    }
+
+    // 2. Gradient magnitude & orientation (combining paperness edge + luma shadow seam between touching papers)
+    val innerW = w - 2
+    val innerH = h - 2
+    val mags = FloatArray(innerW * innerH)
+    val gxs = FloatArray(innerW * innerH)
+    val gys = FloatArray(innerW * innerH)
+    for (y in 1 until h - 1) {
+      val row = y * w
+      val outRow = (y - 1) * innerW
+      for (x in 1 until w - 1) {
+        val gxS = sBlur[row + x + 1] - sBlur[row + x - 1]
+        val gyS = sBlur[(y + 1) * w + x] - sBlur[(y - 1) * w + x]
+        val magS = hypot(gxS.toDouble(), gyS.toDouble()).toFloat()
+
+        val gxL = lBlur[row + x + 1] - lBlur[row + x - 1]
+        val gyL = lBlur[(y + 1) * w + x] - lBlur[(y - 1) * w + x]
+        val magL = hypot(gxL.toDouble(), gyL.toDouble()).toFloat()
+
+        val idx = outRow + (x - 1)
+        if (magS >= magL * 0.8f) {
+          gxs[idx] = gxS
+          gys[idx] = gyS
+        } else {
+          gxs[idx] = gxL
+          gys[idx] = gyL
+        }
+        mags[idx] = max(magS, magL * 0.75f)
+      }
+    }
+
+    val sortedMags = mags.copyOf().apply { sort() }
+    val p88 = sortedMags[clampI((sortedMags.size * 0.88).toInt(), 0, sortedMags.lastIndex)]
+    val thMag = max(28f, p88)
+
+    // 3. Gradient-oriented Polar Hough voting: x*cos(a) + y*sin(a) = rho
+    val diag = hypot(w.toDouble(), h.toDouble()).toInt() + 2
+    val rhoStep = 2
+    val numRho = (2 * diag) / rhoStep + 1
+    val acc = FloatArray(180 * numRho)
+    val cosT = DoubleArray(180) { a -> cos(Math.toRadians(a.toDouble())) }
+    val sinT = DoubleArray(180) { a -> sin(Math.toRadians(a.toDouble())) }
+
+    for (iy in 0 until innerH) {
+      val y = iy + 1
+      val row = iy * innerW
+      for (ix in 0 until innerW) {
+        val idx = row + ix
+        val m = mags[idx]
+        if (m < thMag) continue
+        val x = ix + 1
+        var deg = Math.toDegrees(atan2(gys[idx].toDouble(), gxs[idx].toDouble())) % 180.0
+        if (deg < 0.0) deg += 180.0
+        val ai0 = deg.roundToInt() % 180
+        val wgt = min(m, 120f) / 120f
+        for (da in -2..2) {
+          val ai = (ai0 + da + 180) % 180
+          val rho = x * cosT[ai] + y * sinT[ai]
+          val ri = ((rho + diag) / rhoStep).roundToInt()
+          if (ri in 0 until numRho) {
+            val kW = if (da == 0) 1.0f else if (abs(da) == 1) 0.7f else 0.4f
+            acc[ai * numRho + ri] += wgt * kW
+          }
+        }
+      }
+    }
+
+    // 4. Extract up to 20 distinct Hough lines via non-maximum suppression
+    data class HoughLine(val votes: Float, val angleDeg: Int, val rho: Double)
+    val peaks = ArrayList<HoughLine>(20)
+    val accWork = acc.copyOf()
+    repeat(20) {
+      var bestIdx = -1
+      var bestVal = 12f
+      for (i in accWork.indices) {
+        if (accWork[i] > bestVal) {
+          bestVal = accWork[i]
+          bestIdx = i
+        }
+      }
+      if (bestIdx < 0) return@repeat
+      val ai = bestIdx / numRho
+      val ri = bestIdx - ai * numRho
+      val rho = (ri * rhoStep - diag).toDouble()
+      peaks.add(HoughLine(bestVal, ai, rho))
+
+      for (da in -8..8) {
+        val rawA = ai + da
+        val a2 = (rawA + 180) % 180
+        val rCenter =
+          if (rawA < 0 || rawA >= 180) ((-rho + diag) / rhoStep).roundToInt() else ri
+        val rLo = max(0, rCenter - 7)
+        val rHi = min(numRho - 1, rCenter + 7)
+        val rowOff = a2 * numRho
+        for (rIdx in rLo..rHi) accWork[rowOff + rIdx] = 0f
+      }
+    }
+    if (peaks.size < 4) return null
+
+    fun angDiff(a1: Int, a2: Int): Int {
+      val d = abs(a1 - a2) % 180
+      return min(d, 180 - d)
+    }
+
+    fun intersectPolar(l1: HoughLine, l2: HoughLine): DoubleArray? {
+      val c1 = cosT[l1.angleDeg]
+      val s1 = sinT[l1.angleDeg]
+      val c2 = cosT[l2.angleDeg]
+      val s2 = sinT[l2.angleDeg]
+      val det = c1 * s2 - c2 * s1
+      if (abs(det) < 0.25) return null
+      val x = (l1.rho * s2 - l2.rho * s1) / det
+      val y = (c1 * l2.rho - c2 * l1.rho) / det
+      return doubleArrayOf(x, y)
+    }
+
+    // 5. Pair near-parallel opposite lines separated by >= 20% of min(w, h)
+    data class LinePair(val i: Int, val j: Int, val angleDeg: Int)
+    val minSep = min(w, h) * 0.20
+    val pairs = ArrayList<LinePair>()
+    for (i in peaks.indices) {
+      for (j in i + 1 until peaks.size) {
+        val l1 = peaks[i]
+        val l2 = peaks[j]
+        if (angDiff(l1.angleDeg, l2.angleDeg) <= 14) {
+          val dot = cosT[l1.angleDeg] * cosT[l2.angleDeg] + sinT[l1.angleDeg] * sinT[l2.angleDeg]
+          val r2Eff = if (dot < 0.0) -l2.rho else l2.rho
+          if (abs(l1.rho - r2Eff) >= minSep) {
+            pairs.add(LinePair(i, j, if (l1.votes >= l2.votes) l1.angleDeg else l2.angleDeg))
+          }
+        }
+      }
+    }
+    if (pairs.size < 2) return null
+
+    // 6. Intersect roughly-perpendicular pairs & score candidate quads
+    var bestScore = -1e9
+    var bestCorners: List<NormPoint>? = null
+    var bestAreaRatio = 0f
+    var bestConfidence = 0f
+    val cxImg = w * 0.5
+    val cyImg = h * 0.5
+
+    for (p1 in pairs.indices) {
+      for (p2 in p1 + 1 until pairs.size) {
+        val pair1 = pairs[p1]
+        val pair2 = pairs[p2]
+        if (abs(angDiff(pair1.angleDeg, pair2.angleDeg) - 90) > 22) continue
+
+        val l1a = peaks[pair1.i]
+        val l1b = peaks[pair1.j]
+        val l2a = peaks[pair2.i]
+        val l2b = peaks[pair2.j]
+
+        val c0 = intersectPolar(l1a, l2a) ?: continue
+        val c1 = intersectPolar(l1a, l2b) ?: continue
+        val c2 = intersectPolar(l1b, l2b) ?: continue
+        val c3 = intersectPolar(l1b, l2a) ?: continue
+        val rawPts = listOf(c0, c1, c2, c3)
+        if (rawPts.any { !it[0].isFinite() || !it[1].isFinite() || it[0] < -6.0 || it[0] > w + 6.0 || it[1] < -6.0 || it[1] > h + 6.0 }) {
+          continue
+        }
+
+        val ordered = orderCornersTLTRBRBL(rawPts)
+        val area = quadArea(ordered)
+        val ar = area / (w.toDouble() * h.toDouble())
+        if (ar < 0.14 || ar > 0.96) continue
+
+        val normPts =
+          ordered.map { p ->
+            NormPoint(
+              clampF((p[0] / w).toFloat(), 0f, 1f),
+              clampF((p[1] / h).toFloat(), 0f, 1f),
+            )
+          }
+        if (!isSafeAutoCropQuad(normPts, w, h, ar.toFloat())) continue
+
+        // Interior 10x10 bilinear grid uniformity check (true white paper has high brightFrac)
+        var inSum = 0.0
+        var inBright = 0
+        val gridN = 10
+        for (ui in 0 until gridN) {
+          val u = 0.08 + 0.84 * ui / (gridN - 1)
+          for (vi in 0 until gridN) {
+            val v = 0.08 + 0.84 * vi / (gridN - 1)
+            val px =
+              (1 - u) * (1 - v) * ordered[0][0] +
+                u * (1 - v) * ordered[1][0] +
+                u * v * ordered[2][0] +
+                (1 - u) * v * ordered[3][0]
+            val py =
+              (1 - u) * (1 - v) * ordered[0][1] +
+                u * (1 - v) * ordered[1][1] +
+                u * v * ordered[2][1] +
+                (1 - u) * v * ordered[3][1]
+            val ix = clampI(px.roundToInt(), 0, w - 1)
+            val iy = clampI(py.roundToInt(), 0, h - 1)
+            val sv = score[iy * w + ix]
+            inSum += sv
+            if (sv >= 135) inBright++
+          }
+        }
+        val brightFrac = inBright.toDouble() / (gridN * gridN)
+        if (brightFrac < 0.68) continue
+        val meanInScore = inSum / (gridN * gridN)
+
+        // 4-edge inward white paper & outward contrast check
+        val mx = ordered.sumOf { it[0] } * 0.25
+        val my = ordered.sumOf { it[1] } * 0.25
+        val edgeContrasts = DoubleArray(4)
+        var minEdgeInBright = 1.0
+        for (k in 0 until 4) {
+          val a = ordered[k]
+          val b = ordered[(k + 1) % 4]
+          val dx = b[0] - a[0]
+          val dy = b[1] - a[1]
+          val elen = max(1.0, hypot(dx, dy))
+          var nx = dy / elen
+          var ny = -dx / elen
+          if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+            nx = -nx
+            ny = -ny
+          }
+          var inEdgeSum = 0.0
+          var inEdgeBright = 0
+          var outEdgeSum = 0.0
+          var outEdgeCnt = 0
+          val samples = 12
+          for (si in 0 until samples) {
+            val t = 0.12 + 0.76 * si / (samples - 1)
+            val ex = a[0] + t * dx
+            val ey = a[1] + t * dy
+            val ix1 = clampI((ex - nx * 4.0).roundToInt(), 0, w - 1)
+            val iy1 = clampI((ey - ny * 4.0).roundToInt(), 0, h - 1)
+            val iv = score[iy1 * w + ix1]
+            inEdgeSum += iv
+            if (iv >= 120) inEdgeBright++
+            val ix2 = (ex + nx * 6.0).roundToInt()
+            val iy2 = (ey + ny * 6.0).roundToInt()
+            if (ix2 in 0 until w && iy2 in 0 until h) {
+              outEdgeSum += score[iy2 * w + ix2]
+              outEdgeCnt++
+            }
+          }
+          val eb = inEdgeBright.toDouble() / samples
+          if (eb < minEdgeInBright) minEdgeInBright = eb
+          val meanInE = inEdgeSum / samples
+          val meanOutE = if (outEdgeCnt > 0) outEdgeSum / outEdgeCnt else 0.0
+          edgeContrasts[k] = max(0.0, meanInE - meanOutE)
+        }
+        if (minEdgeInBright < 0.55) continue
+        val sortedEc = edgeContrasts.sortedArray()
+        // At least 3 of 4 edges must strongly separate white paper from desk/table
+        if (sortedEc[1] < 45.0) continue
+
+        val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
+        val qScore =
+          brightFrac * 3.0 +
+            (meanInScore / 255.0) * 1.5 +
+            (edgeContrasts.sum() / (4.0 * 220.0)) * 2.2 +
+            (sortedEc[0] / 220.0) * 0.8 +
+            min(ar, 0.70) * 0.9 -
+            centerDist * 0.8
+
+        if (qScore > bestScore) {
+          bestScore = qScore
+          val cxN = normPts.sumOf { it.x.toDouble() }.toFloat() / 4f
+          val cyN = normPts.sumOf { it.y.toDouble() }.toFloat() / 4f
+          bestCorners =
+            normPts.map { p ->
+              val tx =
+                if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cxN - p.x) * 0.004f, 0.001f, 0.999f)
+              val ty =
+                if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cyN - p.y) * 0.004f, 0.001f, 0.999f)
+              NormPoint(tx, ty)
+            }
+          bestAreaRatio = clampF(ar.toFloat(), 0f, 0.99f)
+          bestConfidence = clampF((brightFrac * 0.6 + min(1.0, edgeContrasts.average() / 160.0) * 0.4).toFloat(), 0.72f, 0.98f)
+        }
+      }
+    }
+
+    val chosen = bestCorners ?: return null
+    if (!isSafeAutoCropQuad(chosen, w, h, bestAreaRatio)) return null
+    return PaperDetectionResult(corners = chosen, confidence = bestConfidence, areaRatio = bestAreaRatio)
   }
 
   /* ==================== 2. 3x3 HOMOGRAPHY & OPPO-GRADE ENHANCEMENT ==================== */

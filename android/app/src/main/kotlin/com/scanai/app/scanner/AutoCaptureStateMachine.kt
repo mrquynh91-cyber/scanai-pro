@@ -27,9 +27,9 @@ data class AutoCaptureDecision(
  */
 class AutoCaptureStateMachine(
   private val holdDurationMs: Long = 850L,
-  private val postCaptureCooldownMs: Long = 1100L,
+  private val postCaptureCooldownMs: Long = 1000L,
   private val maxSteadyDiff: Float = 7.5f,
-  private val minSwapDiffFromCaptured: Float = 15.0f,
+  private val minSwapDiffFromCaptured: Float = 11.5f,
   private val minBrightMean: Float = 72f,
   private val minLumaStdDev: Float = 14f,
 ) {
