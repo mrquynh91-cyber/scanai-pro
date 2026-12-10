@@ -63,6 +63,8 @@ data class PdfTextOverlay(
   val heightNorm: Float,
   val fontSizeRatio: Float, // textSizePx / pageHeightPx
   val isBold: Boolean = false,
+  val useSerifFont: Boolean = false,
+  val autoFitWidth: Boolean = true,
   val textColorArgb: Int = PdfTextColorPreset.SCAN_INK.argb,
   val fillBackground: Boolean = true,
   val bgColorArgb: Int = Color.WHITE,
@@ -101,6 +103,37 @@ object SmartPdfEditorEngine {
 
   private const val RENDER_SCALE = 2.75f
   private const val MAX_RENDER_DIM = 2250
+
+  @Volatile private var cachedRegularTypeface: Typeface? = null
+  @Volatile private var cachedBoldTypeface: Typeface? = null
+
+  /**
+   * Loads our bundled crisp Vietnamese print font (`Be Vietnam Pro`) from assets so diacritics
+   * render identically and cleanly on both Preview Canvas and exported PDF (no system font bugs!).
+   */
+  fun ensureFontsLoaded(context: Context) {
+    if (cachedRegularTypeface == null) {
+      cachedRegularTypeface =
+        runCatching { Typeface.createFromAsset(context.assets, "fonts/BeVietnamPro-Regular.ttf") }
+          .getOrNull()
+    }
+    if (cachedBoldTypeface == null) {
+      cachedBoldTypeface =
+        runCatching { Typeface.createFromAsset(context.assets, "fonts/BeVietnamPro-Bold.ttf") }
+          .getOrNull()
+    }
+  }
+
+  private fun resolveTypeface(isBold: Boolean, useSerif: Boolean): Typeface {
+    if (useSerif) {
+      return Typeface.create(Typeface.SERIF, if (isBold) Typeface.BOLD else Typeface.NORMAL)
+    }
+    return if (isBold) {
+      cachedBoldTypeface ?: Typeface.DEFAULT_BOLD
+    } else {
+      cachedRegularTypeface ?: Typeface.SANS_SERIF
+    }
+  }
 
   suspend fun openPdfSession(context: Context, uri: Uri): PdfEditorSession =
     withContext(Dispatchers.IO) {
@@ -306,10 +339,33 @@ object SmartPdfEditorEngine {
   }
 
   /**
-   * Auto-estimates normalized font size ratio (textSizePx / pageHeightPx) matching the OCR line height.
+   * Auto-estimates normalized font size ratio (textSizePx / pageHeightPx) matching real printed
+   * Vietnamese text height inside an ML Kit OCR boundingBox (avoids oversized overflowing text).
    */
   internal fun estimateFontSizeRatio(boxHeightNorm: Float): Float =
-    (boxHeightNorm * 0.84f).coerceIn(0.008f, 0.12f)
+    (boxHeightNorm * 0.68f).coerceIn(0.007f, 0.11f)
+
+  /**
+   * Computes fitted (textSizePx, textScaleX) so a line of measured width [measuredWidthPx]
+   * stays cleanly inside [availableWidthPx] without spilling across table borders or page edges.
+   */
+  internal fun computeFittedFontMetrics(
+    baseTextSizePx: Float,
+    measuredWidthPx: Float,
+    availableWidthPx: Float,
+  ): Pair<Float, Float> {
+    if (measuredWidthPx <= 0f || availableWidthPx <= 0f || measuredWidthPx <= availableWidthPx) {
+      return baseTextSizePx to 1f
+    }
+    val ratio = availableWidthPx / measuredWidthPx
+    // Gently condense width down to 0.90x first, then reduce font size cleanly so glyph shapes stay crisp
+    return if (ratio >= 0.90f) {
+      baseTextSizePx to ratio
+    } else {
+      val fittedSize = (baseTextSizePx * (ratio / 0.90f)).coerceAtLeast(5.5f)
+      fittedSize to 0.90f
+    }
+  }
 
   /**
    * Builds the clean `_edited.pdf` output filename from any original display name.
@@ -387,14 +443,28 @@ object SmartPdfEditorEngine {
     }
 
     if (!overlay.isWhiteoutOnly && overlay.text.isNotEmpty()) {
+      val baseTextSize = (overlay.fontSizeRatio * pageHeightPx).coerceAtLeast(5.5f)
       val textPaint =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
           color = overlay.textColorArgb
-          typeface = if (overlay.isBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
-          textSize = (overlay.fontSizeRatio * pageHeightPx).coerceAtLeast(6f)
+          typeface = resolveTypeface(overlay.isBold, overlay.useSerifFont)
+          textSize = baseTextSize
+          textScaleX = 1f
         }
-      val fm = textPaint.fontMetrics
       val lines = overlay.text.split("\n")
+      val boxWidth = (boxRight - boxLeft).coerceAtLeast(12f)
+      val maxLineRightBound = (pageLeftPx + pageWidthPx * 0.985f - boxLeft).coerceAtLeast(boxWidth)
+      val targetAvailWidth = if (overlay.autoFitWidth) boxWidth else maxLineRightBound
+
+      val longestLineWidth = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
+      if (longestLineWidth > targetAvailWidth) {
+        val (fittedSize, fittedScaleX) =
+          computeFittedFontMetrics(baseTextSize, longestLineWidth, targetAvailWidth)
+        textPaint.textSize = fittedSize
+        textPaint.textScaleX = fittedScaleX
+      }
+
+      val fm = textPaint.fontMetrics
       val lineHeight = (fm.descent - fm.ascent) * 1.12f
       val boxHeight = boxBottom - boxTop
       val baselineY =
@@ -420,6 +490,7 @@ object SmartPdfEditorEngine {
     overlaysByPage: Map<Int, List<PdfTextOverlay>>,
   ): PdfEditExportResult =
     withContext(Dispatchers.IO) {
+      ensureFontsLoaded(context)
       val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
       val baseName = buildEditedFileName(session.displayName)
       var outFile = File(exportDir, baseName)

@@ -191,14 +191,16 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     directCameraLauncher.launch(uri)
   }
 
-  // Document Scanner launcher (Google ML Kit neural 4-corner crop -> skipAutoCrop=true so it is NEVER double-cropped!)
+  // Document Scanner launcher (Google ML Kit multi-page): runs our white-border-safe Multi-Threshold
+  // detector afterwards (skipAutoCrop = false) so if ML Kit grabbed black laptop keys / desk border
+  // they are cleanly trimmed off, while already-clean white crops pass through untouched!
   val scannerLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
       if (result.resultCode == Activity.RESULT_OK) {
         val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
         val uris = scanResult?.pages?.map { it.imageUri }.orEmpty()
         if (uris.isNotEmpty()) {
-          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED, skipAutoCrop = true)
+          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED, skipAutoCrop = false)
         }
       }
     }
@@ -320,7 +322,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
               }
-              IconButton(onClick = { launchDocumentScanner() }) {
+              IconButton(onClick = { launchDirectCameraScan() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Chụp thêm trang")
               }
             }
@@ -768,7 +770,7 @@ private fun EmptyScanHero(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(
-          onClick = onMlKitScanClick,
+          onClick = onDirectCameraClick,
           modifier = Modifier.fillMaxWidth().height(54.dp),
           shape = RoundedCornerShape(14.dp),
         ) {
@@ -787,13 +789,13 @@ private fun EmptyScanHero(
             Text("Thư viện ảnh", maxLines = 1)
           }
           OutlinedButton(
-            onClick = onDirectCameraClick,
+            onClick = onMlKitScanClick,
             modifier = Modifier.weight(1f).height(48.dp),
             shape = RoundedCornerShape(14.dp),
           ) {
             Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Chụp nhanh", maxLines = 1)
+            Text("Quét nhiều trang", maxLines = 1)
           }
         }
       }

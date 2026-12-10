@@ -198,8 +198,9 @@ fun SmartPdfEditorDialog(
     if (selectedOverlayId == overlay.id) selectedOverlayId = null
   }
 
-  // Open PDF session once
+  // Open PDF session once + preload bundled Be Vietnam Pro fonts for crisp Vietnamese rendering
   LaunchedEffect(sourceUri, sourceFile) {
+    SmartPdfEditorEngine.ensureFontsLoaded(context)
     isLoadingPage = true
     loadError = null
     try {
@@ -877,16 +878,16 @@ fun SmartPdfEditorDialog(
                   icon = Icons.Default.TextDecrease,
                   label = "A-",
                   onClick = {
-                    val nextRatio = (sel.fontSizeRatio * 0.90f).coerceIn(0.007f, 0.14f)
-                    updateOverlay(sel.copy(fontSizeRatio = nextRatio), recordUndo = true)
+                    val nextRatio = (sel.fontSizeRatio * 0.90f).coerceIn(0.006f, 0.14f)
+                    updateOverlay(sel.copy(fontSizeRatio = nextRatio, autoFitWidth = false), recordUndo = true)
                   },
                 )
                 SmallEditorActionBtn(
                   icon = Icons.Default.TextIncrease,
                   label = "A+",
                   onClick = {
-                    val nextRatio = (sel.fontSizeRatio * 1.11f).coerceIn(0.007f, 0.14f)
-                    updateOverlay(sel.copy(fontSizeRatio = nextRatio), recordUndo = true)
+                    val nextRatio = (sel.fontSizeRatio * 1.11f).coerceIn(0.006f, 0.14f)
+                    updateOverlay(sel.copy(fontSizeRatio = nextRatio, autoFitWidth = false), recordUndo = true)
                   },
                 )
                 SmallEditorActionBtn(
@@ -894,6 +895,12 @@ fun SmartPdfEditorDialog(
                   label = "Đậm",
                   selected = sel.isBold,
                   onClick = { updateOverlay(sel.copy(isBold = !sel.isBold), recordUndo = true) },
+                )
+                SmallEditorActionBtn(
+                  icon = Icons.Default.TextIncrease,
+                  label = if (sel.useSerifFont) "Font Times" else "Font In",
+                  selected = sel.useSerifFont,
+                  onClick = { updateOverlay(sel.copy(useSerifFont = !sel.useSerifFont), recordUndo = true) },
                 )
 
                 // 4 Ink Color Swatches
@@ -963,8 +970,9 @@ fun SmartPdfEditorDialog(
                         leftNorm = 0.25f,
                         topNorm = 0.45f,
                         widthNorm = 0.42f,
-                        heightNorm = 0.032f,
-                        fontSizeRatio = 0.022f,
+                        heightNorm = 0.030f,
+                        fontSizeRatio = 0.018f,
+                        autoFitWidth = false,
                         fillBackground = false,
                         bgColorArgb = AndroidColor.WHITE,
                         textColorArgb = PdfTextColorPreset.BLACK.argb,

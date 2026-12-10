@@ -73,8 +73,17 @@ class SmartPdfEditorMathTest {
 
   @Test
   fun fontSizeRatioEstimationStaysWithinSensibleBounds() {
-    assertEquals(0.021f, SmartPdfEditorEngine.estimateFontSizeRatio(0.025f), 0.001f)
-    assertTrue(SmartPdfEditorEngine.estimateFontSizeRatio(0.001f) >= 0.008f)
-    assertTrue(SmartPdfEditorEngine.estimateFontSizeRatio(0.50f) <= 0.12f)
+    assertEquals(0.017f, SmartPdfEditorEngine.estimateFontSizeRatio(0.025f), 0.001f)
+    assertTrue(SmartPdfEditorEngine.estimateFontSizeRatio(0.001f) >= 0.007f)
+    assertTrue(SmartPdfEditorEngine.estimateFontSizeRatio(0.50f) <= 0.11f)
+  }
+
+  @Test
+  fun autoFitFontMetricsPreventsOverflowBeyondCellWidth() {
+    // Line measured 260px inside a 200px table cell -> must shrink cleanly to <= 200px!
+    val (size, scaleX) = SmartPdfEditorEngine.computeFittedFontMetrics(20f, 260f, 200f)
+    val effectiveRatio = (size / 20f) * scaleX
+    assertTrue("Expected fitted width <= 200px, got ${260f * effectiveRatio}", 260f * effectiveRatio <= 201f)
+    assertTrue("scaleX must remain readable (>= 0.90)", scaleX >= 0.899f)
   }
 }

@@ -795,9 +795,9 @@ object LichAmDocScannerEngine {
     val trimmed =
       rawNorm.map { p ->
         val tx =
-          if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cx - p.x) * 0.008f, 0.001f, 0.999f)
+          if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cx - p.x) * 0.004f, 0.001f, 0.999f)
         val ty =
-          if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cy - p.y) * 0.008f, 0.001f, 0.999f)
+          if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cy - p.y) * 0.004f, 0.001f, 0.999f)
         NormPoint(tx, ty)
       }
 
