@@ -514,6 +514,53 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun applyOneTapOppoScanToCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    val ctx = getApplication<Application>()
+    _uiState.update { it.copy(activeMode = AiWorkspaceMode.AUDIT, isProcessingImage = true, errorMessage = null) }
+    viewModelScope.launch {
+      try {
+        val res =
+          ImageProcessor.autoDetectAndProcessPage(
+            context = ctx,
+            originalPath = page.originalPath,
+            filterMode = ScanFilterMode.COLOR_ENHANCED,
+            dewarpEnabled = true,
+            strongDewarpEnabled = false,
+            removeShadowEnabled = true,
+            sharpenTextEnabled = true,
+          )
+        val restoredPage =
+          page.copy(
+            processedPath = res.processedPath,
+            corners = res.detectedCorners,
+            filterMode = ScanFilterMode.COLOR_ENHANCED,
+            dewarpEnabled = true,
+            strongDewarpEnabled = false,
+            removeShadowEnabled = true,
+            sharpenTextEnabled = true,
+            manualDeg = 0f,
+            manualArch = 0f,
+            manualTiltTop = 0f,
+            straightenSummary = "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)",
+          )
+        _uiState.update { s ->
+          val updated = s.pages.mapIndexed { idx, p -> if (idx == s.selectedPageIndex) restoredPage else p }
+          s.copy(
+            pages = updated,
+            isProcessingImage = false,
+            statusMessage = "Đã làm sạch nền trắng & tăng nét chuẩn OPPO Find X9!",
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isProcessingImage = false, errorMessage = e.message ?: "Lỗi xử lý Scan AI")
+        }
+      }
+    }
+  }
+
   fun runActiveAiAction() {
     val state = _uiState.value
     if (!state.hasAnyDocument) {
@@ -522,12 +569,48 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       }
       return
     }
-    val imagePaths = state.pages.map { it.processedPath }
+    val ctx = getApplication<Application>()
     val docText = state.importedTextDoc?.content
 
     viewModelScope.launch {
       _uiState.update { it.copy(isAnalyzingAi = true, errorMessage = null, statusMessage = null) }
       try {
+        // In Scan AI (Chính) mode: ensure current page is first restored to OPPO Find X9 snow-white standard
+        var workingPages = state.pages
+        if (state.activeMode == AiWorkspaceMode.AUDIT && workingPages.isNotEmpty()) {
+          val curIdx = state.selectedPageIndex.coerceIn(0, workingPages.lastIndex)
+          val curPage = workingPages[curIdx]
+          if (curPage.filterMode != ScanFilterMode.COLOR_ENHANCED || !curPage.removeShadowEnabled || curPage.strongDewarpEnabled) {
+            val res =
+              ImageProcessor.autoDetectAndProcessPage(
+                context = ctx,
+                originalPath = curPage.originalPath,
+                filterMode = ScanFilterMode.COLOR_ENHANCED,
+                dewarpEnabled = true,
+                strongDewarpEnabled = false,
+                removeShadowEnabled = true,
+                sharpenTextEnabled = true,
+              )
+            val updatedCur =
+              curPage.copy(
+                processedPath = res.processedPath,
+                corners = res.detectedCorners,
+                filterMode = ScanFilterMode.COLOR_ENHANCED,
+                dewarpEnabled = true,
+                strongDewarpEnabled = false,
+                removeShadowEnabled = true,
+                sharpenTextEnabled = true,
+                manualDeg = 0f,
+                manualArch = 0f,
+                manualTiltTop = 0f,
+                straightenSummary = "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)",
+              )
+            workingPages = workingPages.mapIndexed { idx, p -> if (idx == curIdx) updatedCur else p }
+            _uiState.update { it.copy(pages = workingPages) }
+          }
+        }
+        val imagePaths = workingPages.map { it.processedPath }
+
         when (state.activeMode) {
           AiWorkspaceMode.AUDIT -> {
             val result =
@@ -542,7 +625,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 aiResult = result,
                 useCorrectedText = true,
                 editableText = result.correctedText.ifBlank { result.extractedText },
-                statusMessage = "Gemini AI đã đọc & kiểm toán lỗi xong!",
+                statusMessage = "Scan AI hoàn tất: ảnh chuẩn OPPO & đã kiểm lỗi xong!",
               )
             }
           }

@@ -451,7 +451,9 @@ private fun ScanTabContent(
         currentIndex = uiState.selectedPageIndex,
         totalPages = uiState.pages.size,
         isProcessing = uiState.isProcessingImage,
+        isExporting = uiState.isExporting,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
+        onQuickSavePdf = { viewModel.exportDocument(ExportFormat.PDF) },
         onPrev = { viewModel.selectPage(uiState.selectedPageIndex - 1) },
         onNext = { viewModel.selectPage(uiState.selectedPageIndex + 1) },
         onDelete = { viewModel.removeCurrentPage() },
@@ -511,7 +513,14 @@ private fun ScanTabContent(
     )
     AiModeSelectorRow(
       activeMode = uiState.activeMode,
-      onSelectMode = { viewModel.selectMode(it) },
+      onSelectMode = { mode ->
+        if (mode == AiWorkspaceMode.AUDIT && uiState.pages.isNotEmpty()) {
+          // 1-tap Scan AI: immediately produces OPPO Find X9 snow-white scan result!
+          viewModel.applyOneTapOppoScanToCurrentPage()
+        } else {
+          viewModel.selectMode(mode)
+        }
+      },
     )
 
     if (uiState.activeMode == AiWorkspaceMode.TRANSLATE) {
@@ -531,7 +540,7 @@ private fun ScanTabContent(
 
     val actionLabel =
       when (uiState.activeMode) {
-        AiWorkspaceMode.AUDIT -> "Phân tích & Kiểm lỗi Gemini AI"
+        AiWorkspaceMode.AUDIT -> "Scan AI 1 chạm (Chuẩn OPPO + Kiểm lỗi)"
         AiWorkspaceMode.VECTOR_PDF -> "Tái tạo PDF Vector bằng Gemini AI"
         AiWorkspaceMode.CONTRACT -> "Soi Hợp đồng & Cảnh báo Rủi ro"
         AiWorkspaceMode.TRANSLATE -> "Dịch Song ngữ (${uiState.translationDirection.labelVi})"
@@ -704,12 +713,12 @@ private fun EmptyScanHero(
           tint = MaterialTheme.colorScheme.primary,
         )
         Text(
-          "Quét tài liệu chuẩn máy Scan (Lịch Âm CV)",
+          "Quét tài liệu chuẩn máy Scan",
           style = MaterialTheme.typography.titleLarge,
           fontWeight = FontWeight.Bold,
         )
         Text(
-          "Tự bắt chính xác 4 góc giấy (IRLS 4 cạnh), không thừa viền đen, xóa bóng nền trắng tinh, tự làm thẳng dòng chữ cong 2D RLSA (giống Oppo Find X9) & kiểm lỗi dấu chấm/phẩy, phép tính bằng Gemini AI.",
+          "Tự bắt 4 góc giấy, xóa sạch nếp gấp & bóng mờ nền trắng tinh, giữ nguyên chữ ký tay & dấu mộc đỏ như Oppo Find X9, kèm kiểm lỗi chính tả & phép tính bằng Gemini AI.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -720,7 +729,7 @@ private fun EmptyScanHero(
         ) {
           Icon(Icons.Default.CameraAlt, contentDescription = null)
           Spacer(Modifier.width(8.dp))
-          Text("Chụp ảnh Scan chuẩn (CV Lịch Âm)", fontWeight = FontWeight.SemiBold)
+          Text("SCAN ẢNH", fontWeight = FontWeight.Bold)
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(
@@ -865,7 +874,9 @@ private fun PagePreviewCard(
   currentIndex: Int,
   totalPages: Int,
   isProcessing: Boolean,
+  isExporting: Boolean,
   onToggleCompare: () -> Unit,
+  onQuickSavePdf: () -> Unit,
   onPrev: () -> Unit,
   onNext: () -> Unit,
   onDelete: () -> Unit,
@@ -894,7 +905,24 @@ private fun PagePreviewCard(
             Icon(Icons.Default.ChevronRight, contentDescription = "Trang sau", tint = Color.White)
           }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          Button(
+            onClick = onQuickSavePdf,
+            enabled = !isProcessing && !isExporting,
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            colors =
+              ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF2563EB),
+                contentColor = Color.White,
+              ),
+          ) {
+            Text(
+              text = if (isExporting) "Đang lưu..." else "Lưu PDF",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+            )
+          }
           IconButton(onClick = onToggleCompare) {
             Icon(
               Icons.Default.Compare,

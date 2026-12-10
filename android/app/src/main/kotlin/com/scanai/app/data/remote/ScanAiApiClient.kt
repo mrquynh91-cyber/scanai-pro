@@ -21,6 +21,8 @@ import com.scanai.app.data.model.VectorDocumentResult
 import com.scanai.app.data.model.VoiceTranscribeResponse
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +42,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -178,8 +181,79 @@ object ScanAiApiClient {
     coerceInputValues = true
   }
 
+  /**
+   * Resilient DNS resolver: tries Android system DNS first, then falls back to DNS-over-HTTPS
+   * via raw IP endpoints (1.1.1.1 / 8.8.8.8) so Vietnamese carrier DNS issues on *.workers.dev
+   * never cause "Unable to resolve host".
+   */
+  private val dohHttpClient =
+    OkHttpClient.Builder()
+      .connectTimeout(6, TimeUnit.SECONDS)
+      .readTimeout(6, TimeUnit.SECONDS)
+      .build()
+
+  private val dnsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+  private val resilientDns =
+    object : Dns {
+      override fun lookup(hostname: String): List<InetAddress> {
+        try {
+          val sys = Dns.SYSTEM.lookup(hostname)
+          if (sys.isNotEmpty()) return sys
+        } catch (_: UnknownHostException) {
+          // Fall through to cached / DoH IP resolution
+        }
+
+        val now = System.currentTimeMillis()
+        dnsCache[hostname]?.let { (expiresAt, addrs) ->
+          if (expiresAt > now && addrs.isNotEmpty()) return addrs
+        }
+
+        val dohUrls =
+          listOf(
+            "https://1.1.1.1/dns-query?name=$hostname&type=A",
+            "https://8.8.8.8/resolve?name=$hostname&type=A",
+          )
+        for (url in dohUrls) {
+          val resolved =
+            runCatching {
+                val req =
+                  Request.Builder()
+                    .url(url)
+                    .addHeader("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                dohHttpClient.newCall(req).execute().use { resp ->
+                  if (!resp.isSuccessful) return@use emptyList()
+                  val body = resp.body?.string().orEmpty()
+                  val answers = json.parseToJsonElement(body).jsonObject["Answer"]?.jsonArray
+                  answers
+                    ?.mapNotNull { el ->
+                      val obj = el.jsonObject
+                      val type = obj["type"]?.jsonPrimitive?.intOrNull
+                      val data = obj["data"]?.jsonPrimitive?.contentOrNull?.trim()
+                      if (type == 1 && !data.isNullOrBlank()) {
+                        runCatching { InetAddress.getByName(data) }.getOrNull()
+                      } else {
+                        null
+                      }
+                    }
+                    .orEmpty()
+                }
+              }
+              .getOrDefault(emptyList())
+          if (resolved.isNotEmpty()) {
+            dnsCache[hostname] = (now + 5 * 60_000L) to resolved
+            return resolved
+          }
+        }
+        throw UnknownHostException("Unable to resolve host \"$hostname\" (System DNS & DoH 1.1.1.1/8.8.8.8 failed)")
+      }
+    }
+
   private val client =
     OkHttpClient.Builder()
+      .dns(resilientDns)
       .connectTimeout(15, TimeUnit.SECONDS)
       .readTimeout(90, TimeUnit.SECONDS)
       .writeTimeout(45, TimeUnit.SECONDS)

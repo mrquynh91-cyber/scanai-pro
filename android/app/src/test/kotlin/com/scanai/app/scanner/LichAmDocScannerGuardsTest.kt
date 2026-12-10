@@ -135,4 +135,29 @@ class LichAmDocScannerGuardsTest {
     assertTrue(applyStrong)
     assertTrue(capStrong <= 64.0)
   }
+
+  @Test
+  fun oppoToneCurveWipesGrayCreaseAndPreservesBlackTextAndRedStamp() {
+    // Residual gray fold crease (RGB 206,206,206) -> pure snow white #FFFFFF
+    val crease = (0xFF shl 24) or (206 shl 16) or (206 shl 8) or 206
+    val outCrease =
+      LichAmDocScannerEngine.applyOppoTonePixel(crease, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+    assertEquals(0xFFFFFFFF.toInt(), outCrease)
+
+    // Dark ink text (RGB 85,85,85) -> razor crisp deep black (<= 34)
+    val ink = (0xFF shl 24) or (85 shl 16) or (85 shl 8) or 85
+    val outInk =
+      LichAmDocScannerEngine.applyOppoTonePixel(ink, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+    val inkR = (outInk shr 16) and 0xFF
+    assertTrue("Expected crisp black ink <= 34, got $inkR", inkR <= 34)
+
+    // Red company stamp (RGB 190,105,105) -> vivid crimson preserved (R significantly > G & B)
+    val stamp = (0xFF shl 24) or (190 shl 16) or (105 shl 8) or 105
+    val outStamp =
+      LichAmDocScannerEngine.applyOppoTonePixel(stamp, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+    val sr = (outStamp shr 16) and 0xFF
+    val sg = (outStamp shr 8) and 0xFF
+    val sb = outStamp and 0xFF
+    assertTrue("Expected vivid red stamp (R=$sr, G=$sg, B=$sb)", sr - sg >= 80 && sr - sb >= 80)
+  }
 }
