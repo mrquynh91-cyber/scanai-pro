@@ -80,6 +80,26 @@ class LichAmDocScannerGuardsTest {
   }
 
   @Test
+  fun autoCropAccepts42DegreeRotatedEmsReceiptOnSilverLaptop() {
+    // Matches real 42°-rotated EMS receipt on metallic Dell laptop (~28% area, bboxFill ~0.51)
+    val rotated42 =
+      listOf(
+        NormPoint(0.07f, 0.52f),
+        NormPoint(0.58f, 0.21f),
+        NormPoint(0.94f, 0.45f),
+        NormPoint(0.43f, 0.85f),
+      )
+    assertTrue(
+      LichAmDocScannerEngine.isSafeAutoCropQuad(
+        corners = rotated42,
+        imgW = 1000,
+        imgH = 1330,
+        blobAreaRatio = 0.28f,
+      )
+    )
+  }
+
+  @Test
   fun autoCropRejectsSevereTrapezoidDistortion() {
     val extremeTrap =
       listOf(

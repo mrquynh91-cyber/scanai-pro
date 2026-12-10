@@ -384,12 +384,12 @@ object LichAmDocScannerEngine {
     blobAreaRatio: Float,
   ): Boolean {
     if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
-    // Landscape A5 receipts (like EMS bills) shot in portrait mode legitimately cover ~20–35% of the frame!
-    if (blobAreaRatio < 0.16f || blobAreaRatio > 0.99f) return false
+    // Landscape A5 receipts (like EMS bills) shot in portrait mode legitimately cover ~18–35% of the frame!
+    if (blobAreaRatio < 0.14f || blobAreaRatio > 0.99f) return false
 
     val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
     val qAreaRatio = quadArea(pxPts) / (imgW.toDouble() * imgH.toDouble())
-    if (qAreaRatio < 0.16 || qAreaRatio > 0.995) return false
+    if (qAreaRatio < 0.14 || qAreaRatio > 0.995) return false
 
     // Skip cropping ONLY if all 4 corners are already practically flush with the full frame
     // (<= 1.5% inset). Close-up sheets with visible dark top/side triangles (> 1.5% inset)
@@ -510,10 +510,11 @@ object LichAmDocScannerEngine {
     // to crop — running Otsu would split the paper along a gray fold crease and chop off text!
     if (bgLuma > 148.0 && bgSat < 32) return null
 
-    // 2. Compute Brightness-Gated "Paperness" channel (0..255):
+    // 2. Compute Brightness-Gated "Paperness" channel (0..255) & luma map:
     //    White paper is BOTH bright (high luma) AND low-saturation.
     //    Strictly gating by brightness kills dark/gray non-paper objects (e.g. black laptop keyboards
     //    or dark desk mats on blue tables!) so they NEVER merge with the white document!
+    val lumaArr = FloatArray(w * h)
     val score = IntArray(w * h)
     for (p in 0 until w * h) {
       val c = px[p]
@@ -521,199 +522,264 @@ object LichAmDocScannerEngine {
       val g = (c shr 8) and 0xFF
       val b = c and 0xFF
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
+      lumaArr[p] = luma.toFloat()
       val sat = max(r, max(g, b)) - min(r, min(g, b))
       val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
-      val satPenalty = clampD(1.0 - sat / 95.0, 0.0, 1.0)
-      val v = (luma * brightGate * (0.25 + 0.75 * satPenalty)).toInt()
+      val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
+      val v = (luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt()
       score[p] = clampI(v, 0, 255)
     }
 
-    // 3. Otsu + 20px Black Border Padding + Large Morphological Close + Interior Hole Fill
-    //    Adding 20px black padding around all 4 sides guarantees a 100% CLOSED paper contour even
-    //    when the paper edges touch the frame borders, eliminating missed crops & black top corners!
+    // 3. Multi-Threshold 20px-Padded Paper Segmentation (handles dark desks, blue tables,
+    //    bright silver metallic laptops, AND 45°-rotated A5 receipts!):
+    //    Single Otsu can split between black bezel & silver laptop; testing [Otsu, p55, p70, p80]
+    //    and ranking candidate quads by rectangularity + bright-paper uniformity + exterior-ring contrast
+    //    guarantees locking onto the TRUE white document on every surface!
+    val scoreSorted = score.copyOf().apply { sort() }
+    fun scorePercentile(q: Double): Int = scoreSorted[clampI((scoreSorted.size * q).toInt(), 0, scoreSorted.lastIndex)]
+    val otsuTh = clampI(otsuThreshold(score), 82, 210)
+    val thresholds =
+      listOf(
+          otsuTh,
+          clampI(scorePercentile(0.55), 125, 225),
+          clampI(scorePercentile(0.70), 150, 235),
+          clampI(scorePercentile(0.80), 175, 244),
+        )
+        .distinct()
+        .sorted()
+
     val pad = 20
     val pw = w + pad * 2
     val ph = h + pad * 2
-    val th = clampI(otsuThreshold(score), 82, 200)
-    var mask = ByteArray(pw * ph)
-    for (y in 0 until h) {
-      val srcRow = y * w
-      val dstRow = (y + pad) * pw + pad
-      for (x in 0 until w) {
-        if (score[srcRow + x] >= th) mask[dstRow + x] = 1
-      }
-    }
-    val closeRad = clampI((min(w, h) * 0.036f).roundToInt(), 6, 12)
-    mask = morphBinary(mask, pw, ph, closeRad, true)
-    mask = morphBinary(mask, pw, ph, closeRad, false)
-    mask = fillInteriorHoles(mask, pw, ph)
-    mask = morphBinary(mask, pw, ph, 2, false)
-    mask = morphBinary(mask, pw, ph, 2, true)
-
-    // 4. Connected components on padded mask: pick largest paper blob near center
+    val closeRad = clampI((min(w, h) * 0.034f).roundToInt(), 6, 11)
     val labels = IntArray(pw * ph)
     val queue = IntArray(pw * ph)
-    var bestLabel = 0
-    var bestScore = 0.0
-    var bestArea = 0
-    var nextLabel = 1
 
-    for (y in 0 until ph) {
-      for (x in 0 until pw) {
-        val start = y * pw + x
-        if (mask[start].toInt() != 1 || labels[start] != 0) continue
-        val lbl = nextLabel++
-        var qh = 0
-        var qt = 0
-        queue[qt++] = start
-        labels[start] = lbl
-        var area = 0
-        var sumX = 0.0
-        var sumY = 0.0
-        var minX = pw
-        var maxX = 0
-        var minY = ph
-        var maxY = 0
-        while (qh < qt) {
-          val cur = queue[qh++]
-          val cy = cur / pw
-          val cx = cur - cy * pw
-          area++
-          sumX += cx
-          sumY += cy
-          if (cx < minX) minX = cx
-          if (cx > maxX) maxX = cx
-          if (cy < minY) minY = cy
-          if (cy > maxY) maxY = cy
-          if (cx > 0 && mask[cur - 1].toInt() == 1 && labels[cur - 1] == 0) {
-            labels[cur - 1] = lbl
-            queue[qt++] = cur - 1
+    var bestCandScore = -1.0
+    var bestFinalPadded: List<DoubleArray>? = null
+    var bestCandArea = 0
+    var bestCandRect = 0.0
+
+    for (th in thresholds) {
+      var mask = ByteArray(pw * ph)
+      for (y in 0 until h) {
+        val srcRow = y * w
+        val dstRow = (y + pad) * pw + pad
+        for (x in 0 until w) {
+          if (score[srcRow + x] >= th) mask[dstRow + x] = 1
+        }
+      }
+      mask = morphBinary(mask, pw, ph, closeRad, true)
+      mask = morphBinary(mask, pw, ph, closeRad, false)
+      mask = fillInteriorHoles(mask, pw, ph)
+      mask = morphBinary(mask, pw, ph, 2, false)
+      mask = morphBinary(mask, pw, ph, 2, true)
+
+      labels.fill(0)
+      var nextLabel = 1
+
+      for (y in 0 until ph) {
+        for (x in 0 until pw) {
+          val start = y * pw + x
+          if (mask[start].toInt() != 1 || labels[start] != 0) continue
+          val lbl = nextLabel++
+          var qh = 0
+          var qt = 0
+          queue[qt++] = start
+          labels[start] = lbl
+          var area = 0
+          var sumX = 0.0
+          var sumY = 0.0
+          var minX = pw
+          var maxX = 0
+          var minY = ph
+          var maxY = 0
+          var inLumaSum = 0.0
+          var inBrightCnt = 0
+          var inTotalCnt = 0
+
+          while (qh < qt) {
+            val cur = queue[qh++]
+            val cy = cur / pw
+            val cx = cur - cy * pw
+            area++
+            sumX += cx
+            sumY += cy
+            if (cx < minX) minX = cx
+            if (cx > maxX) maxX = cx
+            if (cy < minY) minY = cy
+            if (cy > maxY) maxY = cy
+            if ((area and 3) == 0) {
+              val ox = cx - pad
+              val oy = cy - pad
+              if (ox in 0 until w && oy in 0 until h) {
+                val lv = lumaArr[oy * w + ox]
+                inLumaSum += lv
+                if (lv >= 150f) inBrightCnt++
+                inTotalCnt++
+              }
+            }
+            if (cx > 0 && mask[cur - 1].toInt() == 1 && labels[cur - 1] == 0) {
+              labels[cur - 1] = lbl
+              queue[qt++] = cur - 1
+            }
+            if (cx + 1 < pw && mask[cur + 1].toInt() == 1 && labels[cur + 1] == 0) {
+              labels[cur + 1] = lbl
+              queue[qt++] = cur + 1
+            }
+            if (cy > 0 && mask[cur - pw].toInt() == 1 && labels[cur - pw] == 0) {
+              labels[cur - pw] = lbl
+              queue[qt++] = cur - pw
+            }
+            if (cy + 1 < ph && mask[cur + pw].toInt() == 1 && labels[cur + pw] == 0) {
+              labels[cur + pw] = lbl
+              queue[qt++] = cur + pw
+            }
           }
-          if (cx + 1 < pw && mask[cur + 1].toInt() == 1 && labels[cur + 1] == 0) {
-            labels[cur + 1] = lbl
-            queue[qt++] = cur + 1
+
+          val areaRatio = area.toDouble() / (w * h)
+          if (areaRatio < 0.14 || areaRatio > 0.99) continue
+          val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
+          // A 45°-rotated A5 rectangle has bboxFill ~ 0.48 -> allow down to 0.34 and validate true rotated quad!
+          if (bboxFill < 0.34 || inTotalCnt < 16) continue
+
+          // Extract outer boundary pixels of this component
+          val boundary = ArrayList<DoubleArray>((maxX - minX + maxY - minY) * 2)
+          for (by in max(1, minY)..min(ph - 2, maxY)) {
+            val row = by * pw
+            for (bx in max(1, minX)..min(pw - 2, maxX)) {
+              val idx = row + bx
+              if (labels[idx] != lbl) continue
+              if (
+                labels[idx - 1] != lbl ||
+                  labels[idx + 1] != lbl ||
+                  labels[idx - pw] != lbl ||
+                  labels[idx + pw] != lbl
+              ) {
+                boundary.add(doubleArrayOf(bx.toDouble(), by.toDouble()))
+              }
+            }
           }
-          if (cy > 0 && mask[cur - pw].toInt() == 1 && labels[cur - pw] == 0) {
-            labels[cur - pw] = lbl
-            queue[qt++] = cur - pw
+          if (boundary.size < 30) continue
+
+          val hull = convexHull(boundary)
+          val initQuad = maxAreaQuadFromHull(hull) ?: continue
+          val qArea = quadArea(initQuad)
+          val rectangularity = area.toDouble() / max(1.0, qArea)
+          if (rectangularity < 0.72 || rectangularity > 1.22) continue
+
+          // Measure interior brightness uniformity vs immediate 7px exterior ring around the blob
+          val meanIn = inLumaSum / inTotalCnt
+          val brightFrac = inBrightCnt.toDouble() / inTotalCnt
+          val cxm = sumX / area
+          val cym = sumY / area
+          var outLumaSum = 0.0
+          var outCnt = 0
+          var bi = 0
+          while (bi < boundary.size) {
+            val bp = boundary[bi]
+            val vx = bp[0] - cxm
+            val vy = bp[1] - cym
+            val vlen = max(1.0, hypot(vx, vy))
+            val ox = (bp[0] + vx / vlen * 7.0).roundToInt() - pad
+            val oy = (bp[1] + vy / vlen * 7.0).roundToInt() - pad
+            if (ox in 0 until w && oy in 0 until h) {
+              outLumaSum += lumaArr[oy * w + ox]
+              outCnt++
+            }
+            bi += 2
           }
-          if (cy + 1 < ph && mask[cur + pw].toInt() == 1 && labels[cur + pw] == 0) {
-            labels[cur + pw] = lbl
-            queue[qt++] = cur + pw
+          val meanOut = if (outCnt > 0) outLumaSum / outCnt else bgLuma
+          val contrast = max(0.0, meanIn - meanOut)
+          if (contrast < 28.0 && bgSat < 32) continue
+
+          // Refine 4 edges via Huber-IRLS line fitting
+          val sideBuckets = Array(4) { ArrayList<DoubleArray>() }
+          val maxSnapDist = max(6.0, min(w, h) * 0.055)
+          for (pt in boundary) {
+            var bestSide = -1
+            var bestD = maxSnapDist
+            var bestT = 0.0
+            for (s in 0 until 4) {
+              val a = initQuad[s]
+              val b = initQuad[(s + 1) % 4]
+              val (dist, t) = pointSegDistAndT(pt[0], pt[1], a[0], a[1], b[0], b[1])
+              if (dist < bestD) {
+                bestD = dist
+                bestSide = s
+                bestT = t
+              }
+            }
+            if (bestSide >= 0 && bestT in 0.09..0.91) {
+              sideBuckets[bestSide].add(pt)
+            }
+          }
+          val lines = Array(4) { s -> fitRobustLine(sideBuckets[s], initQuad[s], initQuad[(s + 1) % 4]) }
+          val refined =
+            listOf(
+              intersectLines(lines[3], lines[0]),
+              intersectLines(lines[0], lines[1]),
+              intersectLines(lines[1], lines[2]),
+              intersectLines(lines[2], lines[3]),
+            )
+          var candidatePadded = initQuad
+          if (
+            refined.all { p ->
+              p != null &&
+                p[0].isFinite() &&
+                p[1].isFinite() &&
+                p[0] >= pad - w * 0.06 &&
+                p[0] <= pad + w * 1.06 &&
+                p[1] >= pad - h * 0.06 &&
+                p[1] <= pad + h * 1.06
+            }
+          ) {
+            val nonNullRefined = refined.map { it!! }
+            val rArea = quadArea(nonNullRefined)
+            if (rArea > qArea * 0.78 && rArea < qArea * 1.25) {
+              candidatePadded = orderCornersTLTRBRBL(nonNullRefined)
+            }
+          }
+
+          // Validate geometry before scoring
+          val testNorm =
+            candidatePadded.map { p ->
+              NormPoint(
+                clampF(((p[0] - pad) / w).toFloat(), 0f, 1f),
+                clampF(((p[1] - pad) / h).toFloat(), 0f, 1f),
+              )
+            }
+          if (!isSafeAutoCropQuad(testNorm, w, h, clampF(areaRatio.toFloat(), 0f, 0.99f))) continue
+
+          val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
+          val borderTouches =
+            candidatePadded.count { p ->
+              p[0] <= pad + 4.0 || p[0] >= pad + w - 4.0 || p[1] <= pad + 4.0 || p[1] >= pad + h - 4.0
+            }
+          val borderPenalty = 1.0 - 0.12 * borderTouches
+          val centerDist = hypot((cxm - pad) / w - 0.5, (cym - pad) / h - 0.5)
+          val candScore =
+            (rectQuality * rectQuality) *
+              (brightFrac * brightFrac) *
+              ((meanIn / 255.0) * (meanIn / 255.0)) *
+              min(1.3, contrast / 80.0) *
+              (1.2 - centerDist) *
+              borderPenalty *
+              (0.65 + 0.35 * min(1.0, areaRatio / 0.45))
+
+          if (candScore > bestCandScore) {
+            bestCandScore = candScore
+            bestFinalPadded = candidatePadded
+            bestCandArea = area
+            bestCandRect = rectangularity
           }
         }
-        val areaRatio = area.toDouble() / (w * h)
-        if (areaRatio < 0.16 || areaRatio > 1.02) continue
-        val mx = (sumX / area - pad) / w
-        val my = (sumY / area - pad) / h
-        val centerDist = hypot(mx - 0.5, my - 0.5)
-        val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
-        if (bboxFill < 0.52) continue
-        val compScore = areaRatio * (1.25 - centerDist) * bboxFill
-        if (compScore > bestScore) {
-          bestScore = compScore
-          bestLabel = lbl
-          bestArea = area
-        }
-      }
-    }
-    if (bestLabel == 0) return null
-
-    // Verify true paper-vs-background luminance separation (prevents cropping white-on-white creases)
-    var paperLumaSum = 0.0
-    var paperLumaCnt = 0
-    for (y in 0 until h) {
-      val dstRow = (y + pad) * pw + pad
-      val srcRow = y * w
-      for (x in 0 until w) {
-        if (labels[dstRow + x] == bestLabel) {
-          val c = px[srcRow + x]
-          paperLumaSum += 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
-          paperLumaCnt++
-        }
-      }
-    }
-    val meanPaperLuma = if (paperLumaCnt > 0) paperLumaSum / paperLumaCnt else bgLuma
-    if (meanPaperLuma - bgLuma < 32.0 && bgSat < 32) return null
-
-    // 5. Outer contour pixels (guaranteed closed inside 20px black padding!)
-    val boundary = ArrayList<DoubleArray>(pw * 4)
-    for (y in 1 until ph - 1) {
-      val row = y * pw
-      for (x in 1 until pw - 1) {
-        val idx = row + x
-        if (labels[idx] != bestLabel) continue
-        if (
-          labels[idx - 1] != bestLabel ||
-            labels[idx + 1] != bestLabel ||
-            labels[idx - pw] != bestLabel ||
-            labels[idx + pw] != bestLabel
-        ) {
-          boundary.add(doubleArrayOf(x.toDouble(), y.toDouble()))
-        }
-      }
-    }
-    if (boundary.size < 30) return null
-
-    // 6. Convex hull -> Max-area 4-corner quad (in padded coordinates)
-    val hull = convexHull(boundary)
-    val initQuad = maxAreaQuadFromHull(hull) ?: return null
-    val qArea = quadArea(initQuad)
-    val rectangularity = bestArea.toDouble() / max(1.0, qArea)
-    if (rectangularity < 0.66 || rectangularity > 1.25) return null
-
-    // 7. Robust 4-Edge IRLS Line Fitting + Exact Intersection
-    val sideBuckets = Array(4) { ArrayList<DoubleArray>() }
-    val maxSnapDist = max(6.0, min(w, h) * 0.055)
-    for (pt in boundary) {
-      var bestSide = -1
-      var bestD = maxSnapDist
-      var bestT = 0.0
-      for (s in 0 until 4) {
-        val a = initQuad[s]
-        val b = initQuad[(s + 1) % 4]
-        val (dist, t) = pointSegDistAndT(pt[0], pt[1], a[0], a[1], b[0], b[1])
-        if (dist < bestD) {
-          bestD = dist
-          bestSide = s
-          bestT = t
-        }
-      }
-      if (bestSide >= 0 && bestT in 0.09..0.91) {
-        sideBuckets[bestSide].add(pt)
       }
     }
 
-    val lines =
-      Array(4) { s -> fitRobustLine(sideBuckets[s], initQuad[s], initQuad[(s + 1) % 4]) }
-    val refined =
-      listOf(
-        intersectLines(lines[3], lines[0]),
-        intersectLines(lines[0], lines[1]),
-        intersectLines(lines[1], lines[2]),
-        intersectLines(lines[2], lines[3]),
-      )
+    val finalPadded = bestFinalPadded ?: return null
 
-    var finalPadded = initQuad
-    if (
-      refined.all { p ->
-        p != null &&
-          p[0].isFinite() &&
-          p[1].isFinite() &&
-          p[0] >= pad - w * 0.06 &&
-          p[0] <= pad + w * 1.06 &&
-          p[1] >= pad - h * 0.06 &&
-          p[1] <= pad + h * 1.06
-      }
-    ) {
-      val nonNullRefined = refined.map { it!! }
-      val rArea = quadArea(nonNullRefined)
-      if (rArea > qArea * 0.78 && rArea < qArea * 1.25) {
-        finalPadded = orderCornersTLTRBRBL(nonNullRefined)
-      }
-    }
-
-    // 8. Subtract 20px padding -> convert to normalized [0..1] + clean inward trim on interior edges
+    // 4. Subtract 20px padding -> convert to normalized [0..1] + clean inward trim on interior edges
     //    so dark corner wedges at the top/sides are 100% eliminated without clipping edge text!
     val rawNorm =
       finalPadded.map { p ->
@@ -735,12 +801,12 @@ object LichAmDocScannerEngine {
         NormPoint(tx, ty)
       }
 
-    val areaRatio = clampF((bestArea.toDouble() / (w * h)).toFloat(), 0f, 0.99f)
+    val areaRatio = clampF((bestCandArea.toDouble() / (w * h)).toFloat(), 0f, 0.99f)
     if (!isSafeAutoCropQuad(trimmed, w, h, areaRatio)) {
       return null
     }
     val contrastSignal = clampF(((bgSat * 0.5 + abs(220.0 - bgLuma) * 0.6) / 100.0).toFloat(), 0.35f, 1.0f)
-    val confidence = clampF((rectangularity * 0.65 + contrastSignal * 0.35).toFloat(), 0f, 1f)
+    val confidence = clampF((bestCandRect * 0.65 + contrastSignal * 0.35).toFloat(), 0f, 1f)
 
     return PaperDetectionResult(corners = trimmed, confidence = confidence, areaRatio = areaRatio)
   }
