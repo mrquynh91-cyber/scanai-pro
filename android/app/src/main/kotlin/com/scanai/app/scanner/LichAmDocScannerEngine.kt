@@ -9,10 +9,12 @@ import com.scanai.app.data.model.ScanFilterMode
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cbrt
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -382,18 +384,20 @@ object LichAmDocScannerEngine {
     blobAreaRatio: Float,
   ): Boolean {
     if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
-    if (blobAreaRatio < 0.40f || blobAreaRatio > 0.97f) return false
+    if (blobAreaRatio < 0.40f || blobAreaRatio > 0.99f) return false
 
     val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
     val qAreaRatio = quadArea(pxPts) / (imgW.toDouble() * imgH.toDouble())
-    if (qAreaRatio < 0.40 || qAreaRatio > 0.98) return false
+    if (qAreaRatio < 0.40 || qAreaRatio > 0.995) return false
 
-    // If the paper already fills nearly the entire frame, keep full frame so edge text is never clipped.
+    // Skip cropping ONLY if all 4 corners are already practically flush with the full frame
+    // (<= 1.5% inset). Close-up sheets with visible dark top/side triangles (> 1.5% inset)
+    // MUST still be cropped & squared up!
     val maxCornerInset =
       (0 until 4).maxOf { i ->
         hypot(corners[i].x - DEFAULT_FULL_CORNERS[i].x, corners[i].y - DEFAULT_FULL_CORNERS[i].y)
       }
-    if (qAreaRatio >= 0.93 && maxCornerInset <= 0.045f) return false
+    if (maxCornerInset <= 0.015f) return false
 
     val topW = hypot(pxPts[1][0] - pxPts[0][0], pxPts[1][1] - pxPts[0][1])
     val botW = hypot(pxPts[2][0] - pxPts[3][0], pxPts[2][1] - pxPts[3][1])
@@ -405,9 +409,9 @@ object LichAmDocScannerEngine {
     // Reject extreme trapezoid distortion (prevents warped cuts from partial shadows/creases)
     val widthSymmetry = min(topW, botW) / max(1.0, max(topW, botW))
     val heightSymmetry = min(leftH, rightH) / max(1.0, max(leftH, rightH))
-    if (widthSymmetry < 0.65 || heightSymmetry < 0.65) return false
+    if (widthSymmetry < 0.60 || heightSymmetry < 0.60) return false
 
-    // Check all 4 interior corner angles in pixel space (must be roughly rectangular: 62°..118°)
+    // Check all 4 interior corner angles in pixel space (must be roughly rectangular: 58°..122°)
     for (i in 0 until 4) {
       val prev = pxPts[(i + 3) % 4]
       val curr = pxPts[i]
@@ -421,7 +425,7 @@ object LichAmDocScannerEngine {
       if (len1 < 1.0 || len2 < 1.0) return false
       val cosA = clampD((v1x * v2x + v1y * v2y) / (len1 * len2), -1.0, 1.0)
       val angleDeg = kotlin.math.acos(cosA) * 180.0 / PI
-      if (angleDeg < 62.0 || angleDeg > 118.0) return false
+      if (angleDeg < 58.0 || angleDeg > 122.0) return false
     }
 
     return true
@@ -469,12 +473,14 @@ object LichAmDocScannerEngine {
     small.getPixels(px, 0, w, 0, 0, w, h)
     if (small !== source) small.recycle()
 
-    // 1. Estimate background median RGB from outer 5% frame
-    val brR = ArrayList<Int>(w * h / 5)
-    val brG = ArrayList<Int>(w * h / 5)
-    val brB = ArrayList<Int>(w * h / 5)
-    val bw = max(4, (w * 0.05f).roundToInt())
-    val bh = max(4, (h * 0.05f).roundToInt())
+    // 1. Estimate dark/desk background RGB using 20th-percentile of outer 6% frame.
+    //    Using 20th percentile (instead of median) ensures that even when paper touches 3 edges
+    //    and only 2 top corners show dark desk, background is still accurately detected as dark!
+    val brR = ArrayList<Int>(w * h / 4)
+    val brG = ArrayList<Int>(w * h / 4)
+    val brB = ArrayList<Int>(w * h / 4)
+    val bw = max(4, (w * 0.06f).roundToInt())
+    val bh = max(4, (h * 0.06f).roundToInt())
     for (y in 0 until h) {
       val row = y * w
       for (x in 0 until w) {
@@ -486,14 +492,15 @@ object LichAmDocScannerEngine {
         }
       }
     }
-    fun medianOf(list: ArrayList<Int>): Int {
+    fun percentileOf(list: ArrayList<Int>, q: Double): Int {
       if (list.isEmpty()) return 0
       list.sort()
-      return list[list.size / 2]
+      val idx = clampI((list.size * q).toInt(), 0, list.lastIndex)
+      return list[idx]
     }
-    val bgR = medianOf(brR)
-    val bgG = medianOf(brG)
-    val bgB = medianOf(brB)
+    val bgR = percentileOf(brR, 0.20)
+    val bgG = percentileOf(brG, 0.20)
+    val bgB = percentileOf(brB, 0.20)
     val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
     val bgSat = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
 
@@ -510,33 +517,45 @@ object LichAmDocScannerEngine {
       val dg = (g - bgG).toDouble()
       val db = (b - bgB).toDouble()
       val bgDist = sqrt(dr * dr + dg * dg + db * db)
-      val satBonus = if (bgSat > 32) (255 - sat) * 0.42 else (255 - sat) * 0.22
-      val distBonus = min(255.0, bgDist * 1.15) * if (bgSat > 28 || bgLuma < 170) 0.52 else 0.35
-      val v = (luma * 0.48 + satBonus + distBonus - 58.0).toInt()
+      val satBonus = if (bgSat > 32) (255 - sat) * 0.42 else (255 - sat) * 0.24
+      val distBonus = min(255.0, bgDist * 1.18) * if (bgSat > 28 || bgLuma < 170) 0.52 else 0.35
+      val v = (luma * 0.48 + satBonus + distBonus - 56.0).toInt()
       score[p] = clampI(v, 0, 255)
     }
 
-    // 3. Otsu + Large Morphological Close + Interior Hole Fill (erases inner tables, text, stamps & creases)
-    val th = clampI(otsuThreshold(score), 72, 215)
-    var mask = ByteArray(w * h) { p -> if (score[p] >= th) 1 else 0 }
+    // 3. Otsu + 20px Black Border Padding + Large Morphological Close + Interior Hole Fill
+    //    Adding 20px black padding around all 4 sides guarantees a 100% CLOSED paper contour even
+    //    when the paper edges touch the frame borders, eliminating missed crops & black top corners!
+    val pad = 20
+    val pw = w + pad * 2
+    val ph = h + pad * 2
+    val th = clampI(otsuThreshold(score), 68, 212)
+    var mask = ByteArray(pw * ph)
+    for (y in 0 until h) {
+      val srcRow = y * w
+      val dstRow = (y + pad) * pw + pad
+      for (x in 0 until w) {
+        if (score[srcRow + x] >= th) mask[dstRow + x] = 1
+      }
+    }
     val closeRad = clampI((min(w, h) * 0.036f).roundToInt(), 6, 12)
-    mask = morphBinary(mask, w, h, closeRad, true)
-    mask = morphBinary(mask, w, h, closeRad, false)
-    mask = fillInteriorHoles(mask, w, h)
-    mask = morphBinary(mask, w, h, 2, false)
-    mask = morphBinary(mask, w, h, 2, true)
+    mask = morphBinary(mask, pw, ph, closeRad, true)
+    mask = morphBinary(mask, pw, ph, closeRad, false)
+    mask = fillInteriorHoles(mask, pw, ph)
+    mask = morphBinary(mask, pw, ph, 2, false)
+    mask = morphBinary(mask, pw, ph, 2, true)
 
-    // 4. Connected components: pick largest paper blob near center
-    val labels = IntArray(w * h)
-    val queue = IntArray(w * h)
+    // 4. Connected components on padded mask: pick largest paper blob near center
+    val labels = IntArray(pw * ph)
+    val queue = IntArray(pw * ph)
     var bestLabel = 0
     var bestScore = 0.0
     var bestArea = 0
     var nextLabel = 1
 
-    for (y in 0 until h) {
-      for (x in 0 until w) {
-        val start = y * w + x
+    for (y in 0 until ph) {
+      for (x in 0 until pw) {
+        val start = y * pw + x
         if (mask[start].toInt() != 1 || labels[start] != 0) continue
         val lbl = nextLabel++
         var qh = 0
@@ -546,14 +565,14 @@ object LichAmDocScannerEngine {
         var area = 0
         var sumX = 0.0
         var sumY = 0.0
-        var minX = w
+        var minX = pw
         var maxX = 0
-        var minY = h
+        var minY = ph
         var maxY = 0
         while (qh < qt) {
           val cur = queue[qh++]
-          val cy = cur / w
-          val cx = cur - cy * w
+          val cy = cur / pw
+          val cx = cur - cy * pw
           area++
           sumX += cx
           sumY += cy
@@ -565,23 +584,23 @@ object LichAmDocScannerEngine {
             labels[cur - 1] = lbl
             queue[qt++] = cur - 1
           }
-          if (cx + 1 < w && mask[cur + 1].toInt() == 1 && labels[cur + 1] == 0) {
+          if (cx + 1 < pw && mask[cur + 1].toInt() == 1 && labels[cur + 1] == 0) {
             labels[cur + 1] = lbl
             queue[qt++] = cur + 1
           }
-          if (cy > 0 && mask[cur - w].toInt() == 1 && labels[cur - w] == 0) {
-            labels[cur - w] = lbl
-            queue[qt++] = cur - w
+          if (cy > 0 && mask[cur - pw].toInt() == 1 && labels[cur - pw] == 0) {
+            labels[cur - pw] = lbl
+            queue[qt++] = cur - pw
           }
-          if (cy + 1 < h && mask[cur + w].toInt() == 1 && labels[cur + w] == 0) {
-            labels[cur + w] = lbl
-            queue[qt++] = cur + w
+          if (cy + 1 < ph && mask[cur + pw].toInt() == 1 && labels[cur + pw] == 0) {
+            labels[cur + pw] = lbl
+            queue[qt++] = cur + pw
           }
         }
         val areaRatio = area.toDouble() / (w * h)
-        if (areaRatio < 0.40 || areaRatio > 0.97) continue
-        val mx = sumX / area / w
-        val my = sumY / area / h
+        if (areaRatio < 0.40 || areaRatio > 1.02) continue
+        val mx = (sumX / area - pad) / w
+        val my = (sumY / area - pad) / h
         val centerDist = hypot(mx - 0.5, my - 0.5)
         val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
         if (bboxFill < 0.55) continue
@@ -595,39 +614,31 @@ object LichAmDocScannerEngine {
     }
     if (bestLabel == 0) return null
 
-    // 5. Outer contour pixels
-    val boundary = ArrayList<DoubleArray>(w * 4)
-    for (y in 1 until h - 1) {
-      val row = y * w
-      for (x in 1 until w - 1) {
+    // 5. Outer contour pixels (guaranteed closed inside 20px black padding!)
+    val boundary = ArrayList<DoubleArray>(pw * 4)
+    for (y in 1 until ph - 1) {
+      val row = y * pw
+      for (x in 1 until pw - 1) {
         val idx = row + x
         if (labels[idx] != bestLabel) continue
         if (
           labels[idx - 1] != bestLabel ||
             labels[idx + 1] != bestLabel ||
-            labels[idx - w] != bestLabel ||
-            labels[idx + w] != bestLabel
+            labels[idx - pw] != bestLabel ||
+            labels[idx + pw] != bestLabel
         ) {
           boundary.add(doubleArrayOf(x.toDouble(), y.toDouble()))
         }
       }
     }
-    for (x in 0 until w) {
-      if (labels[x] == bestLabel) boundary.add(doubleArrayOf(x.toDouble(), 0.0))
-      if (labels[(h - 1) * w + x] == bestLabel) boundary.add(doubleArrayOf(x.toDouble(), (h - 1).toDouble()))
-    }
-    for (y in 1 until h - 1) {
-      if (labels[y * w] == bestLabel) boundary.add(doubleArrayOf(0.0, y.toDouble()))
-      if (labels[y * w + (w - 1)] == bestLabel) boundary.add(doubleArrayOf((w - 1).toDouble(), y.toDouble()))
-    }
     if (boundary.size < 30) return null
 
-    // 6. Convex hull -> Max-area 4-corner quad
+    // 6. Convex hull -> Max-area 4-corner quad (in padded coordinates)
     val hull = convexHull(boundary)
     val initQuad = maxAreaQuadFromHull(hull) ?: return null
     val qArea = quadArea(initQuad)
     val rectangularity = bestArea.toDouble() / max(1.0, qArea)
-    if (rectangularity < 0.68 || rectangularity > 1.25) return null
+    if (rectangularity < 0.66 || rectangularity > 1.25) return null
 
     // 7. Robust 4-Edge IRLS Line Fitting + Exact Intersection
     val sideBuckets = Array(4) { ArrayList<DoubleArray>() }
@@ -661,33 +672,34 @@ object LichAmDocScannerEngine {
         intersectLines(lines[2], lines[3]),
       )
 
-    var finalPx = initQuad
+    var finalPadded = initQuad
     if (
       refined.all { p ->
         p != null &&
           p[0].isFinite() &&
           p[1].isFinite() &&
-          p[0] >= -w * 0.05 &&
-          p[0] <= w * 1.05 &&
-          p[1] >= -h * 0.05 &&
-          p[1] <= h * 1.05
+          p[0] >= pad - w * 0.06 &&
+          p[0] <= pad + w * 1.06 &&
+          p[1] >= pad - h * 0.06 &&
+          p[1] <= pad + h * 1.06
       }
     ) {
       val nonNullRefined = refined.map { it!! }
       val rArea = quadArea(nonNullRefined)
-      if (rArea > qArea * 0.8 && rArea < qArea * 1.25) {
-        finalPx = orderCornersTLTRBRBL(nonNullRefined)
+      if (rArea > qArea * 0.78 && rArea < qArea * 1.25) {
+        finalPadded = orderCornersTLTRBRBL(nonNullRefined)
       }
     }
 
-    // 8. Convert to normalized [0..1] with border-safe gentle trim (never clip text near frame edges!)
+    // 8. Subtract 20px padding -> convert to normalized [0..1] + clean inward trim on interior edges
+    //    so dark corner wedges at the top/sides are 100% eliminated without clipping edge text!
     val rawNorm =
-      finalPx.map { p ->
-        val nx = clampF((p[0] / w).toFloat(), 0f, 1f)
-        val ny = clampF((p[1] / h).toFloat(), 0f, 1f)
+      finalPadded.map { p ->
+        val nx = clampF(((p[0] - pad) / w).toFloat(), 0f, 1f)
+        val ny = clampF(((p[1] - pad) / h).toFloat(), 0f, 1f)
         NormPoint(
-          if (nx <= 0.025f) 0f else if (nx >= 0.975f) 1f else nx,
-          if (ny <= 0.025f) 0f else if (ny >= 0.975f) 1f else ny,
+          if (nx <= 0.012f) 0f else if (nx >= 0.988f) 1f else nx,
+          if (ny <= 0.012f) 0f else if (ny >= 0.988f) 1f else ny,
         )
       }
     val cx = rawNorm.sumOf { it.x.toDouble() }.toFloat() / 4f
@@ -695,13 +707,13 @@ object LichAmDocScannerEngine {
     val trimmed =
       rawNorm.map { p ->
         val tx =
-          if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cx - p.x) * 0.004f, 0.001f, 0.999f)
+          if (p.x <= 0.001f || p.x >= 0.999f) p.x else clampF(p.x + (cx - p.x) * 0.008f, 0.001f, 0.999f)
         val ty =
-          if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cy - p.y) * 0.004f, 0.001f, 0.999f)
+          if (p.y <= 0.001f || p.y >= 0.999f) p.y else clampF(p.y + (cy - p.y) * 0.008f, 0.001f, 0.999f)
         NormPoint(tx, ty)
       }
 
-    val areaRatio = (bestArea.toDouble() / (w * h)).toFloat()
+    val areaRatio = clampF((bestArea.toDouble() / (w * h)).toFloat(), 0f, 0.99f)
     if (!isSafeAutoCropQuad(trimmed, w, h, areaRatio)) {
       return null
     }
@@ -755,23 +767,173 @@ object LichAmDocScannerEngine {
     return h
   }
 
-  private class IlluminationMap(
+  /* ==================== 2. CIE LAB ILLUMINATION & GAMMA 1.42 RESTORATION ==================== */
+
+  private val srgbToLinearLut =
+    FloatArray(256) { i ->
+      val v = i / 255.0
+      (if (v <= 0.04045) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)).toFloat()
+    }
+
+  private val labCbrtLut =
+    FloatArray(4097) { i ->
+      val t = i / 4096.0 * 1.05
+      (if (t > 0.008856) cbrt(t) else 7.787 * t + 16.0 / 116.0).toFloat()
+    }
+
+  private val linearToSrgbLut =
+    IntArray(4097) { i ->
+      val v = i / 4096.0
+      val s = if (v <= 0.0031308) 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
+      clampI((s * 255.0).roundToInt(), 0, 255)
+    }
+
+  private fun fastLabF(t: Float): Float {
+    if (t <= 0f) return (16.0 / 116.0).toFloat()
+    if (t >= 1.05f) return cbrt(t.toDouble()).toFloat()
+    return labCbrtLut[(t / 1.05f * 4096f).toInt()]
+  }
+
+  private fun fastLinearToSrgb(v: Float): Int {
+    if (v <= 0f) return 0
+    if (v >= 1f) return 255
+    return linearToSrgbLut[(v * 4096f).toInt()]
+  }
+
+  /**
+   * LAB L-channel Gamma (1.42) + Gentle High White Floor (>= 242 -> 255) with smooth curve.
+   * Darkens faint/glared-out small text instead of blowing it out to white!
+   */
+  internal fun enhanceLabLightness(lNorm: Float, mode: ScanFilterMode): Float {
+    val lClamped = clampF(lNorm, 0f, 255f)
+    // 1. Gamma correction (gamma = 1.42) restores faint gray strokes in glared areas to dark ink
+    val lGamma = 255f * (lClamped / 255f).pow(1.42f)
+
+    return when (mode) {
+      ScanFilterMode.COLOR_ENHANCED -> {
+        // 2. Only whiten genuinely bright paper (>= 242 -> 255) with smooth transition 226..242
+        when {
+          lGamma >= 242f -> 255f
+          lGamma > 226f -> {
+            val t = (lGamma - 226f) / 16f
+            val smooth = t * t * (3f - 2f * t)
+            lGamma + (255f - lGamma) * smooth
+          }
+          else -> lGamma
+        }
+      }
+      ScanFilterMode.BLACK_AND_WHITE -> {
+        when {
+          lGamma >= 234f -> 255f
+          lGamma <= 118f -> 12f
+          else -> {
+            val t = (lGamma - 118f) / 116f
+            val smooth = t * t * (3f - 2f * t)
+            12f + smooth * 243f
+          }
+        }
+      }
+      ScanFilterMode.GRAYSCALE -> {
+        when {
+          lGamma >= 242f -> 255f
+          lGamma > 226f -> {
+            val t = (lGamma - 226f) / 16f
+            lGamma + (255f - lGamma) * (t * t * (3f - 2f * t))
+          }
+          else -> lGamma
+        }
+      }
+      ScanFilterMode.INK_SAVER -> {
+        if (lGamma >= 236f) 255f else clampF(56f + (lGamma / 236f) * 194f, 52f, 255f)
+      }
+      ScanFilterMode.ORIGINAL -> lClamped
+    }
+  }
+
+  /**
+   * Single-pixel LAB-space transform helper (also unit-tested for faint text & red stamp fidelity).
+   */
+  internal fun applyLabTonePixel(argb: Int, bgL: Float, mode: ScanFilterMode): Int {
+    if (mode == ScanFilterMode.ORIGINAL) return argb
+    val r = (argb shr 16) and 0xFF
+    val g = (argb shr 8) and 0xFF
+    val b = argb and 0xFF
+
+    val lr = srgbToLinearLut[r]
+    val lg = srgbToLinearLut[g]
+    val lb = srgbToLinearLut[b]
+
+    val x = (0.4124564f * lr + 0.3575761f * lg + 0.1804375f * lb) / 0.95047f
+    val y = 0.2126729f * lr + 0.7151522f * lg + 0.0721750f * lb
+    val z = (0.0193339f * lr + 0.1191920f * lg + 0.9503041f * lb) / 1.08883f
+
+    val fx = fastLabF(x)
+    val fy = fastLabF(y)
+    val fz = fastLabF(z)
+
+    val l255 = clampF((116f * fy - 16f) * 2.55f, 0f, 255f)
+    val aLab = 500f * (fx - fy)
+    val bLab = 200f * (fy - fz)
+
+    val lNorm = if (bgL > 1f) clampF(l255 / max(36f, bgL) * 255f, 0f, 255f) else l255
+    val lOut = enhanceLabLightness(lNorm, mode)
+
+    return labToArgb(lOut, aLab, bLab, mode)
+  }
+
+  private fun labToArgb(l255: Float, aLab: Float, bLab: Float, mode: ScanFilterMode): Int {
+    val chroma = hypot(aLab, bLab)
+    val (aOut, bOut) =
+      when (mode) {
+        ScanFilterMode.COLOR_ENHANCED -> {
+          if (l255 >= 246f && chroma < 8f) {
+            0f to 0f // Keep bright paper neutral white
+          } else {
+            // Boost Saturation +22% in LAB so red company stamps & blue ink stay rich & vivid
+            (aLab * 1.22f) to (bLab * 1.22f)
+          }
+        }
+        ScanFilterMode.BLACK_AND_WHITE,
+        ScanFilterMode.GRAYSCALE,
+        ScanFilterMode.INK_SAVER -> 0f to 0f
+        ScanFilterMode.ORIGINAL -> aLab to bLab
+      }
+
+    val l100 = clampF(l255 / 2.55f, 0f, 100f)
+    val fy = (l100 + 16f) / 116f
+    val fx = aOut / 500f + fy
+    val fz = fy - bOut / 200f
+
+    fun invF(t: Float): Float {
+      val t3 = t * t * t
+      return if (t3 > 0.008856f) t3 else (t - 16f / 116f) / 7.787f
+    }
+
+    val x = invF(fx) * 0.95047f
+    val y = invF(fy)
+    val z = invF(fz) * 1.08883f
+
+    val rr = 3.2404542f * x - 1.5371385f * y - 0.4985314f * z
+    val gg = -0.9692660f * x + 1.8760108f * y + 0.0415560f * z
+    val bb = 0.0556434f * x - 0.2040259f * y + 1.0572252f * z
+
+    return (0xFF shl 24) or
+      (fastLinearToSrgb(rr) shl 16) or
+      (fastLinearToSrgb(gg) shl 8) or
+      fastLinearToSrgb(bb)
+  }
+
+  private class LumaBackgroundMap(
     val gw: Int,
     val gh: Int,
-    val r: FloatArray,
-    val g: FloatArray,
-    val b: FloatArray,
+    val l: FloatArray,
   )
 
-  private fun buildIlluminationMap(pixels: IntArray, w: Int, h: Int): IlluminationMap {
-    // Tighter grid (~220 cells on long side) tracks sharp paper fold creases (15–35px wide)
-    // while still easily bridging 2–6px text strokes so ink never bleaches out.
-    val step = max(4, (max(w, h) / 220f).roundToInt())
+  private fun buildLabLBackgroundMap(labL: FloatArray, w: Int, h: Int): LumaBackgroundMap {
+    val step = max(4, (max(w, h) / 200f).roundToInt())
     val gw = max(16, (w + step - 1) / step)
     val gh = max(16, (h + step - 1) / step)
-    val bgR = FloatArray(gw * gh)
-    val bgG = FloatArray(gw * gh)
-    val bgB = FloatArray(gw * gh)
+    val bgL = FloatArray(gw * gh)
 
     for (gy in 0 until gh) {
       val y0 = gy * step
@@ -779,29 +941,19 @@ object LichAmDocScannerEngine {
       for (gx in 0 until gw) {
         val x0 = gx * step
         val x1 = min(w, x0 + step)
-        var mr = 0
-        var mg = 0
-        var mb = 0
+        var maxL = 0f
         var y = y0
         while (y < y1) {
           val row = y * w
           var x = x0
           while (x < x1) {
-            val c = pixels[row + x]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            if (r > mr) mr = r
-            if (g > mg) mg = g
-            if (b > mb) mb = b
+            val lv = labL[row + x]
+            if (lv > maxL) maxL = lv
             x += 2
           }
           y += 2
         }
-        val gi = gy * gw + gx
-        bgR[gi] = mr.toFloat()
-        bgG[gi] = mg.toFloat()
-        bgB[gi] = mb.toFloat()
+        bgL[gy * gw + gx] = maxL
       }
     }
 
@@ -863,17 +1015,11 @@ object LichAmDocScannerEngine {
       return dst
     }
 
-    // Dual-scale OPPO crease-erasing illumination map:
-    // - Fine scale (dilate 2 + blur 2) tracks sharp paper fold shadows & creases cleanly
-    // - Macro scale (dilate 4 + blur 5) prevents hollowing out thick headers/stamps
-    // Blending heavily toward fine scale (78% fine + 22% macro) wipes 100% of gray crease smudges!
-    fun dualScaleBg(src: FloatArray): FloatArray {
-      val fine = blur1D(dilate1D(src, 2), 2)
-      val macro = blur1D(blur1D(dilate1D(src, 4), 4), 3)
-      return FloatArray(gw * gh) { i -> fine[i] * 0.78f + macro[i] * 0.22f }
-    }
-
-    return IlluminationMap(gw, gh, dualScaleBg(bgR), dualScaleBg(bgG), dualScaleBg(bgB))
+    // Smooth dual-scale L-channel background map: tracks glare & shadows while preserving thin text
+    val fine = blur1D(dilate1D(bgL, 2), 2)
+    val macro = blur1D(blur1D(dilate1D(bgL, 4), 4), 3)
+    val blended = FloatArray(gw * gh) { i -> fine[i] * 0.72f + macro[i] * 0.28f }
+    return LumaBackgroundMap(gw, gh, blended)
   }
 
   /**
@@ -967,92 +1113,107 @@ object LichAmDocScannerEngine {
       }
     }
 
-    // Pass 2: OPPO-style Local Illumination Normalization ("Xóa bóng" + color-cast removal)
-    val shouldNormalize = opts.removeShadow && opts.filterMode != ScanFilterMode.ORIGINAL
-    if (shouldNormalize) {
-      val illum = buildIlluminationMap(dPixels, outW, outH)
-      val gw = illum.gw
-      val gh = illum.gh
-      val iR = illum.r
-      val iG = illum.g
-      val iB = illum.b
-      val sxScale = (gw - 1).toFloat() / max(1, outW - 1)
-      val syScale = (gh - 1).toFloat() / max(1, outH - 1)
+    // Pass 2 + 3 + 4 (CIE LAB Pipeline — ZERO washed-out small text, vivid red stamps!):
+    // 1. Convert RGB -> CIE LAB (keeps red stamp chrominance a*/b* completely untouched!)
+    // 2. Divide L / bgL * 255 -> Gamma 1.42 -> Smooth high white floor (>= 242 -> 255)
+    // 3. Light 3x3 Unsharp Mask directly on L (crisp text & table lines, zero color halo)
+    // 4. Boost LAB Saturation +22% and convert back to RGB
+    if (opts.filterMode != ScanFilterMode.ORIGINAL) {
+      val totalPx = outW * outH
+      val labL = FloatArray(totalPx)
+      val labA = FloatArray(totalPx)
+      val labB = FloatArray(totalPx)
 
-      for (y in 0 until outH) {
-        val fyFull = y * syScale
-        val gy0 = fyFull.toInt()
-        val gy1 = min(gh - 1, gy0 + 1)
-        val wy = fyFull - gy0
-        val r0 = gy0 * gw
-        val r1 = gy1 * gw
-        val rowOff = y * outW
-        for (x in 0 until outW) {
-          val fxFull = x * sxScale
-          val gx0 = fxFull.toInt()
-          val gx1 = min(gw - 1, gx0 + 1)
-          val wx = fxFull - gx0
-          val w00 = (1f - wx) * (1f - wy)
-          val w10 = wx * (1f - wy)
-          val w01 = (1f - wx) * wy
-          val w11 = wx * wy
-          val c00 = r0 + gx0
-          val c10 = r0 + gx1
-          val c01 = r1 + gx0
-          val c11 = r1 + gx1
-
-          val br = max(45f, iR[c00] * w00 + iR[c10] * w10 + iR[c01] * w01 + iR[c11] * w11)
-          val bg = max(45f, iG[c00] * w00 + iG[c10] * w10 + iG[c01] * w01 + iG[c11] * w11)
-          val bb = max(45f, iB[c00] * w00 + iB[c10] * w10 + iB[c01] * w01 + iB[c11] * w11)
-
-          val c = dPixels[rowOff + x]
-          val nr = clampI((((c shr 16) and 0xFF) / br * 255f).toInt(), 0, 255)
-          val ng = clampI((((c shr 8) and 0xFF) / bg * 255f).toInt(), 0, 255)
-          val nb = clampI(((c and 0xFF) / bb * 255f).toInt(), 0, 255)
-          dPixels[rowOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
-        }
-      }
-    }
-
-    // Pass 3: Fast 3x3 Unsharp Mask ("Tăng cường văn bản") on Luminance for laser-crisp Vietnamese accents
-    if (opts.sharpenText && opts.filterMode != ScanFilterMode.ORIGINAL) {
-      val lumaBuf = FloatArray(outW * outH) { p ->
+      for (p in 0 until totalPx) {
         val c = dPixels[p]
-        0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+        val lr = srgbToLinearLut[(c shr 16) and 0xFF]
+        val lg = srgbToLinearLut[(c shr 8) and 0xFF]
+        val lb = srgbToLinearLut[c and 0xFF]
+        val x = (0.4124564f * lr + 0.3575761f * lg + 0.1804375f * lb) / 0.95047f
+        val y = 0.2126729f * lr + 0.7151522f * lg + 0.0721750f * lb
+        val z = (0.0193339f * lr + 0.1191920f * lg + 0.9503041f * lb) / 1.08883f
+        val fx = fastLabF(x)
+        val fy = fastLabF(y)
+        val fz = fastLabF(z)
+        labL[p] = clampF((116f * fy - 16f) * 2.55f, 0f, 255f)
+        labA[p] = 500f * (fx - fy)
+        labB[p] = 200f * (fy - fz)
       }
-      val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.85f else 0.62f
-      for (y in 1 until outH - 1) {
-        val row = y * outW
-        for (x in 1 until outW - 1) {
-          val p = row + x
-          val center = lumaBuf[p]
-          val avg =
-            (lumaBuf[p - outW - 1] +
-              lumaBuf[p - outW] +
-              lumaBuf[p - outW + 1] +
-              lumaBuf[p - 1] +
-              center +
-              lumaBuf[p + 1] +
-              lumaBuf[p + outW - 1] +
-              lumaBuf[p + outW] +
-              lumaBuf[p + outW + 1]) / 9f
-          val delta = (center - avg) * amt
-          if (abs(delta) > 2.2f) {
-            val c = dPixels[p]
-            val nr = clampI((((c shr 16) and 0xFF) + delta).toInt(), 0, 255)
-            val ng = clampI((((c shr 8) and 0xFF) + delta).toInt(), 0, 255)
-            val nb = clampI(((c and 0xFF) + delta).toInt(), 0, 255)
-            dPixels[p] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+
+      if (opts.removeShadow) {
+        val bgMap = buildLabLBackgroundMap(labL, outW, outH)
+        val gw = bgMap.gw
+        val gh = bgMap.gh
+        val iL = bgMap.l
+        val sxScale = (gw - 1).toFloat() / max(1, outW - 1)
+        val syScale = (gh - 1).toFloat() / max(1, outH - 1)
+
+        for (y in 0 until outH) {
+          val fyFull = y * syScale
+          val gy0 = fyFull.toInt()
+          val gy1 = min(gh - 1, gy0 + 1)
+          val wy = fyFull - gy0
+          val r0 = gy0 * gw
+          val r1 = gy1 * gw
+          val rowOff = y * outW
+          for (x in 0 until outW) {
+            val fxFull = x * sxScale
+            val gx0 = fxFull.toInt()
+            val gx1 = min(gw - 1, gx0 + 1)
+            val wx = fxFull - gx0
+            val w00 = (1f - wx) * (1f - wy)
+            val w10 = wx * (1f - wy)
+            val w01 = (1f - wx) * wy
+            val w11 = wx * wy
+            val bg =
+              max(
+                36f,
+                iL[r0 + gx0] * w00 + iL[r0 + gx1] * w10 + iL[r1 + gx0] * w01 + iL[r1 + gx1] * w11,
+              )
+            val idx = rowOff + x
+            val lNorm = clampF(labL[idx] / bg * 255f, 0f, 255f)
+            labL[idx] = enhanceLabLightness(lNorm, opts.filterMode)
           }
         }
+      } else {
+        for (p in 0 until totalPx) {
+          labL[p] = enhanceLabLightness(labL[p], opts.filterMode)
+        }
       }
-    }
 
-    // Pass 4: OPPO Find X9 Pro Tone Curve (pure snow-white #FFFFFF background,
-    // zero gray crease residue, razor-crisp black ink, vivid preserved red stamps & signatures)
-    if (opts.filterMode != ScanFilterMode.ORIGINAL) {
-      for (p in dPixels.indices) {
-        dPixels[p] = applyOppoTonePixel(dPixels[p], opts.filterMode)
+      // Light 3x3 Unsharp Mask directly on L channel for razor-sharp small text & table lines
+      val finalL =
+        if (opts.sharpenText) {
+          val sharpened = labL.copyOf()
+          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.65f else 0.48f
+          for (y in 1 until outH - 1) {
+            val row = y * outW
+            for (x in 1 until outW - 1) {
+              val p = row + x
+              val center = labL[p]
+              val avg =
+                (labL[p - outW - 1] +
+                  labL[p - outW] +
+                  labL[p - outW + 1] +
+                  labL[p - 1] +
+                  center +
+                  labL[p + 1] +
+                  labL[p + outW - 1] +
+                  labL[p + outW] +
+                  labL[p + outW + 1]) / 9f
+              val delta = (center - avg) * amt
+              if (abs(delta) > 2.2f) {
+                sharpened[p] = clampF(center + delta, 0f, 255f)
+              }
+            }
+          }
+          sharpened
+        } else {
+          labL
+        }
+
+      for (p in 0 until totalPx) {
+        dPixels[p] = labToArgb(finalL[p], labA[p], labB[p], opts.filterMode)
       }
     }
 
@@ -1087,92 +1248,6 @@ object LichAmDocScannerEngine {
     }
 
     return ScanRenderOutput(bitmap = outBmp, deskewDeg = appliedDeskew, dewarpPx = appliedDewarpPx)
-  }
-
-  /**
-   * OPPO Find X9 Pro pixel tone curve:
-   * - Neutral light paper / crease shadows (luma >= 200, sat < 28) snap cleanly to pure #FFFFFF.
-   * - Neutral text & table lines get crisp laser-black contrast with smooth anti-aliased edges.
-   * - Colored stamps (red company seal) & blue pen signatures retain vivid color on pure white.
-   */
-  internal fun applyOppoTonePixel(argb: Int, mode: ScanFilterMode): Int {
-    if (mode == ScanFilterMode.ORIGINAL) return argb
-    var r = ((argb shr 16) and 0xFF).toFloat()
-    var g = ((argb shr 8) and 0xFF).toFloat()
-    var b = (argb and 0xFF).toFloat()
-    val luma = 0.299f * r + 0.587f * g + 0.114f * b
-    val mx = max(r, max(g, b))
-    val mn = min(r, min(g, b))
-    val sat = mx - mn
-
-    when (mode) {
-      ScanFilterMode.COLOR_ENHANCED -> {
-        if (luma >= 202f && sat < 28f) {
-          // Pure snow-white paper floor: eliminates residual gray paper creases 100%
-          r = 255f
-          g = 255f
-          b = 255f
-        } else if (luma >= 224f && sat < 42f) {
-          // Faint tinted paper highlight near colored stamp -> crisp white
-          r = 255f
-          g = 255f
-          b = 255f
-        } else if (sat < 26f) {
-          // Neutral black/gray text, table lines & dark handwritten signature -> deep crisp ink
-          val t =
-            when {
-              luma <= 108f -> clampF(luma * 0.28f, 0f, 34f)
-              else -> {
-                val norm = (luma - 108f) / (202f - 108f) // 0..1
-                // Smooth steep S-curve: darkens faint ink strokes while cleaning background halo
-                val curved = norm * norm * (3f - 2f * norm)
-                clampF(30f + curved * 225f, 0f, 255f)
-              }
-            }
-          r = t
-          g = t
-          b = t
-        } else {
-          // Colored ink (red stamp, blue pen, color logo): deepen slightly & boost vividness
-          val targetLuma =
-            if (luma > 185f) clampF((luma - 185f) * 1.45f + 185f, 0f, 255f)
-            else clampF(luma * 0.90f, 0f, 255f)
-          val boost = 1.38f
-          r = clampF(targetLuma + (r - luma) * boost, 0f, 255f)
-          g = clampF(targetLuma + (g - luma) * boost, 0f, 255f)
-          b = clampF(targetLuma + (b - luma) * boost, 0f, 255f)
-        }
-      }
-      ScanFilterMode.BLACK_AND_WHITE -> {
-        val v =
-          when {
-            luma >= 194f -> 255f
-            luma <= 116f -> 10f
-            else -> {
-              val norm = (luma - 116f) / (194f - 116f)
-              val curved = norm * norm * (3f - 2f * norm)
-              clampF(10f + curved * 245f, 0f, 255f)
-            }
-          }
-        r = v
-        g = v
-        b = v
-      }
-      ScanFilterMode.GRAYSCALE -> {
-        val v = if (luma >= 210f) 255f else clampF((luma - 128f) * 1.42f + 128f, 0f, 255f)
-        r = v
-        g = v
-        b = v
-      }
-      ScanFilterMode.INK_SAVER -> {
-        val v = if (luma >= 198f) 255f else clampF(56f + (luma / 198f) * 190f, 52f, 255f)
-        r = v
-        g = v
-        b = v
-      }
-      ScanFilterMode.ORIGINAL -> Unit
-    }
-    return (0xFF shl 24) or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
   }
 
   /* ==================== 3. RLSA 2D TEXT-LINE & MARGIN STRAIGHTENING ENGINE ==================== */

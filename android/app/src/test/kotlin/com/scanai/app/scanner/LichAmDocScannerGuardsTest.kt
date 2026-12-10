@@ -137,27 +137,43 @@ class LichAmDocScannerGuardsTest {
   }
 
   @Test
-  fun oppoToneCurveWipesGrayCreaseAndPreservesBlackTextAndRedStamp() {
-    // Residual gray fold crease (RGB 206,206,206) -> pure snow white #FFFFFF
-    val crease = (0xFF shl 24) or (206 shl 16) or (206 shl 8) or 206
-    val outCrease =
-      LichAmDocScannerEngine.applyOppoTonePixel(crease, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
-    assertEquals(0xFFFFFFFF.toInt(), outCrease)
+  fun autoCropAcceptsCloseupPaperWithDarkTopCornerWedges() {
+    val closeupWithTopWedges =
+      listOf(
+        NormPoint(0.05f, 0.04f),
+        NormPoint(0.95f, 0.06f),
+        NormPoint(0.99f, 0.99f),
+        NormPoint(0.01f, 0.99f),
+      )
+    assertTrue(
+      LichAmDocScannerEngine.isSafeAutoCropQuad(
+        corners = closeupWithTopWedges,
+        imgW = 1000,
+        imgH = 1400,
+        blobAreaRatio = 0.92f,
+      )
+    )
+  }
 
-    // Dark ink text (RGB 85,85,85) -> razor crisp deep black (<= 34)
-    val ink = (0xFF shl 24) or (85 shl 16) or (85 shl 8) or 85
-    val outInk =
-      LichAmDocScannerEngine.applyOppoTonePixel(ink, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
-    val inkR = (outInk shr 16) and 0xFF
-    assertTrue("Expected crisp black ink <= 34, got $inkR", inkR <= 34)
+  @Test
+  fun labGammaPreservesFaintSmallTextAndRedStampWhileWhiteningPurePaper() {
+    // 1. Faint small text in glared left area (L_norm = 208) MUST stay dark & readable (NOT wiped to 255!)
+    val faintTextL =
+      LichAmDocScannerEngine.enhanceLabLightness(208f, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+    assertTrue("Faint text must be darkened by gamma 1.42 (< 200), got $faintTextL", faintTextL < 200f)
 
-    // Red company stamp (RGB 190,105,105) -> vivid crimson preserved (R significantly > G & B)
-    val stamp = (0xFF shl 24) or (190 shl 16) or (105 shl 8) or 105
+    // 2. Truly bright paper (L_norm = 248 -> L_gamma >= 242) snaps cleanly to pure white 255
+    val brightPaperL =
+      LichAmDocScannerEngine.enhanceLabLightness(248f, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+    assertEquals(255f, brightPaperL, 0.01f)
+
+    // 3. Red company stamp on paper (RGB 190,110,110 on bgL 205) stays vivid crimson (+22% saturation)
+    val stamp = (0xFF shl 24) or (190 shl 16) or (110 shl 8) or 110
     val outStamp =
-      LichAmDocScannerEngine.applyOppoTonePixel(stamp, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
+      LichAmDocScannerEngine.applyLabTonePixel(stamp, 205f, com.scanai.app.data.model.ScanFilterMode.COLOR_ENHANCED)
     val sr = (outStamp shr 16) and 0xFF
     val sg = (outStamp shr 8) and 0xFF
     val sb = outStamp and 0xFF
-    assertTrue("Expected vivid red stamp (R=$sr, G=$sg, B=$sb)", sr - sg >= 80 && sr - sb >= 80)
+    assertTrue("Expected vivid red stamp preserved in LAB (R=$sr, G=$sg, B=$sb)", sr - sg >= 65 && sr - sb >= 65)
   }
 }

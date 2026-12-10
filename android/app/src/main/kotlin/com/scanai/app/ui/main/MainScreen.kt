@@ -234,7 +234,9 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
         .setGalleryImportAllowed(true)
         .setPageLimit(10)
         .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
-        .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+        // BASE mode uses Google ML Kit's neural 4-corner live auto-crop without destructive filters,
+        // then feeds directly into our LAB Gamma 1.42 + 20px-padded Scan Màu pipeline on load!
+        .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_BASE)
         .build()
 
     GmsDocumentScanning.getClient(options)
@@ -243,9 +245,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
         scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
       }
       .addOnFailureListener {
-        galleryLauncher.launch(
-          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-        )
+        launchDirectCameraScan()
       }
   }
 
@@ -298,7 +298,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
               }
-              IconButton(onClick = { launchDirectCameraScan() }) {
+              IconButton(onClick = { launchDocumentScanner() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Chụp thêm trang")
               }
             }
@@ -723,7 +723,7 @@ private fun EmptyScanHero(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(
-          onClick = onDirectCameraClick,
+          onClick = onMlKitScanClick,
           modifier = Modifier.fillMaxWidth().height(54.dp),
           shape = RoundedCornerShape(14.dp),
         ) {
@@ -742,13 +742,13 @@ private fun EmptyScanHero(
             Text("Thư viện ảnh", maxLines = 1)
           }
           OutlinedButton(
-            onClick = onMlKitScanClick,
+            onClick = onDirectCameraClick,
             modifier = Modifier.weight(1f).height(48.dp),
             shape = RoundedCornerShape(14.dp),
           ) {
             Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Quét nhiều trang", maxLines = 1)
+            Text("Chụp nhanh", maxLines = 1)
           }
         }
       }
