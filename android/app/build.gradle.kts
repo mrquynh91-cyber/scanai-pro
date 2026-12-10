@@ -23,8 +23,8 @@ fun readConfig(name: String, defaultValue: String = ""): String {
   return readRawConfig(name, defaultValue).replace("\"", "\\\"")
 }
 
-val appVersionName = readConfig("APP_VERSION_NAME", "1.0.5")
-val appVersionCode = readConfig("APP_VERSION_CODE", "6").toIntOrNull() ?: 6
+val appVersionName = readConfig("APP_VERSION_NAME", "1.1.0")
+val appVersionCode = readConfig("APP_VERSION_CODE", "7").toIntOrNull() ?: 7
 
 android {
   namespace = "com.scanai.app"
@@ -139,8 +139,9 @@ dependencies {
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.coil.compose)
 
-  // ML Kit Document Scanner (Auto-crop, perspective dewarp, shadow/stain removal)
+  // ML Kit Document Scanner + On-Device Text Recognition (Offline Smart PDF Editor)
   implementation(libs.mlkit.document.scanner)
+  implementation(libs.mlkit.text.recognition)
 
   // Networking & Serialization for Encrypted Gemini Backend
   implementation(libs.okhttp)

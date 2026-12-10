@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FolderOpen
@@ -145,6 +146,16 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
   var showSettingsDialog by remember { mutableStateOf(false) }
+  var smartPdfEditorUri by remember { mutableStateOf<android.net.Uri?>(null) }
+  var smartPdfEditorFile by remember { mutableStateOf<File?>(null) }
+
+  val quickEditPdfLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        smartPdfEditorFile = null
+        smartPdfEditorUri = uri
+      }
+    }
 
   LaunchedEffect(uiState.statusMessage, uiState.errorMessage) {
     val msg = uiState.errorMessage ?: uiState.statusMessage
@@ -294,6 +305,9 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
           },
           colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
           actions = {
+            IconButton(onClick = { quickEditPdfLauncher.launch(arrayOf("application/pdf")) }) {
+              Icon(Icons.Default.Edit, contentDescription = "Sửa PDF")
+            }
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
@@ -379,7 +393,18 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
             )
           }
           AppBottomTab.TOOLS -> {
-            PdfAndEmailTabContent(uiState = uiState, viewModel = viewModel)
+            PdfAndEmailTabContent(
+              uiState = uiState,
+              viewModel = viewModel,
+              onOpenSmartPdfEditorUri = { uri ->
+                smartPdfEditorFile = null
+                smartPdfEditorUri = uri
+              },
+              onOpenSmartPdfEditorFile = { file ->
+                smartPdfEditorUri = null
+                smartPdfEditorFile = file
+              },
+            )
           }
         }
       }
@@ -408,6 +433,18 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
         viewModel.updateBackendConfig(model, url, token, personalKey)
         showSettingsDialog = false
       },
+    )
+  }
+
+  if (smartPdfEditorUri != null || smartPdfEditorFile != null) {
+    SmartPdfEditorDialog(
+      sourceUri = smartPdfEditorUri,
+      sourceFile = smartPdfEditorFile,
+      onDismiss = {
+        smartPdfEditorUri = null
+        smartPdfEditorFile = null
+      },
+      onShowStatus = { viewModel.showInfoMessage(it) },
     )
   }
 

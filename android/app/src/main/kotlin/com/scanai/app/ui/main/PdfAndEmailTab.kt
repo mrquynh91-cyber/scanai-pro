@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
@@ -46,9 +47,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.scanai.app.data.model.EmailAudience
 import com.scanai.app.export.PdfCompressionLevel
+import java.io.File
 
 @Composable
-fun PdfAndEmailTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
+fun PdfAndEmailTabContent(
+  uiState: ScanAiUiState,
+  viewModel: ScanAiViewModel,
+  onOpenSmartPdfEditorUri: (android.net.Uri) -> Unit = {},
+  onOpenSmartPdfEditorFile: (File) -> Unit = {},
+) {
+  val editPdfPickLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) onOpenSmartPdfEditorUri(uri)
+    }
+
   val mergeLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
       if (uris.isNotEmpty()) viewModel.mergeSelectedPdfs(uris)
@@ -65,6 +77,51 @@ fun PdfAndEmailTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
     }
 
   Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    // ==================== 0. SMART PDF EDITOR (SỬA CHỮ TRỰC TIẾP TRÊN PDF SCAN) ====================
+    Card(
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(18.dp),
+      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+    ) {
+      Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Icon(Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+          Spacer(Modifier.width(8.dp))
+          Text("Sửa PDF (Chạm sửa chữ trực tiếp)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+        }
+        Text(
+          text = "Mở bất kỳ file PDF scan nào, chạm vào dòng chữ/số liệu để sửa nhanh (tự tẩy nền khớp màu giấy, giữ nguyên 100% con dấu & chữ ký gốc) — chạy offline 100%.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Button(
+          onClick = { editPdfPickLauncher.launch(arrayOf("application/pdf")) },
+          modifier = Modifier.fillMaxWidth().height(48.dp),
+          shape = RoundedCornerShape(12.dp),
+        ) {
+          Icon(Icons.Default.Edit, contentDescription = null)
+          Spacer(Modifier.width(8.dp))
+          Text("Mở file PDF để sửa chữ", fontWeight = FontWeight.SemiBold)
+        }
+
+        val recentPdf =
+          uiState.lastPdfToolOutcome?.outputFile?.takeIf { it.exists() && it.extension.equals("pdf", true) }
+            ?: uiState.lastExportedFile?.takeIf { it.exists() && it.extension.equals("pdf", true) }
+        if (recentPdf != null) {
+          OutlinedButton(
+            onClick = { onOpenSmartPdfEditorFile(recentPdf) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Sửa nhanh: ${recentPdf.name}", maxLines = 1)
+          }
+        }
+      }
+    }
+
     // ==================== 1. PDF TOOLKIT ====================
     Card(
       modifier = Modifier.fillMaxWidth(),

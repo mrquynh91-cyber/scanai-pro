@@ -1,0 +1,496 @@
+package com.scanai.app.pdfeditor
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.scanai.app.export.PdfToolkit
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+
+enum class PdfTextColorPreset(val labelVi: String, val argb: Int) {
+  BLACK("Đen", 0xFF000000.toInt()),
+  SCAN_INK("Mực scan", 0xFF2B2B2B.toInt()),
+  BLUE_PEN("Xanh bút bi", 0xFF1557B0.toInt()),
+  RED_INK("Đỏ", 0xFFC62828.toInt()),
+}
+
+/**
+ * An OCR-detected text line on a PDF page, stored in normalized page coordinates (0f..1f)
+ * so preview touch mapping and PDF export coordinates match 100% identically at any zoom.
+ */
+data class DetectedTextLine(
+  val id: String,
+  val text: String,
+  val leftNorm: Float,
+  val topNorm: Float,
+  val widthNorm: Float,
+  val heightNorm: Float,
+)
+
+/**
+ * A user edit overlay (replaced OCR text, freehand masked region, pure whiteout, or newly added text)
+ * stored in normalized page coordinates (0f..1f) relative to the page dimensions.
+ */
+data class PdfTextOverlay(
+  val id: String = UUID.randomUUID().toString(),
+  val pageIndex: Int,
+  val text: String,
+  val originalText: String = "",
+  val leftNorm: Float,
+  val topNorm: Float,
+  val widthNorm: Float,
+  val heightNorm: Float,
+  val fontSizeRatio: Float, // textSizePx / pageHeightPx
+  val isBold: Boolean = false,
+  val textColorArgb: Int = PdfTextColorPreset.SCAN_INK.argb,
+  val fillBackground: Boolean = true,
+  val bgColorArgb: Int = Color.WHITE,
+  val isWhiteoutOnly: Boolean = false,
+  val sourceOcrLineId: String? = null,
+)
+
+data class PdfEditorSession(
+  val cachedPdfFile: File,
+  val displayName: String,
+  val pageCount: Int,
+)
+
+data class RenderedPdfPage(
+  val pageIndex: Int,
+  val bitmap: Bitmap,
+  val pdfWidthPts: Int,
+  val pdfHeightPts: Int,
+  val detectedLines: List<DetectedTextLine>,
+)
+
+data class PdfEditExportResult(
+  val outputFile: File,
+  val pageCount: Int,
+  val totalEditsApplied: Int,
+)
+
+/**
+ * Offline Smart PDF Editor Engine:
+ * 1. High-resolution PDF page rendering via [PdfRenderer] (2.5x–3x print quality).
+ * 2. Offline on-device OCR line detection via Google ML Kit Text Recognition.
+ * 3. Smart Whiteout background color sampling from outer pixel ring (matches scanned gray paper).
+ * 4. Exact coordinate math shared identically between zoomed Preview Canvas & [PdfDocument] vector export.
+ */
+object SmartPdfEditorEngine {
+
+  private const val RENDER_SCALE = 2.75f
+  private const val MAX_RENDER_DIM = 2250
+
+  suspend fun openPdfSession(context: Context, uri: Uri): PdfEditorSession =
+    withContext(Dispatchers.IO) {
+      val dir = File(context.cacheDir, "pdf_editor").apply { mkdirs() }
+      val displayName = PdfToolkit.getUriDisplayName(context, uri)
+      val cached = File(dir, "edit_${System.currentTimeMillis()}.pdf")
+      context.contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(cached).use { output -> input.copyTo(output) }
+      } ?: error("Không thể đọc file PDF đã chọn.")
+
+      val count =
+        ParcelFileDescriptor.open(cached, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+          PdfRenderer(pfd).use { it.pageCount }
+        }
+      if (count <= 0) error("File PDF không có trang nào hợp lệ.")
+
+      PdfEditorSession(
+        cachedPdfFile = cached,
+        displayName = displayName,
+        pageCount = count,
+      )
+    }
+
+  suspend fun openPdfSessionFromFile(file: File): PdfEditorSession =
+    withContext(Dispatchers.IO) {
+      if (!file.exists() || file.length() <= 0L) error("File PDF không tồn tại.")
+      val count =
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+          PdfRenderer(pfd).use { it.pageCount }
+        }
+      if (count <= 0) error("File PDF không có trang nào hợp lệ.")
+      PdfEditorSession(cachedPdfFile = file, displayName = file.name, pageCount = count)
+    }
+
+  /**
+   * Renders a single page at 2.5x–3x high resolution and runs offline ML Kit OCR to extract
+   * every text line with normalized 0..1 bounding boxes.
+   */
+  suspend fun renderAndAnalyzePage(
+    pdfFile: File,
+    pageIndex: Int,
+  ): RenderedPdfPage =
+    withContext(Dispatchers.IO) {
+      val (bmp, pdfW, pdfH) = renderPageBitmap(pdfFile, pageIndex)
+      val lines = detectTextLinesOffline(bmp)
+      RenderedPdfPage(
+        pageIndex = pageIndex,
+        bitmap = bmp,
+        pdfWidthPts = pdfW,
+        pdfHeightPts = pdfH,
+        detectedLines = lines,
+      )
+    }
+
+  private fun renderPageBitmap(pdfFile: File, pageIndex: Int): Triple<Bitmap, Int, Int> {
+    return ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+      PdfRenderer(pfd).use { renderer ->
+        val safeIdx = pageIndex.coerceIn(0, max(0, renderer.pageCount - 1))
+        renderer.openPage(safeIdx).use { page ->
+          val pdfW = max(1, page.width)
+          val pdfH = max(1, page.height)
+          val desiredW = (pdfW * RENDER_SCALE).roundToInt()
+          val desiredH = (pdfH * RENDER_SCALE).roundToInt()
+          val capScale = min(1f, MAX_RENDER_DIM.toFloat() / max(desiredW, desiredH))
+          val bmpW = max(480, (desiredW * capScale).roundToInt())
+          val bmpH = max(480, (desiredH * capScale).roundToInt())
+
+          val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+          val canvas = Canvas(bmp)
+          canvas.drawColor(Color.WHITE)
+          page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+          Triple(bmp, pdfW, pdfH)
+        }
+      }
+    }
+  }
+
+  private suspend fun detectTextLinesOffline(bitmap: Bitmap): List<DetectedTextLine> {
+    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    return try {
+      val visionText =
+        suspendCancellableCoroutine { cont ->
+          recognizer
+            .process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
+            .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+        }
+      val w = bitmap.width.toFloat().coerceAtLeast(1f)
+      val h = bitmap.height.toFloat().coerceAtLeast(1f)
+      val lines = ArrayList<DetectedTextLine>()
+      for (block in visionText.textBlocks) {
+        for (line in block.lines) {
+          val box = line.boundingBox ?: continue
+          val left = (box.left / w).coerceIn(0f, 0.995f)
+          val top = (box.top / h).coerceIn(0f, 0.995f)
+          val right = (box.right / w).coerceIn(left + 0.005f, 1f)
+          val bottom = (box.bottom / h).coerceIn(top + 0.004f, 1f)
+          val widthNorm = right - left
+          val heightNorm = bottom - top
+          if (widthNorm < 0.006f || heightNorm < 0.004f) continue
+          lines.add(
+            DetectedTextLine(
+              id = UUID.randomUUID().toString(),
+              text = line.text.trim(),
+              leftNorm = left,
+              topNorm = top,
+              widthNorm = widthNorm,
+              heightNorm = heightNorm,
+            )
+          )
+        }
+      }
+      lines
+    } catch (_: Exception) {
+      // Never block opening a PDF if OCR fails on a pure-image page; user can still use Freehand Box / Add Text
+      emptyList()
+    } finally {
+      runCatching { recognizer.close() }
+    }
+  }
+
+  /**
+   * Smart Whiteout background sampler: samples an outer pixel ring around [leftNorm, topNorm, widthNorm, heightNorm]
+   * and picks the 75th-percentile brightest paper color so dark ink specks/table borders touching the box
+   * are ignored, matching scanned off-white/gray paper seamlessly!
+   */
+  fun sampleSmartBackgroundColor(
+    bitmap: Bitmap,
+    leftNorm: Float,
+    topNorm: Float,
+    widthNorm: Float,
+    heightNorm: Float,
+  ): Int {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w < 8 || h < 8) return Color.WHITE
+
+    val x0 = (leftNorm * w).roundToInt().coerceIn(0, w - 1)
+    val y0 = (topNorm * h).roundToInt().coerceIn(0, h - 1)
+    val x1 = ((leftNorm + widthNorm) * w).roundToInt().coerceIn(x0 + 1, w)
+    val y1 = ((topNorm + heightNorm) * h).roundToInt().coerceIn(y0 + 1, h)
+
+    val ring = max(3, min(10, ((y1 - y0) * 0.25f).roundToInt()))
+    val rx0 = (x0 - ring).coerceAtLeast(0)
+    val ry0 = (y0 - ring).coerceAtLeast(0)
+    val rx1 = (x1 + ring).coerceAtMost(w - 1)
+    val ry1 = (y1 + ring).coerceAtMost(h - 1)
+
+    val samples = ArrayList<Int>(160)
+    val stepX = max(1, (rx1 - rx0) / 30)
+    val stepY = max(1, (ry1 - ry0) / 14)
+
+    // Top & bottom outer border strips
+    var x = rx0
+    while (x <= rx1) {
+      samples.add(bitmap.getPixel(x, ry0))
+      if (y0 > 1) samples.add(bitmap.getPixel(x, (y0 - 2).coerceAtLeast(0)))
+      samples.add(bitmap.getPixel(x, ry1))
+      if (y1 < h - 2) samples.add(bitmap.getPixel(x, (y1 + 1).coerceAtMost(h - 1)))
+      x += stepX
+    }
+    // Left & right outer border strips
+    var y = ry0
+    while (y <= ry1) {
+      samples.add(bitmap.getPixel(rx0, y))
+      samples.add(bitmap.getPixel(rx1, y))
+      y += stepY
+    }
+
+    return computePaperColorFromRingSamples(samples)
+  }
+
+  /**
+   * Pure-math paper color estimator from border ring ARGB samples (unit-testable on JVM!).
+   * Selects the 75th percentile by luminance so stray dark ink / table lines are ignored.
+   */
+  internal fun computePaperColorFromRingSamples(argbSamples: List<Int>): Int {
+    if (argbSamples.isEmpty()) return Color.WHITE
+    val sortedByLuma =
+      argbSamples.sortedBy { c ->
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        r * 299 + g * 587 + b * 114
+      }
+    val lo = ((sortedByLuma.size * 0.62).toInt()).coerceIn(0, sortedByLuma.lastIndex)
+    val hi = ((sortedByLuma.size * 0.90).toInt()).coerceIn(lo, sortedByLuma.lastIndex)
+    var sumR = 0
+    var sumG = 0
+    var sumB = 0
+    var cnt = 0
+    for (i in lo..hi) {
+      val c = sortedByLuma[i]
+      sumR += (c shr 16) and 0xFF
+      sumG += (c shr 8) and 0xFF
+      sumB += c and 0xFF
+      cnt++
+    }
+    if (cnt == 0) return Color.WHITE
+    return (0xFF shl 24) or ((sumR / cnt) shl 16) or ((sumG / cnt) shl 8) or (sumB / cnt)
+  }
+
+  /**
+   * Auto-estimates normalized font size ratio (textSizePx / pageHeightPx) matching the OCR line height.
+   */
+  internal fun estimateFontSizeRatio(boxHeightNorm: Float): Float =
+    (boxHeightNorm * 0.84f).coerceIn(0.008f, 0.12f)
+
+  /**
+   * Builds the clean `_edited.pdf` output filename from any original display name.
+   */
+  internal fun buildEditedFileName(originalDisplayName: String): String {
+    val cleanBase =
+      originalDisplayName
+        .trim()
+        .removeSuffix(".pdf")
+        .removeSuffix(".PDF")
+        .replace(Regex("[^A-Za-z0-9._\\-\\p{L} ]"), "_")
+        .trim()
+        .ifBlank { "ScanAI_Document" }
+    val baseNoDup = cleanBase.removeSuffix("_edited")
+    return "${baseNoDup}_edited.pdf"
+  }
+
+  /**
+   * Converts a screen-space touch position (tx, ty) inside a zoomable viewport of size (viewW, viewH)
+   * with zoom [scale] and translation ([panX], [panY]) pivoted at viewport center into normalized
+   * page coordinates (nx, ny) in [0f..1f] relative to the fitted page rect (offX, offY, drawW, drawH).
+   */
+  internal fun screenTouchToPageNorm(
+    touchX: Float,
+    touchY: Float,
+    viewW: Float,
+    viewH: Float,
+    scale: Float,
+    panX: Float,
+    panY: Float,
+    fitOffX: Float,
+    fitOffY: Float,
+    fitDrawW: Float,
+    fitDrawH: Float,
+  ): Pair<Float, Float> {
+    val safeScale = if (scale < 0.1f) 1f else scale
+    val cx = viewW * 0.5f
+    val cy = viewH * 0.5f
+    val unzoomedX = (touchX - cx - panX) / safeScale + cx
+    val unzoomedY = (touchY - cy - panY) / safeScale + cy
+    val nx = (unzoomedX - fitOffX) / fitDrawW.coerceAtLeast(1f)
+    val ny = (unzoomedY - fitOffY) / fitDrawH.coerceAtLeast(1f)
+    return nx to ny
+  }
+
+  /**
+   * Draws a single [PdfTextOverlay] onto ANY Android [Canvas] (both live Preview Canvas AND
+   * exported [PdfDocument.Page.canvas]) using identical normalized geometry so Preview & PDF match 100%!
+   */
+  fun drawOverlayOnCanvas(
+    canvas: Canvas,
+    overlay: PdfTextOverlay,
+    pageLeftPx: Float,
+    pageTopPx: Float,
+    pageWidthPx: Float,
+    pageHeightPx: Float,
+  ) {
+    val boxLeft = pageLeftPx + overlay.leftNorm * pageWidthPx
+    val boxTop = pageTopPx + overlay.topNorm * pageHeightPx
+    val boxRight = boxLeft + overlay.widthNorm * pageWidthPx
+    val boxBottom = boxTop + overlay.heightNorm * pageHeightPx
+
+    if (overlay.fillBackground) {
+      // Slight 1.5px bleed pad ensures old ink antialiasing edges are 100% masked cleanly
+      val pad = max(1.2f, pageHeightPx * 0.0018f)
+      val bgPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.FILL
+          color = overlay.bgColorArgb
+        }
+      canvas.drawRect(
+        RectF(boxLeft - pad, boxTop - pad, boxRight + pad, boxBottom + pad),
+        bgPaint,
+      )
+    }
+
+    if (!overlay.isWhiteoutOnly && overlay.text.isNotEmpty()) {
+      val textPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+          color = overlay.textColorArgb
+          typeface = if (overlay.isBold) Typeface.DEFAULT_BOLD else Typeface.SANS_SERIF
+          textSize = (overlay.fontSizeRatio * pageHeightPx).coerceAtLeast(6f)
+        }
+      val fm = textPaint.fontMetrics
+      val lines = overlay.text.split("\n")
+      val lineHeight = (fm.descent - fm.ascent) * 1.12f
+      val boxHeight = boxBottom - boxTop
+      val baselineY =
+        if (lines.size == 1) {
+          boxTop + (boxHeight - (fm.descent - fm.ascent)) * 0.5f - fm.ascent
+        } else {
+          boxTop - fm.ascent
+        }
+      lines.forEachIndexed { idx, line ->
+        canvas.drawText(line, boxLeft, baselineY + idx * lineHeight, textPaint)
+      }
+    }
+  }
+
+  /**
+   * Exports the entire multi-page PDF with all edits applied:
+   * - Preserves original high-resolution page bitmap (100% of stamps, signatures, tables, layout).
+   * - Draws Smart Whiteout masks + sharp vector text overlays directly onto each [PdfDocument] page.
+   */
+  suspend fun exportEditedPdf(
+    context: Context,
+    session: PdfEditorSession,
+    overlaysByPage: Map<Int, List<PdfTextOverlay>>,
+  ): PdfEditExportResult =
+    withContext(Dispatchers.IO) {
+      val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
+      val baseName = buildEditedFileName(session.displayName)
+      var outFile = File(exportDir, baseName)
+      if (outFile.exists()) {
+        val stem = baseName.removeSuffix(".pdf")
+        outFile = File(exportDir, "${stem}_${System.currentTimeMillis() % 10000}.pdf")
+      }
+
+      val pdfDoc = PdfDocument()
+      var totalEdits = 0
+
+      try {
+        ParcelFileDescriptor.open(session.cachedPdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+          PdfRenderer(pfd).use { renderer ->
+            val count = renderer.pageCount
+            for (i in 0 until count) {
+              val (pageBmp, pdfW, pdfH) =
+                renderer.openPage(i).use { page ->
+                  val pw = max(1, page.width)
+                  val ph = max(1, page.height)
+                  val desiredW = (pw * RENDER_SCALE).roundToInt()
+                  val desiredH = (ph * RENDER_SCALE).roundToInt()
+                  val capScale = min(1f, MAX_RENDER_DIM.toFloat() / max(desiredW, desiredH))
+                  val bw = max(480, (desiredW * capScale).roundToInt())
+                  val bh = max(480, (desiredH * capScale).roundToInt())
+                  val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                  Canvas(bmp).drawColor(Color.WHITE)
+                  page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                  Triple(bmp, pw, ph)
+                }
+
+              try {
+                // Keep exact original PDF page size (in points) for crisp print/share compatibility;
+                // draw high-res bitmap into the page rect and overlay sharp vector text on top!
+                val pageInfo = PdfDocument.PageInfo.Builder(pdfW, pdfH, i + 1).create()
+                val outPage = pdfDoc.startPage(pageInfo)
+                val canvas = outPage.canvas
+                canvas.drawBitmap(
+                  pageBmp,
+                  null,
+                  Rect(0, 0, pdfW, pdfH),
+                  Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
+                )
+
+                val pageEdits = overlaysByPage[i].orEmpty()
+                pageEdits.forEach { overlay ->
+                  drawOverlayOnCanvas(
+                    canvas = canvas,
+                    overlay = overlay,
+                    pageLeftPx = 0f,
+                    pageTopPx = 0f,
+                    pageWidthPx = pdfW.toFloat(),
+                    pageHeightPx = pdfH.toFloat(),
+                  )
+                  totalEdits++
+                }
+                pdfDoc.finishPage(outPage)
+              } finally {
+                pageBmp.recycle()
+              }
+            }
+          }
+        }
+
+        FileOutputStream(outFile).use { pdfDoc.writeTo(it) }
+      } finally {
+        pdfDoc.close()
+      }
+
+      PdfEditExportResult(
+        outputFile = outFile,
+        pageCount = session.pageCount,
+        totalEditsApplied = totalEdits,
+      )
+    }
+}
