@@ -384,11 +384,12 @@ object LichAmDocScannerEngine {
     blobAreaRatio: Float,
   ): Boolean {
     if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
-    if (blobAreaRatio < 0.40f || blobAreaRatio > 0.99f) return false
+    // Landscape A5 receipts (like EMS bills) shot in portrait mode legitimately cover ~20–35% of the frame!
+    if (blobAreaRatio < 0.16f || blobAreaRatio > 0.99f) return false
 
     val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
     val qAreaRatio = quadArea(pxPts) / (imgW.toDouble() * imgH.toDouble())
-    if (qAreaRatio < 0.40 || qAreaRatio > 0.995) return false
+    if (qAreaRatio < 0.16 || qAreaRatio > 0.995) return false
 
     // Skip cropping ONLY if all 4 corners are already practically flush with the full frame
     // (<= 1.5% inset). Close-up sheets with visible dark top/side triangles (> 1.5% inset)
@@ -404,12 +405,12 @@ object LichAmDocScannerEngine {
     val leftH = hypot(pxPts[3][0] - pxPts[0][0], pxPts[3][1] - pxPts[0][1])
     val rightH = hypot(pxPts[2][0] - pxPts[1][0], pxPts[2][1] - pxPts[1][1])
 
-    if (min(topW, botW) < imgW * 0.30 || min(leftH, rightH) < imgH * 0.30) return false
+    if (min(topW, botW) < imgW * 0.25 || min(leftH, rightH) < imgH * 0.20) return false
 
     // Reject extreme trapezoid distortion (prevents warped cuts from partial shadows/creases)
     val widthSymmetry = min(topW, botW) / max(1.0, max(topW, botW))
     val heightSymmetry = min(leftH, rightH) / max(1.0, max(leftH, rightH))
-    if (widthSymmetry < 0.60 || heightSymmetry < 0.60) return false
+    if (widthSymmetry < 0.62 || heightSymmetry < 0.62) return false
 
     // Check all 4 interior corner angles in pixel space (must be roughly rectangular: 58°..122°)
     for (i in 0 until 4) {
@@ -509,7 +510,10 @@ object LichAmDocScannerEngine {
     // to crop — running Otsu would split the paper along a gray fold crease and chop off text!
     if (bgLuma > 148.0 && bgSat < 32) return null
 
-    // 2. Compute "Paperness" channel (0..255)
+    // 2. Compute Brightness-Gated "Paperness" channel (0..255):
+    //    White paper is BOTH bright (high luma) AND low-saturation.
+    //    Strictly gating by brightness kills dark/gray non-paper objects (e.g. black laptop keyboards
+    //    or dark desk mats on blue tables!) so they NEVER merge with the white document!
     val score = IntArray(w * h)
     for (p in 0 until w * h) {
       val c = px[p]
@@ -518,13 +522,9 @@ object LichAmDocScannerEngine {
       val b = c and 0xFF
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
       val sat = max(r, max(g, b)) - min(r, min(g, b))
-      val dr = (r - bgR).toDouble()
-      val dg = (g - bgG).toDouble()
-      val db = (b - bgB).toDouble()
-      val bgDist = sqrt(dr * dr + dg * dg + db * db)
-      val satBonus = if (bgSat > 32) (255 - sat) * 0.42 else (255 - sat) * 0.24
-      val distBonus = min(255.0, bgDist * 1.18) * if (bgSat > 28 || bgLuma < 170) 0.52 else 0.35
-      val v = (luma * 0.48 + satBonus + distBonus - 56.0).toInt()
+      val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
+      val satPenalty = clampD(1.0 - sat / 95.0, 0.0, 1.0)
+      val v = (luma * brightGate * (0.25 + 0.75 * satPenalty)).toInt()
       score[p] = clampI(v, 0, 255)
     }
 
@@ -534,7 +534,7 @@ object LichAmDocScannerEngine {
     val pad = 20
     val pw = w + pad * 2
     val ph = h + pad * 2
-    val th = clampI(otsuThreshold(score), 68, 212)
+    val th = clampI(otsuThreshold(score), 82, 200)
     var mask = ByteArray(pw * ph)
     for (y in 0 until h) {
       val srcRow = y * w
@@ -603,12 +603,12 @@ object LichAmDocScannerEngine {
           }
         }
         val areaRatio = area.toDouble() / (w * h)
-        if (areaRatio < 0.40 || areaRatio > 1.02) continue
+        if (areaRatio < 0.16 || areaRatio > 1.02) continue
         val mx = (sumX / area - pad) / w
         val my = (sumY / area - pad) / h
         val centerDist = hypot(mx - 0.5, my - 0.5)
         val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
-        if (bboxFill < 0.55) continue
+        if (bboxFill < 0.52) continue
         val compScore = areaRatio * (1.25 - centerDist) * bboxFill
         if (compScore > bestScore) {
           bestScore = compScore
@@ -828,17 +828,17 @@ object LichAmDocScannerEngine {
    */
   internal fun enhanceLabLightness(lNorm: Float, mode: ScanFilterMode): Float {
     val lClamped = clampF(lNorm, 0f, 255f)
-    // 1. Gamma correction (gamma = 1.45) restores faint gray strokes in glared areas to dark crisp ink
-    val lGamma = 255f * (lClamped / 255f).pow(1.45f)
+    // 1. Gamma correction (gamma = 1.50) restores faint gray strokes & makes printed ink crisp jet-black
+    val lGamma = 255f * (lClamped / 255f).pow(1.50f)
 
     return when (mode) {
       ScanFilterMode.COLOR_ENHANCED -> {
-        // 2. Smooth white floor (>= 242 -> 255, smooth transition 224..242) wipes residual paper grain
-        //    after Morphological Closing while keeping all small/faint text strokes (< 224) dark & sharp!
+        // 2. Smooth white floor (>= 240 -> 255, smooth transition 222..240) wipes residual paper grain
+        //    after Morphological Closing while keeping all small/faint text strokes (< 222) dark & sharp!
         when {
-          lGamma >= 242f -> 255f
-          lGamma > 224f -> {
-            val t = (lGamma - 224f) / 18f
+          lGamma >= 240f -> 255f
+          lGamma > 222f -> {
+            val t = (lGamma - 222f) / 18f
             val smooth = t * t * (3f - 2f * t)
             lGamma + (255f - lGamma) * smooth
           }
@@ -1231,11 +1231,11 @@ object LichAmDocScannerEngine {
         }
       }
 
-      // Light 3x3 Unsharp Mask directly on L channel for razor-sharp small text & table lines
+      // Light 3x3 Unsharp Mask directly on L channel for razor-sharp small text & table lines (OPPO grade)
       val finalL =
         if (opts.sharpenText) {
           val sharpened = labL.copyOf()
-          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.65f else 0.48f
+          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.70f else 0.55f
           for (y in 1 until outH - 1) {
             val row = y * outW
             for (x in 1 until outW - 1) {

@@ -8,8 +8,15 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -98,6 +105,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -973,11 +981,34 @@ private fun PagePreviewCard(
         }
       }
 
+      val glowTransition = rememberInfiniteTransition(label = "oppoGlow")
+      val glowPhase by
+        glowTransition.animateFloat(
+          initialValue = 0f,
+          targetValue = 1f,
+          animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse),
+          label = "glowPhase",
+        )
+      val oppoGlowBrush =
+        Brush.linearGradient(
+          colors =
+            listOf(
+              Color(0xFF38BDF8).copy(alpha = 0.65f + 0.35f * glowPhase),
+              Color(0xFFA855F7).copy(alpha = 0.70f + 0.30f * (1f - glowPhase)),
+              Color(0xFFFB923C).copy(alpha = 0.65f + 0.35f * glowPhase),
+              Color(0xFF34D399).copy(alpha = 0.70f + 0.30f * (1f - glowPhase)),
+            )
+        )
+
       Box(
         modifier =
           Modifier.fillMaxWidth()
-            .height(330.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(340.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .then(
+              if (isProcessing) Modifier.border(3.dp, oppoGlowBrush, RoundedCornerShape(14.dp))
+              else Modifier
+            )
             .background(Color.Black),
         contentAlignment = Alignment.Center,
       ) {
@@ -989,10 +1020,32 @@ private fun PagePreviewCard(
         )
         if (isProcessing) {
           Box(
-            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f)),
+            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
             contentAlignment = Alignment.Center,
           ) {
-            CircularProgressIndicator(color = Color.White)
+            Surface(
+              shape = RoundedCornerShape(20.dp),
+              color = Color(0xCC0F172A),
+              border = BorderStroke(1.dp, oppoGlowBrush),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(16.dp),
+                  strokeWidth = 2.dp,
+                  color = Color(0xFF38BDF8),
+                )
+                Text(
+                  text = "✨ Tăng cường hình ảnh & văn bản...",
+                  color = Color.White,
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+            }
           }
         }
       }

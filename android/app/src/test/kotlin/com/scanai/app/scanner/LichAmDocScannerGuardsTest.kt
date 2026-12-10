@@ -41,20 +41,40 @@ class LichAmDocScannerGuardsTest {
   }
 
   @Test
-  fun autoCropRejectsSmallInnerTableBoxBelow40PercentArea() {
-    val smallTable =
+  fun autoCropRejectsTinyInnerBoxBelow16PercentArea() {
+    val tinyBox =
       listOf(
-        NormPoint(0.25f, 0.30f),
-        NormPoint(0.75f, 0.30f),
-        NormPoint(0.75f, 0.65f),
-        NormPoint(0.25f, 0.65f),
+        NormPoint(0.35f, 0.35f),
+        NormPoint(0.65f, 0.35f),
+        NormPoint(0.65f, 0.55f),
+        NormPoint(0.35f, 0.55f),
       )
     assertFalse(
       LichAmDocScannerEngine.isSafeAutoCropQuad(
-        corners = smallTable,
+        corners = tinyBox,
         imgW = 1000,
         imgH = 1400,
-        blobAreaRatio = 0.18f,
+        blobAreaRatio = 0.06f,
+      )
+    )
+  }
+
+  @Test
+  fun autoCropAcceptsLandscapeA5EmsReceiptInPortraitFrame() {
+    // Matches real EMS A5 receipt in portrait camera mode (~29% of frame area, rotated 20°)
+    val emsReceipt =
+      listOf(
+        NormPoint(0.08f, 0.39f),
+        NormPoint(0.75f, 0.27f),
+        NormPoint(0.93f, 0.61f),
+        NormPoint(0.17f, 0.78f),
+      )
+    assertTrue(
+      LichAmDocScannerEngine.isSafeAutoCropQuad(
+        corners = emsReceipt,
+        imgW = 1000,
+        imgH = 1400,
+        blobAreaRatio = 0.29f,
       )
     )
   }
