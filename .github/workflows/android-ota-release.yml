@@ -101,7 +101,9 @@ jobs:
         run: |
           set -o pipefail
           if ! ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
+            TEST_FAILS=$(grep -E -A 4 " > .* FAILED" gradle-build.log | head -n 40 | tr '\n' ' ')
             SUMMARY=$(grep -E -A 6 "FAILURE:|What went wrong:|Caused by:|OutOfMemoryError" gradle-build.log | head -n 30 | tr '\n' ' ')
+            echo "::error::Failed tests: ${TEST_FAILS}"
             echo "::error::Gradle build failed: ${SUMMARY}"
             exit 1
           fi

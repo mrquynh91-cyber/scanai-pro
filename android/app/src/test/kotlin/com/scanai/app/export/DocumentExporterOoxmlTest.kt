@@ -44,7 +44,8 @@ class DocumentExporterOoxmlTest {
 
     // Verify every Override PartName in [Content_Types].xml exists in the ZIP archive
     val ctDoc = db.parse(ByteArrayInputStream(entries["[Content_Types].xml"]!!))
-    val overrides = ctDoc.getElementsByTagName("Override")
+    val overrides = ctDoc.getElementsByTagNameNS("*", "Override")
+    assertTrue("Expected at least 1 Override in [Content_Types].xml", overrides.length > 0)
     for (i in 0 until overrides.length) {
       val partName = overrides.item(i).attributes.getNamedItem("PartName").nodeValue.removePrefix("/")
       assertTrue("Content_Types Override '$partName' not found in ZIP!", entries.containsKey(partName))
