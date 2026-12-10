@@ -154,6 +154,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
   private val audioRecorder = MeetingAudioRecorder(application)
   private val otaUpdater = OtaUpdater(application)
   private var recordingTimerJob: Job? = null
+  private val activeImageTasks = java.util.concurrent.atomic.AtomicInteger(0)
 
   private val _uiState =
     MutableStateFlow(
@@ -338,6 +339,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     if (uris.isEmpty()) return
     val ctx = getApplication<Application>()
     viewModelScope.launch {
+      activeImageTasks.incrementAndGet()
       _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
       try {
         val newPages =
@@ -368,24 +370,29 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               straightenSummary = res.straightenSummary,
             )
           }
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
         _uiState.update { state ->
           val combined = state.pages + newPages
           state.copy(
             pages = combined,
             importedTextDoc = null,
-            selectedPageIndex = if (state.pages.isEmpty()) 0 else state.pages.size,
-            isProcessingImage = false,
+            selectedPageIndex = combined.lastIndex.coerceAtLeast(0),
+            isProcessingImage = remaining > 0,
             aiResult = null,
             vectorResult = null,
             vectorErrorMessage = null,
             contractResult = null,
             translationResult = null,
-            statusMessage = "Đã thêm ${newPages.size} trang scan.",
+            statusMessage = "Đã thêm ${newPages.size} trang scan (Tổng: ${combined.size} trang).",
           )
         }
       } catch (e: Exception) {
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
         _uiState.update {
-          it.copy(isProcessingImage = false, errorMessage = e.message ?: "Lỗi xử lý ảnh")
+          it.copy(
+            isProcessingImage = remaining > 0,
+            errorMessage = e.message ?: "Lỗi xử lý ảnh",
+          )
         }
       }
     }

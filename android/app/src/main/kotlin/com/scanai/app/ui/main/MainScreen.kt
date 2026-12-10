@@ -101,6 +101,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -173,40 +174,57 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     }
   }
 
-  // Direct Camera capture -> feeds straight into Lịch Âm VN 6-stage CV Engine (no black wedge!)
-  var pendingDirectCameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
+  // Direct Camera capture (single-page OR continuous multi-page batch loop!)
+  // Using rememberSaveable ensures camera state survives ColorOS/Android activity recreation.
+  var pendingDirectCameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+  var isBatchCaptureActive by rememberSaveable { mutableStateOf(false) }
+  var batchCapturedCount by rememberSaveable { mutableStateOf(0) }
+  var triggerNextBatchShot by remember { mutableStateOf(false) }
+
   val directCameraLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-      val uri = pendingDirectCameraUri
-      if (success && uri != null) {
-        viewModel.addScannedUris(listOf(uri), ScanFilterMode.COLOR_ENHANCED)
+      val uriStr = pendingDirectCameraUriStr
+      pendingDirectCameraUriStr = null
+      if (success && !uriStr.isNullOrBlank()) {
+        viewModel.addScannedUris(listOf(android.net.Uri.parse(uriStr)), ScanFilterMode.COLOR_ENHANCED)
+        if (isBatchCaptureActive) {
+          batchCapturedCount += 1
+          viewModel.showInfoMessage("Đã chụp trang $batchCapturedCount • Tiếp tục chụp trang ${batchCapturedCount + 1}...")
+          // Automatically re-open camera for the next page (never exits after 1 photo!)
+          triggerNextBatchShot = true
+        }
+      } else {
+        if (isBatchCaptureActive && batchCapturedCount > 0) {
+          viewModel.showInfoMessage("Đã hoàn tất chụp liên tiếp $batchCapturedCount trang!")
+        }
+        isBatchCaptureActive = false
+        batchCapturedCount = 0
       }
     }
 
-  fun launchDirectCameraScan() {
+  fun launchDirectCameraScan(batchMode: Boolean = false, resetCount: Boolean = true) {
+    isBatchCaptureActive = batchMode
+    if (!batchMode || resetCount) batchCapturedCount = 0
     val dir = File(context.cacheDir, "direct_scans").apply { mkdirs() }
-    val photoFile = File(dir, "scan_${System.currentTimeMillis()}.jpg")
+    val photoFile = File(dir, "scan_${System.currentTimeMillis()}_${batchCapturedCount}.jpg")
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
-    pendingDirectCameraUri = uri
+    pendingDirectCameraUriStr = uri.toString()
     directCameraLauncher.launch(uri)
   }
 
-  // Document Scanner launcher (Google ML Kit multi-page): runs our white-border-safe Multi-Threshold
-  // detector afterwards (skipAutoCrop = false) so if ML Kit grabbed black laptop keys / desk border
-  // they are cleanly trimmed off, while already-clean white crops pass through untouched!
-  val scannerLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-      if (result.resultCode == Activity.RESULT_OK) {
-        val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
-        val uris = scanResult?.pages?.map { it.imageUri }.orEmpty()
-        if (uris.isNotEmpty()) {
-          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED, skipAutoCrop = false)
-        }
+  LaunchedEffect(triggerNextBatchShot) {
+    if (triggerNextBatchShot && isBatchCaptureActive) {
+      triggerNextBatchShot = false
+      // Brief pause lets OEM Camera HAL (ColorOS/Oppo) release the sensor cleanly before reopening
+      kotlinx.coroutines.delay(240)
+      if (isBatchCaptureActive) {
+        launchDirectCameraScan(batchMode = true, resetCount = false)
       }
     }
+  }
 
   val galleryLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+    rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(30)) { uris ->
       if (uris.isNotEmpty()) {
         viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED)
       }
@@ -246,28 +264,6 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
         "text/plain",
       )
     )
-  }
-
-  fun launchDocumentScanner() {
-    val activity = context.findActivity() ?: return
-    val options =
-      GmsDocumentScannerOptions.Builder()
-        .setGalleryImportAllowed(true)
-        .setPageLimit(10)
-        .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
-        // BASE mode uses Google ML Kit's neural 4-corner live auto-crop without destructive filters,
-        // then feeds directly into our LAB Gamma 1.42 + 20px-padded Scan Màu pipeline on load!
-        .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_BASE)
-        .build()
-
-    GmsDocumentScanning.getClient(options)
-      .getStartScanIntent(activity)
-      .addOnSuccessListener { intentSender ->
-        scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-      }
-      .addOnFailureListener {
-        launchDirectCameraScan()
-      }
   }
 
   fun launchBusinessCardScanner() {
@@ -376,8 +372,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
             ScanTabContent(
               uiState = uiState,
               viewModel = viewModel,
-              onDirectCameraClick = { launchDirectCameraScan() },
-              onMlKitScanClick = { launchDocumentScanner() },
+              onDirectCameraClick = { launchDirectCameraScan(batchMode = false) },
+              onMlKitScanClick = { launchDirectCameraScan(batchMode = true) },
               onOpenFileClick = { launchDocumentFilePicker() },
               onGalleryClick = {
                 galleryLauncher.launch(
@@ -500,6 +496,7 @@ private fun ScanTabContent(
         isProcessing = uiState.isProcessingImage,
         isExporting = uiState.isExporting,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
+        onAddMorePages = onMlKitScanClick,
         onQuickSavePdf = { viewModel.exportDocument(ExportFormat.PDF) },
         onPrev = { viewModel.selectPage(uiState.selectedPageIndex - 1) },
         onNext = { viewModel.selectPage(uiState.selectedPageIndex + 1) },
@@ -783,21 +780,28 @@ private fun EmptyScanHero(
             onClick = onGalleryClick,
             modifier = Modifier.weight(1f).height(48.dp),
             shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
           ) {
             Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Thư viện", maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Text("Thư viện", maxLines = 1, softWrap = false)
           }
           OutlinedButton(
             onClick = onMlKitScanClick,
             modifier = Modifier.weight(1f).height(48.dp),
             shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
           ) {
             Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Nhiều trang", maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Text("Nhiều trang", maxLines = 1, softWrap = false)
           }
         }
+        Text(
+          text = "Mẹo: Bấm \"Nhiều trang\" để chụp liên tiếp từng tờ (bấm Quay lại/X khi chụp xong).",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
     }
 
@@ -923,6 +927,7 @@ private fun PagePreviewCard(
   isProcessing: Boolean,
   isExporting: Boolean,
   onToggleCompare: () -> Unit,
+  onAddMorePages: () -> Unit,
   onQuickSavePdf: () -> Unit,
   onPrev: () -> Unit,
   onNext: () -> Unit,
@@ -940,24 +945,39 @@ private fun PagePreviewCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-          IconButton(onClick = onPrev, enabled = currentIndex > 0) {
+          IconButton(onClick = onPrev, enabled = currentIndex > 0, modifier = Modifier.size(34.dp)) {
             Icon(Icons.Default.ChevronLeft, contentDescription = "Trang trước", tint = Color.White)
           }
           Text(
-            "${currentIndex + 1} / $totalPages" + if (showingOriginal) " (Ảnh gốc)" else "",
+            "${currentIndex + 1} / $totalPages" + if (showingOriginal) " (Gốc)" else "",
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.labelLarge,
           )
-          IconButton(onClick = onNext, enabled = currentIndex < totalPages - 1) {
+          IconButton(onClick = onNext, enabled = currentIndex < totalPages - 1, modifier = Modifier.size(34.dp)) {
             Icon(Icons.Default.ChevronRight, contentDescription = "Trang sau", tint = Color.White)
           }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          OutlinedButton(
+            onClick = onAddMorePages,
+            enabled = !isExporting,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, Color(0xFF475569)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+          ) {
+            Text(
+              text = "+ Tiếp tục",
+              color = Color.White,
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
           Button(
             onClick = onQuickSavePdf,
             enabled = !isProcessing && !isExporting,
             shape = RoundedCornerShape(20.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
             colors =
               ButtonDefaults.buttonColors(
                 containerColor = Color(0xFF2563EB),
@@ -965,19 +985,19 @@ private fun PagePreviewCard(
               ),
           ) {
             Text(
-              text = if (isExporting) "Đang lưu..." else "Lưu PDF",
-              style = MaterialTheme.typography.labelMedium,
+              text = if (isExporting) "Lưu..." else "Lưu PDF",
+              style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.Bold,
             )
           }
-          IconButton(onClick = onToggleCompare) {
+          IconButton(onClick = onToggleCompare, modifier = Modifier.size(34.dp)) {
             Icon(
               Icons.Default.Compare,
               contentDescription = "So sánh ảnh gốc",
               tint = if (showingOriginal) Color(0xFF60A5FA) else Color.White,
             )
           }
-          IconButton(onClick = onDelete) {
+          IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
             Icon(Icons.Default.Delete, contentDescription = "Xóa trang", tint = Color(0xFFFF6B6B))
           }
         }
