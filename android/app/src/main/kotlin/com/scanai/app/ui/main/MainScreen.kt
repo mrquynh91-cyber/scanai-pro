@@ -191,7 +191,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       val uriStr = pendingDirectCameraUriStr
       pendingDirectCameraUriStr = null
       if (success && !uriStr.isNullOrBlank()) {
-        viewModel.addScannedUris(listOf(android.net.Uri.parse(uriStr)), ScanFilterMode.COLOR_ENHANCED)
+        viewModel.addScannedUris(listOf(android.net.Uri.parse(uriStr)), ScanFilterMode.BLACK_AND_WHITE)
         if (isBatchCaptureActive) {
           batchCapturedCount += 1
           viewModel.showInfoMessage("Đã chụp trang $batchCapturedCount • Tiếp tục chụp trang ${batchCapturedCount + 1}...")
@@ -251,7 +251,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
   val galleryLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(30)) { uris ->
       if (uris.isNotEmpty()) {
-        viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED)
+        viewModel.addScannedUris(uris, ScanFilterMode.BLACK_AND_WHITE)
       }
     }
 
@@ -473,7 +473,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       onDone = { uris ->
         showMultiPageCamera = false
         if (uris.isNotEmpty()) {
-          viewModel.addScannedUris(uris, ScanFilterMode.COLOR_ENHANCED)
+          viewModel.addScannedUris(uris, ScanFilterMode.BLACK_AND_WHITE)
         }
       },
       onDismiss = { showMultiPageCamera = false },

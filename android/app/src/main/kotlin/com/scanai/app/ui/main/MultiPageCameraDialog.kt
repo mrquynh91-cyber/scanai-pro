@@ -84,8 +84,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import com.scanai.app.scanner.AutoCaptureFrameMetrics
 import com.scanai.app.scanner.AutoCapturePhase
 import com.scanai.app.scanner.AutoCaptureStateMachine
+import kotlin.math.abs
+import kotlin.math.hypot
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -286,12 +289,12 @@ fun MultiPageCameraDialog(
                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                           try {
                             val nowMs = SystemClock.elapsedRealtime()
-                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 110L) {
+                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 120L) {
                               lastAnalyzedMs = nowMs
-                              val grid = extract16x16LumaGrid(imageProxy)
+                              val metrics = extractFrameMetrics(imageProxy)
                               val decision =
                                 stateMachine.onFrame(
-                                  grid = grid,
+                                  metrics = metrics,
                                   nowMs = nowMs,
                                   isCaptureBusy = captureBusyFlag.get(),
                                 )
@@ -303,7 +306,8 @@ fun MultiPageCameraDialog(
                                     statusHint =
                                       if (
                                         decision.phase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE &&
-                                          capturedUris.isNotEmpty()
+                                          capturedUris.isNotEmpty() &&
+                                          !decision.hintText.contains("đã chụp")
                                       ) {
                                         "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
                                       } else {
@@ -717,34 +721,112 @@ fun MultiPageCameraDialog(
 }
 
 /**
- * Samples a fast 16x16 luma grid from the center 70% of a CameraX YUV_420_888 ImageProxy.
- * Runs in < 1ms with almost zero allocations.
+ * Extracts fast YUV document metrics (< 1.5ms) from a CameraX YUV_420_888 ImageProxy:
+ * - 16x16 luma grid for zero-mean motion & NCC duplicate detection
+ * - whitePaperFraction using Y + U + V chroma neutrality (blue/wood desks score ~0.00!)
+ * - textEdgeCount on a 36x36 center grid (dark-ink-on-white-paper transitions; blank walls score ~0!)
  */
-private fun extract16x16LumaGrid(imageProxy: ImageProxy): IntArray {
+private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics {
   val out = IntArray(256)
-  val plane = imageProxy.planes.firstOrNull() ?: return out
-  val buffer = plane.buffer
-  val rowStride = plane.rowStride
-  val pixelStride = plane.pixelStride
+  val planes = imageProxy.planes
+  if (planes.isEmpty()) return AutoCaptureFrameMetrics(out, 0f, 0)
+  val yPlane = planes[0]
+  val yBuf = yPlane.buffer
+  val yRowStride = yPlane.rowStride
+  val yPixStride = yPlane.pixelStride
+  val yLimit = yBuf.limit()
+
+  val hasUv = planes.size >= 3
+  val uPlane = if (hasUv) planes[1] else null
+  val vPlane = if (hasUv) planes[2] else null
+  val uBuf = uPlane?.buffer
+  val vBuf = vPlane?.buffer
+  val uLimit = uBuf?.limit() ?: 0
+  val vLimit = vBuf?.limit() ?: 0
+
   val w = imageProxy.width
   val h = imageProxy.height
-  if (w <= 0 || h <= 0) return out
+  if (w <= 0 || h <= 0) return AutoCaptureFrameMetrics(out, 0f, 0)
 
-  val startX = (w * 0.15f).toInt()
-  val spanX = (w * 0.70f).toInt().coerceAtLeast(16)
-  val startY = (h * 0.15f).toInt()
-  val spanY = (h * 0.70f).toInt().coerceAtLeast(16)
+  val startX = (w * 0.14f).toInt()
+  val spanX = (w * 0.72f).toInt().coerceAtLeast(16)
+  val startY = (h * 0.14f).toInt()
+  val spanY = (h * 0.72f).toInt().coerceAtLeast(16)
 
+  fun sampleY(px: Int, py: Int): Int {
+    val pos = py * yRowStride + px * yPixStride
+    return if (pos in 0 until yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
+  }
+
+  fun isNeutralWhitePaper(px: Int, py: Int, yVal: Int): Boolean {
+    if (yVal < 145) return false
+    if (!hasUv || uPlane == null || vPlane == null || uBuf == null || vBuf == null) return yVal >= 175
+    val uvX = (px / 2).coerceIn(0, (w / 2 - 1).coerceAtLeast(0))
+    val uvY = (py / 2).coerceIn(0, (h / 2 - 1).coerceAtLeast(0))
+    val uPos = uvY * uPlane.rowStride + uvX * uPlane.pixelStride
+    val vPos = uvY * vPlane.rowStride + uvX * vPlane.pixelStride
+    if (uPos !in 0 until uLimit || vPos !in 0 until vLimit) return false
+    val du = (uBuf.get(uPos).toInt() and 0xFF) - 128
+    val dv = (vBuf.get(vPos).toInt() and 0xFF) - 128
+    val chromaDist = hypot(du.toDouble(), dv.toDouble())
+    return chromaDist <= 24.0
+  }
+
+  // 1. 16x16 luma grid + white-paper neutrality fraction
   var idx = 0
-  val limit = buffer.limit()
+  var whiteCount = 0
   for (gy in 0 until 16) {
     val py = (startY + (gy * spanY) / 16).coerceIn(0, h - 1)
-    val rowOffset = py * rowStride
     for (gx in 0 until 16) {
       val px = (startX + (gx * spanX) / 16).coerceIn(0, w - 1)
-      val pos = rowOffset + px * pixelStride
-      out[idx++] = if (pos in 0 until limit) (buffer.get(pos).toInt() and 0xFF) else 0
+      val yv = sampleY(px, py)
+      out[idx++] = yv
+      if (isNeutralWhitePaper(px, py, yv)) whiteCount++
     }
   }
-  return out
+  val whiteFrac = whiteCount / 256f
+
+  // 2. 36x36 micro-edge scan for dark ink / table lines on neutral white paper
+  val fineN = 36
+  val fineY = IntArray(fineN * fineN)
+  val finePaper = BooleanArray(fineN * fineN)
+  for (gy in 0 until fineN) {
+    val py = (startY + (gy * spanY) / fineN).coerceIn(0, h - 1)
+    val rowOff = gy * fineN
+    for (gx in 0 until fineN) {
+      val px = (startX + (gx * spanX) / fineN).coerceIn(0, w - 1)
+      val yv = sampleY(px, py)
+      fineY[rowOff + gx] = yv
+      finePaper[rowOff + gx] = isNeutralWhitePaper(px, py, yv)
+    }
+  }
+
+  var textEdgeCount = 0
+  for (gy in 0 until fineN) {
+    val rowOff = gy * fineN
+    for (gx in 0 until fineN) {
+      val i = rowOff + gx
+      val y0 = fineY[i]
+      if (gx + 1 < fineN) {
+        val j = i + 1
+        val y1 = fineY[j]
+        if (abs(y0 - y1) >= 26 && ((finePaper[i] && y1 <= y0 - 26) || (finePaper[j] && y0 <= y1 - 26))) {
+          textEdgeCount++
+        }
+      }
+      if (gy + 1 < fineN) {
+        val j = i + fineN
+        val y1 = fineY[j]
+        if (abs(y0 - y1) >= 26 && ((finePaper[i] && y1 <= y0 - 26) || (finePaper[j] && y0 <= y1 - 26))) {
+          textEdgeCount++
+        }
+      }
+    }
+  }
+
+  return AutoCaptureFrameMetrics(
+    lumaGrid = out,
+    whitePaperFraction = whiteFrac,
+    textEdgeCount = textEdgeCount,
+  )
 }

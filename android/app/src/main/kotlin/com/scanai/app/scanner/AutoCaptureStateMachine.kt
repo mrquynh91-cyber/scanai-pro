@@ -9,6 +9,14 @@ enum class AutoCapturePhase {
   WAITING_FOR_NEXT_PAGE,
 }
 
+data class AutoCaptureFrameMetrics(
+  val lumaGrid: IntArray,
+  /** Fraction (0..1) of center pixels that are bright neutral white paper (high Y, low UV chroma). */
+  val whitePaperFraction: Float,
+  /** Count of dark-ink-to-white-paper micro-edges inside the center region (rejects blank wall/desk). */
+  val textEdgeCount: Int,
+)
+
 data class AutoCaptureDecision(
   val phase: AutoCapturePhase,
   val holdProgress: Float,
@@ -19,45 +27,63 @@ data class AutoCaptureDecision(
 /**
  * Pure-Kotlin real-time Auto-Capture state machine for multi-page continuous scanning.
  *
- * Uses a tiny 16x16 luma grid (256 ints) sampled from CameraX ImageAnalysis frames:
- * 1. Verifies a bright, textured document region is present (ignores dark table / lens cover).
- * 2. Detects steady hold (~850ms) and triggers automatic capture.
- * 3. After each capture, enters WAITING_FOR_NEXT_PAGE until the user swaps the sheet (scene changes
- *    meaningfully from the captured page), preventing duplicate shots while NEVER exiting the camera.
+ * Anti-blank & Anti-duplicate guarantees:
+ * 1. Requires REAL neutral white paper (whitePaperFraction >= 0.18, via YUV chroma check so blue/wood
+ *    desks NEVER trigger) AND actual printed/handwritten ink contrast (textEdgeCount >= 14 so blank
+ *    walls or glare spots NEVER trigger).
+ * 2. Uses zero-mean normalized grids for motion & page comparison (immune to CameraX auto-exposure).
+ * 3. After capturing Page k, enters WAITING_FOR_NEXT_PAGE until either the page leaves the frame OR
+ *    >= 3 consecutive frames show a major structural swap (normDiff >= 25.0).
+ * 4. Even after unlocking, checks Normalized Cross-Correlation (NCC) against the last captured page:
+ *    if NCC >= 0.84 (still pointing at the same unchanged sheet!), blocks duplicate re-capture!
  */
 class AutoCaptureStateMachine(
-  private val holdDurationMs: Long = 850L,
-  private val postCaptureCooldownMs: Long = 1000L,
-  private val maxSteadyDiff: Float = 7.5f,
-  private val minSwapDiffFromCaptured: Float = 11.5f,
-  private val minBrightMean: Float = 72f,
+  private val holdDurationMs: Long = 900L,
+  private val postCaptureCooldownMs: Long = 1300L,
+  private val maxSteadyNormDiff: Float = 6.5f,
+  private val minSwapNormDiff: Float = 25.0f,
+  private val requiredSwapFrames: Int = 3,
+  private val duplicateNccThreshold: Float = 0.84f,
+  private val minWhitePaperFraction: Float = 0.18f,
+  private val minTextEdgeCount: Int = 14,
   private val minLumaStdDev: Float = 14f,
 ) {
   private var phase: AutoCapturePhase = AutoCapturePhase.SEARCHING
-  private var prevGrid: IntArray? = null
-  private var lastCapturedGrid: IntArray? = null
+  private var prevNormGrid: FloatArray? = null
+  private var lastCapturedNormGrid: FloatArray? = null
   private var steadyStartMs: Long = 0L
   private var lastCaptureMs: Long = 0L
+  private var consecutiveSwapFrames: Int = 0
   private var pageSwapDetected: Boolean = false
+  private var leftFrameDetected: Boolean = false
 
   fun reset() {
     phase = AutoCapturePhase.SEARCHING
-    prevGrid = null
-    lastCapturedGrid = null
+    prevNormGrid = null
+    lastCapturedNormGrid = null
     steadyStartMs = 0L
     lastCaptureMs = 0L
+    consecutiveSwapFrames = 0
     pageSwapDetected = false
+    leftFrameDetected = false
   }
 
   fun notifyManualCapture(nowMs: Long, currentGrid: IntArray? = null) {
     lastCaptureMs = nowMs
-    lastCapturedGrid = currentGrid?.copyOf() ?: prevGrid?.copyOf()
+    lastCapturedNormGrid = currentGrid?.let { zeroMeanGrid(it) } ?: prevNormGrid?.copyOf()
     steadyStartMs = 0L
+    consecutiveSwapFrames = 0
     pageSwapDetected = false
+    leftFrameDetected = false
     phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
   }
 
-  fun onFrame(grid: IntArray, nowMs: Long, isCaptureBusy: Boolean): AutoCaptureDecision {
+  fun onFrame(
+    metrics: AutoCaptureFrameMetrics,
+    nowMs: Long,
+    isCaptureBusy: Boolean,
+  ): AutoCaptureDecision {
+    val grid = metrics.lumaGrid
     if (grid.isEmpty()) {
       return AutoCaptureDecision(AutoCapturePhase.SEARCHING, 0f, false, "Đưa tài liệu vào khung hình")
     }
@@ -66,21 +92,32 @@ class AutoCaptureStateMachine(
       return AutoCaptureDecision(phase, 0f, false, "Đang lưu ảnh...")
     }
 
-    val prev = prevGrid
-    val frameDiff = if (prev != null && prev.size == grid.size) meanAbsDiff(prev, grid) else 99f
-    prevGrid = grid.copyOf()
+    val (_, stdDev) = computeMeanAndStdDev(grid)
+    val currNorm = zeroMeanGrid(grid)
+    val prev = prevNormGrid
+    val frameDiff = if (prev != null && prev.size == currNorm.size) meanAbsDiffF(prev, currNorm) else 99f
+    prevNormGrid = currNorm
 
-    // Check whether the frame actually looks like a document (sufficient brightness + ink/edge contrast)
-    val (meanLuma, stdDev) = computeMeanAndStdDev(grid)
-    val looksLikeDocument = meanLuma >= minBrightMean && stdDev >= minLumaStdDev
+    val hasWhitePaper = metrics.whitePaperFraction >= minWhitePaperFraction
+    val hasTextContent = metrics.textEdgeCount >= minTextEdgeCount
+    val looksLikeDocument = hasWhitePaper && hasTextContent && stdDev >= minLumaStdDev
 
     if (phase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE) {
       val elapsedSinceShot = nowMs - lastCaptureMs
-      val capGrid = lastCapturedGrid
+      val capNorm = lastCapturedNormGrid
       val diffFromCaptured =
-        if (capGrid != null && capGrid.size == grid.size) meanAbsDiff(capGrid, grid) else 99f
+        if (capNorm != null && capNorm.size == currNorm.size) meanAbsDiffF(capNorm, currNorm) else 99f
 
-      if (diffFromCaptured >= minSwapDiffFromCaptured) {
+      if (!hasWhitePaper || metrics.whitePaperFraction < 0.12f) {
+        leftFrameDetected = true
+        consecutiveSwapFrames++
+      } else if (diffFromCaptured >= minSwapNormDiff) {
+        consecutiveSwapFrames++
+      } else {
+        consecutiveSwapFrames = 0
+      }
+
+      if (leftFrameDetected || consecutiveSwapFrames >= requiredSwapFrames) {
         pageSwapDetected = true
       }
 
@@ -100,15 +137,37 @@ class AutoCaptureStateMachine(
     if (!looksLikeDocument) {
       phase = AutoCapturePhase.SEARCHING
       steadyStartMs = 0L
+      val hint =
+        if (!hasWhitePaper) "Chưa thấy trang giấy trắng trong khung"
+        else "Đưa mặt có chữ của tài liệu vào giữa khung"
       return AutoCaptureDecision(
         phase = AutoCapturePhase.SEARCHING,
         holdProgress = 0f,
         shouldCapture = false,
-        hintText = "Đưa trang tài liệu vào giữa khung",
+        hintText = hint,
       )
     }
 
-    if (frameDiff <= maxSteadyDiff) {
+    // Anti-duplicate guard: even if hand waved / shadow passed, do NOT re-shoot the exact same page!
+    val capNorm = lastCapturedNormGrid
+    if (capNorm != null && capNorm.size == currNorm.size) {
+      val ncc = normalizedCrossCorrelation(currNorm, capNorm)
+      if (ncc >= duplicateNccThreshold) {
+        phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
+        steadyStartMs = 0L
+        pageSwapDetected = false
+        leftFrameDetected = false
+        consecutiveSwapFrames = 0
+        return AutoCaptureDecision(
+          phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE,
+          holdProgress = 0f,
+          shouldCapture = false,
+          hintText = "Trang này đã chụp • Hãy lật/đổi sang trang mới",
+        )
+      }
+    }
+
+    if (frameDiff <= maxSteadyNormDiff) {
       if (steadyStartMs == 0L) {
         steadyStartMs = nowMs
       }
@@ -116,9 +175,11 @@ class AutoCaptureStateMachine(
       val progress = (heldMs.toFloat() / holdDurationMs.toFloat()).coerceIn(0f, 1f)
       if (heldMs >= holdDurationMs) {
         lastCaptureMs = nowMs
-        lastCapturedGrid = grid.copyOf()
+        lastCapturedNormGrid = currNorm.copyOf()
         steadyStartMs = 0L
+        consecutiveSwapFrames = 0
         pageSwapDetected = false
+        leftFrameDetected = false
         phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
         return AutoCaptureDecision(
           phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE,
@@ -147,14 +208,38 @@ class AutoCaptureStateMachine(
   }
 
   companion object {
-    fun meanAbsDiff(a: IntArray, b: IntArray): Float {
+    fun zeroMeanGrid(grid: IntArray): FloatArray {
+      if (grid.isEmpty()) return FloatArray(0)
+      var sum = 0.0
+      for (v in grid) sum += v
+      val mean = (sum / grid.size).toFloat()
+      return FloatArray(grid.size) { i -> grid[i] - mean }
+    }
+
+    fun meanAbsDiffF(a: FloatArray, b: FloatArray): Float {
       val n = minOf(a.size, b.size)
       if (n == 0) return 0f
-      var sum = 0L
+      var sum = 0.0
+      for (i in 0 until n) sum += abs(a[i] - b[i])
+      return (sum / n).toFloat()
+    }
+
+    fun normalizedCrossCorrelation(a: FloatArray, b: FloatArray): Float {
+      val n = minOf(a.size, b.size)
+      if (n == 0) return 0f
+      var dot = 0.0
+      var normA = 0.0
+      var normB = 0.0
       for (i in 0 until n) {
-        sum += abs(a[i] - b[i])
+        val va = a[i].toDouble()
+        val vb = b[i].toDouble()
+        dot += va * vb
+        normA += va * va
+        normB += vb * vb
       }
-      return sum.toFloat() / n.toFloat()
+      val denom = sqrt(normA * normB)
+      if (denom < 1e-6) return 0f
+      return (dot / denom).toFloat()
     }
 
     fun computeMeanAndStdDev(grid: IntArray): Pair<Float, Float> {

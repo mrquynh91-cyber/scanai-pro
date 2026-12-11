@@ -7,68 +7,114 @@ import org.junit.Test
 
 class AutoCaptureStateMachineTest {
 
-  private fun makeDocGrid(base: Int, stripe: Int): IntArray {
-    return IntArray(256) { idx ->
-      if ((idx / 16) % 2 == 0) base else stripe
+  private fun makePageA(brightnessOffset: Int = 0): AutoCaptureFrameMetrics {
+    // Horizontal striped header + left-column ink layout
+    val grid = IntArray(256) { idx ->
+      val y = idx / 16
+      val x = idx % 16
+      val base = if (y in 2..4 || (x < 7 && y % 2 == 0)) 115 else 225
+      (base + brightnessOffset).coerceIn(0, 255)
     }
+    return AutoCaptureFrameMetrics(grid, whitePaperFraction = 0.55f, textEdgeCount = 85)
+  }
+
+  private fun makePageB(): AutoCaptureFrameMetrics {
+    // Completely different page layout: vertical right-side block + bottom signature rows
+    val grid = IntArray(256) { idx ->
+      val y = idx / 16
+      val x = idx % 16
+      if (x in 10..13 || y in 11..13) 105 else 230
+    }
+    return AutoCaptureFrameMetrics(grid, whitePaperFraction = 0.52f, textEdgeCount = 72)
   }
 
   @Test
-  fun autoCapture_triggersMultiplePagesContinuouslyWithoutDuplicates() {
-    val sm = AutoCaptureStateMachine(
-      holdDurationMs = 800L,
-      postCaptureCooldownMs = 1000L,
-      maxSteadyDiff = 7.5f,
-      minSwapDiffFromCaptured = 15.0f,
+  fun emptyBlueDeskAndBlankWallNeverTriggerAutoCapture() {
+    val sm = AutoCaptureStateMachine(holdDurationMs = 800L)
+
+    // 1. Empty blue desk with overhead ceiling lamp glare (has luma contrast, but 0% neutral white paper & 0 text edges!)
+    val blueDeskWithGlare = AutoCaptureFrameMetrics(
+      lumaGrid = IntArray(256) { idx -> if (idx % 17 == 0) 210 else 95 },
+      whitePaperFraction = 0.02f,
+      textEdgeCount = 2,
+    )
+    assertFalse(sm.onFrame(blueDeskWithGlare, 1000L, false).shouldCapture)
+    assertFalse(sm.onFrame(blueDeskWithGlare, 1500L, false).shouldCapture)
+    assertFalse(sm.onFrame(blueDeskWithGlare, 2600L, false).shouldCapture)
+
+    // 2. Blank white wall (high whitePaperFraction, but 0 text edges!)
+    val blankWall = AutoCaptureFrameMetrics(
+      lumaGrid = IntArray(256) { 220 },
+      whitePaperFraction = 0.98f,
+      textEdgeCount = 0,
+    )
+    assertFalse(sm.onFrame(blankWall, 3000L, false).shouldCapture)
+    assertFalse(sm.onFrame(blankWall, 4200L, false).shouldCapture)
+  }
+
+  @Test
+  fun samePageWithExposureShiftOrHandWaveNeverCapturesDuplicate() {
+    val sm = AutoCaptureStateMachine(holdDurationMs = 800L, postCaptureCooldownMs = 1000L)
+    val pageA = makePageA(0)
+    val pageAEBrighter = makePageA(+22) // CameraX auto-exposure jump!
+    val handMoving = AutoCaptureFrameMetrics(
+      lumaGrid = IntArray(256) { idx -> if (idx % 3 == 0) 60 else 140 },
+      whitePaperFraction = 0.05f,
+      textEdgeCount = 4,
     )
 
-    val page1 = makeDocGrid(base = 220, stripe = 130)
-    val page2 = makeDocGrid(base = 170, stripe = 90)
-    val darkDesk = IntArray(256) { 30 }
+    // Capture Page 1 once
+    assertFalse(sm.onFrame(pageA, 1000L, false).shouldCapture)
+    assertFalse(sm.onFrame(pageA, 1200L, false).shouldCapture)
+    assertTrue("Page 1 must auto-capture once", sm.onFrame(pageA, 2100L, false).shouldCapture)
 
-    // Dark featureless frame must not trigger
-    assertFalse(sm.onFrame(darkDesk, 100L, false).shouldCapture)
-    assertFalse(sm.onFrame(darkDesk, 1200L, false).shouldCapture)
+    // Auto-exposure brightness shift on the SAME Page 1 must NEVER trigger duplicate!
+    assertFalse(sm.onFrame(pageAEBrighter, 2400L, false).shouldCapture)
+    assertFalse(sm.onFrame(pageAEBrighter, 3500L, false).shouldCapture)
+    assertFalse(sm.onFrame(pageAEBrighter, 4600L, false).shouldCapture)
 
-    // Hold steady on Page 1 -> first steady frame at 2400ms, triggers Shot 1 after 800ms (3250ms)
-    assertFalse(sm.onFrame(page1, 2000L, false).shouldCapture)
-    val mid = sm.onFrame(page1, 2400L, false)
-    assertEquals(AutoCapturePhase.HOLDING_STEADY, mid.phase)
-    assertFalse(mid.shouldCapture)
-
-    val shot1 = sm.onFrame(page1, 3250L, false)
-    assertTrue("Expected Page 1 auto-capture", shot1.shouldCapture)
-    assertEquals(AutoCapturePhase.WAITING_FOR_NEXT_PAGE, shot1.phase)
-
-    // Holding on the SAME Page 1 must NEVER fire duplicate shots
-    assertFalse(sm.onFrame(page1, 3500L, false).shouldCapture)
-    assertFalse(sm.onFrame(page1, 4500L, false).shouldCapture)
-    assertFalse(sm.onFrame(page1, 6000L, false).shouldCapture)
-
-    // Swap to Page 2 -> unlocks WAITING_FOR_NEXT_PAGE -> steady hold -> triggers Shot 2!
-    val swapFrame = sm.onFrame(page2, 6200L, false)
-    assertFalse(swapFrame.shouldCapture)
-    assertEquals(AutoCapturePhase.SEARCHING, swapFrame.phase)
-
-    assertFalse(sm.onFrame(page2, 6400L, false).shouldCapture)
-    val shot2 = sm.onFrame(page2, 7300L, false)
-    assertTrue("Expected Page 2 auto-capture", shot2.shouldCapture)
-    assertEquals(AutoCapturePhase.WAITING_FOR_NEXT_PAGE, shot2.phase)
-
-    // Swap back to Page 3 (page1 pattern) -> triggers Shot 3 continuously!
-    assertFalse(sm.onFrame(page1, 8600L, false).shouldCapture)
-    assertFalse(sm.onFrame(page1, 8800L, false).shouldCapture)
-    val shot3 = sm.onFrame(page1, 9700L, false)
-    assertTrue("Expected Page 3 auto-capture", shot3.shouldCapture)
+    // Even if user's hand briefly passes across camera and uncovers the EXACT SAME Page 1,
+    // NCC anti-duplicate lock must STILL block re-capturing Page 1!
+    assertFalse(sm.onFrame(handMoving, 4800L, false).shouldCapture)
+    assertFalse(sm.onFrame(handMoving, 5000L, false).shouldCapture)
+    assertFalse(sm.onFrame(handMoving, 5200L, false).shouldCapture)
+    val backOnSamePage = sm.onFrame(pageA, 5600L, false)
+    assertFalse(backOnSamePage.shouldCapture)
+    assertEquals(AutoCapturePhase.WAITING_FOR_NEXT_PAGE, backOnSamePage.phase)
+    assertFalse(sm.onFrame(pageA, 6800L, false).shouldCapture)
   }
 
   @Test
-  fun manualCapture_preventsImmediateAutoDuplicate() {
+  fun realPageSwapCapturesPage1ThenPage2CleanlyOnceEach() {
     val sm = AutoCaptureStateMachine(holdDurationMs = 800L, postCaptureCooldownMs = 1000L)
-    val page1 = makeDocGrid(base = 215, stripe = 125)
+    val page1 = makePageA()
+    val page2 = makePageB()
+    val emptyDesk = AutoCaptureFrameMetrics(IntArray(256) { 90 }, whitePaperFraction = 0.0f, textEdgeCount = 0)
+
+    // Page 1 steady hold -> captures once
+    assertFalse(sm.onFrame(page1, 1000L, false).shouldCapture)
+    assertFalse(sm.onFrame(page1, 1200L, false).shouldCapture)
+    assertTrue("Expected Page 1 auto-capture", sm.onFrame(page1, 2100L, false).shouldCapture)
+
+    // User lifts Page 1 (empty desk visible) and puts down Page 2
+    assertFalse(sm.onFrame(emptyDesk, 2500L, false).shouldCapture)
+    assertFalse(sm.onFrame(emptyDesk, 2800L, false).shouldCapture)
+    assertFalse(sm.onFrame(page2, 3300L, false).shouldCapture) // unlocks WAITING_FOR_NEXT_PAGE -> SEARCHING
+    assertFalse(sm.onFrame(page2, 3500L, false).shouldCapture) // first steady frame
+    assertTrue("Expected Page 2 auto-capture", sm.onFrame(page2, 4400L, false).shouldCapture)
+
+    // Holding on Page 2 afterwards must NOT duplicate Page 2
+    assertFalse(sm.onFrame(page2, 5800L, false).shouldCapture)
+    assertFalse(sm.onFrame(page2, 7000L, false).shouldCapture)
+  }
+
+  @Test
+  fun manualCapturePreventsImmediateAutoDuplicate() {
+    val sm = AutoCaptureStateMachine(holdDurationMs = 800L, postCaptureCooldownMs = 1000L)
+    val page1 = makePageA()
 
     sm.onFrame(page1, 1000L, false)
-    sm.notifyManualCapture(1200L, page1)
+    sm.notifyManualCapture(1200L, page1.lumaGrid)
 
     val afterManual = sm.onFrame(page1, 2500L, false)
     assertFalse(afterManual.shouldCapture)

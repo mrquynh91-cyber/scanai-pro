@@ -333,7 +333,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun addScannedUris(
     uris: List<Uri>,
-    defaultFilter: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
+    defaultFilter: ScanFilterMode = ScanFilterMode.BLACK_AND_WHITE,
     skipAutoCrop: Boolean = false,
   ) {
     if (uris.isEmpty()) return
@@ -598,13 +598,16 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         if (state.activeMode == AiWorkspaceMode.AUDIT && workingPages.isNotEmpty()) {
           val curIdx = state.selectedPageIndex.coerceIn(0, workingPages.lastIndex)
           val curPage = workingPages[curIdx]
-          if (curPage.filterMode != ScanFilterMode.COLOR_ENHANCED || !curPage.removeShadowEnabled || curPage.strongDewarpEnabled) {
+          val targetFilter =
+            if (curPage.filterMode == ScanFilterMode.ORIGINAL) ScanFilterMode.BLACK_AND_WHITE
+            else curPage.filterMode
+          if (curPage.filterMode == ScanFilterMode.ORIGINAL || !curPage.removeShadowEnabled || curPage.strongDewarpEnabled) {
             val res =
               ImageProcessor.processPage(
                 context = ctx,
                 originalPath = curPage.originalPath,
                 corners = curPage.corners,
-                filterMode = ScanFilterMode.COLOR_ENHANCED,
+                filterMode = targetFilter,
                 rotationDegrees = curPage.rotationDegrees,
                 dewarpEnabled = true,
                 strongDewarpEnabled = false,
@@ -617,7 +620,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             val updatedCur =
               curPage.copy(
                 processedPath = res.processedPath,
-                filterMode = ScanFilterMode.COLOR_ENHANCED,
+                filterMode = targetFilter,
                 dewarpEnabled = true,
                 strongDewarpEnabled = false,
                 removeShadowEnabled = true,

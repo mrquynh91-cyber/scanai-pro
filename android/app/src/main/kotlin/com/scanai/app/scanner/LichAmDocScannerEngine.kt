@@ -741,7 +741,9 @@ object LichAmDocScannerEngine {
             }
           }
 
-          // Validate geometry before scoring
+          // Validate geometry AND strict quad-interior white-paper purity!
+          // Prevents a merged L-shaped blob (e.g. flipped stapled page + main sheet) from enclosing
+          // large blue/dark desk triangles inside the 4-corner quad!
           val testNorm =
             candidatePadded.map { p ->
               NormPoint(
@@ -751,15 +753,40 @@ object LichAmDocScannerEngine {
             }
           if (!isSafeAutoCropQuad(testNorm, w, h, clampF(areaRatio.toFloat(), 0f, 0.99f))) continue
 
+          var qInBright = 0
+          val qGridN = 8
+          for (ui in 0 until qGridN) {
+            val u = 0.08 + 0.84 * ui / (qGridN - 1)
+            for (vi in 0 until qGridN) {
+              val v = 0.08 + 0.84 * vi / (qGridN - 1)
+              val qx =
+                (1 - u) * (1 - v) * (candidatePadded[0][0] - pad) +
+                  u * (1 - v) * (candidatePadded[1][0] - pad) +
+                  u * v * (candidatePadded[2][0] - pad) +
+                  (1 - u) * v * (candidatePadded[3][0] - pad)
+              val qy =
+                (1 - u) * (1 - v) * (candidatePadded[0][1] - pad) +
+                  u * (1 - v) * (candidatePadded[1][1] - pad) +
+                  u * v * (candidatePadded[2][1] - pad) +
+                  (1 - u) * v * (candidatePadded[3][1] - pad)
+              val ix = clampI(qx.roundToInt(), 0, w - 1)
+              val iy = clampI(qy.roundToInt(), 0, h - 1)
+              if (score[iy * w + ix] >= 125) qInBright++
+            }
+          }
+          val quadPurity = qInBright.toDouble() / (qGridN * qGridN)
+          if (quadPurity < 0.72) continue
+
           val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
           val borderTouches =
             candidatePadded.count { p ->
               p[0] <= pad + 4.0 || p[0] >= pad + w - 4.0 || p[1] <= pad + 4.0 || p[1] >= pad + h - 4.0
             }
-          val borderPenalty = 1.0 - 0.12 * borderTouches
+          val borderPenalty = 1.0 - 0.16 * borderTouches
           val centerDist = hypot((cxm - pad) / w - 0.5, (cym - pad) / h - 0.5)
           val candScore =
             (rectQuality * rectQuality) *
+              (quadPurity * quadPurity) *
               (brightFrac * brightFrac) *
               ((meanIn / 255.0) * (meanIn / 255.0)) *
               min(1.3, contrast / 80.0) *
@@ -771,19 +798,39 @@ object LichAmDocScannerEngine {
             bestCandScore = candScore
             bestFinalPadded = candidatePadded
             bestCandArea = area
-            bestCandRect = rectangularity
+            bestCandRect = rectangularity * quadPurity
           }
         }
       }
     }
 
+    // Always evaluate Stage-2 Polar-Hough 4-edge detector too!
+    // When two documents are stacked or a stapled page is flipped back, Stage-2 isolates the TOP
+    // document's exact 4 unbroken straight edges (with ink/text inside and zero border clips),
+    // cleanly beating any merged Stage-1 contour!
+    val houghResult = detectPaperCornersHough(score, lumaArr, w, h)
     val finalPadded = bestFinalPadded
-    if (finalPadded == null || bestCandRect < 0.85) {
-      val houghResult = detectPaperCornersHough(score, lumaArr, w, h)
-      if (houghResult != null && (finalPadded == null || houghResult.confidence >= bestCandRect.toFloat())) {
+    if (finalPadded == null) {
+      return houghResult
+    }
+    if (houghResult != null) {
+      val s1BorderTouches =
+        finalPadded.count { p ->
+          p[0] <= pad + 4.0 || p[0] >= pad + w - 4.0 || p[1] <= pad + 4.0 || p[1] >= pad + h - 4.0
+        }
+      val houghBorderTouches =
+        houghResult.corners.count { p ->
+          p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
+        }
+      // Prefer Stage-2 Hough whenever Stage-1 touches frame edges while Hough found a complete unclipped sheet,
+      // OR Stage-2 has strictly stronger confidence / Stage-1 rectangularity*purity is below 0.90!
+      val houghCleaner =
+        (s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.78f) ||
+          bestCandRect < 0.90 ||
+          houghResult.confidence >= bestCandRect.toFloat() + 0.04f
+      if (houghCleaner) {
         return houghResult
       }
-      if (finalPadded == null) return null
     }
 
     // 4. Subtract 20px padding -> convert to normalized [0..1] + clean inward trim on interior edges
@@ -1032,9 +1079,11 @@ object LichAmDocScannerEngine {
           }
         if (!isSafeAutoCropQuad(normPts, w, h, ar.toFloat())) continue
 
-        // Interior 10x10 bilinear grid uniformity check (true white paper has high brightFrac)
+        // Interior 10x10 bilinear grid uniformity + ink/text richness check
         var inSum = 0.0
         var inBright = 0
+        var inLumaSum = 0.0
+        var inLumaSqSum = 0.0
         val gridN = 10
         for (ui in 0 until gridN) {
           val u = 0.08 + 0.84 * ui / (gridN - 1)
@@ -1053,18 +1102,25 @@ object LichAmDocScannerEngine {
             val ix = clampI(px.roundToInt(), 0, w - 1)
             val iy = clampI(py.roundToInt(), 0, h - 1)
             val sv = score[iy * w + ix]
+            val lv = lumaArr[iy * w + ix].toDouble()
             inSum += sv
+            inLumaSum += lv
+            inLumaSqSum += lv * lv
             if (sv >= 135) inBright++
           }
         }
-        val brightFrac = inBright.toDouble() / (gridN * gridN)
-        if (brightFrac < 0.68) continue
-        val meanInScore = inSum / (gridN * gridN)
+        val totalGrid = gridN * gridN
+        val brightFrac = inBright.toDouble() / totalGrid
+        if (brightFrac < 0.72) continue
+        val meanInScore = inSum / totalGrid
+        val meanInLuma = inLumaSum / totalGrid
+        val inLumaStd = sqrt(max(0.0, inLumaSqSum / totalGrid - meanInLuma * meanInLuma))
 
-        // 4-edge inward white paper & outward contrast check
+        // 4-edge inward white paper, outward desk contrast, AND physical shadow-seam edge support
         val mx = ordered.sumOf { it[0] } * 0.25
         val my = ordered.sumOf { it[1] } * 0.25
         val edgeContrasts = DoubleArray(4)
+        val edgeSeamGrads = DoubleArray(4)
         var minEdgeInBright = 1.0
         for (k in 0 until 4) {
           val a = ordered[k]
@@ -1082,6 +1138,7 @@ object LichAmDocScannerEngine {
           var inEdgeBright = 0
           var outEdgeSum = 0.0
           var outEdgeCnt = 0
+          var seamGradSum = 0.0
           val samples = 12
           for (si in 0 until samples) {
             val t = 0.12 + 0.76 * si / (samples - 1)
@@ -1098,26 +1155,45 @@ object LichAmDocScannerEngine {
               outEdgeSum += score[iy2 * w + ix2]
               outEdgeCnt++
             }
+            // Measure physical edge gradient right on the boundary (catches shadow seam of top stacked sheet!)
+            val gxPos = clampI(ex.roundToInt() - 1, 0, innerW - 1)
+            val gyPos = clampI(ey.roundToInt() - 1, 0, innerH - 1)
+            seamGradSum += mags[gyPos * innerW + gxPos]
           }
           val eb = inEdgeBright.toDouble() / samples
           if (eb < minEdgeInBright) minEdgeInBright = eb
           val meanInE = inEdgeSum / samples
           val meanOutE = if (outEdgeCnt > 0) outEdgeSum / outEdgeCnt else 0.0
           edgeContrasts[k] = max(0.0, meanInE - meanOutE)
+          edgeSeamGrads[k] = seamGradSum / samples
         }
         if (minEdgeInBright < 0.55) continue
         val sortedEc = edgeContrasts.sortedArray()
-        // At least 3 of 4 edges must strongly separate white paper from desk/table
-        if (sortedEc[1] < 45.0) continue
+        val minSeamGrad = edgeSeamGrads.minOrNull() ?: 0.0
+        // Accept either:
+        // (a) >= 3 edges border desk/table (normal or 1-side touching/stapled sheet), OR
+        // (b) 2 edges border desk/table AND all 4 edges have a crisp shadow seam (top sheet stacked on another paper!)
+        val hasValidBoundary =
+          sortedEc[1] >= 40.0 || (sortedEc[2] >= 50.0 && minSeamGrad >= 16.0)
+        if (!hasValidBoundary) continue
 
+        val borderClips =
+          normPts.count { p -> p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f }
+        // Ink/text bonus rewards real printed document over a blank flipped-back cover sheet!
+        val inkBonus = min(1.0, inLumaStd / 28.0) * 0.85
+        // Seam bonus rewards the TOP sheet (crisp shadow seam on all 4 sides) over an occluded bottom sheet!
+        val seamBonus = min(1.0, minSeamGrad / 45.0) * 0.75
         val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
         val qScore =
           brightFrac * 3.0 +
             (meanInScore / 255.0) * 1.5 +
-            (edgeContrasts.sum() / (4.0 * 220.0)) * 2.2 +
-            (sortedEc[0] / 220.0) * 0.8 +
-            min(ar, 0.70) * 0.9 -
-            centerDist * 0.8
+            (edgeContrasts.sum() / (4.0 * 220.0)) * 2.1 +
+            (sortedEc[0] / 220.0) * 0.7 +
+            min(ar, 0.70) * 0.85 +
+            inkBonus +
+            seamBonus -
+            borderClips * 0.65 -
+            centerDist * 0.85
 
         if (qScore > bestScore) {
           bestScore = qScore
