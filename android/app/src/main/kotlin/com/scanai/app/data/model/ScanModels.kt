@@ -71,12 +71,59 @@ data class TableData(
   val title: String = "Bảng dữ liệu",
   val headers: List<String> = emptyList(),
   val rows: List<List<String>> = emptyList(),
+  val columnWidthsPct: List<Int> = emptyList(),
+  val columnAligns: List<String> = emptyList(),
+)
+
+@Serializable
+data class DocumentBlock(
+  /**
+   * Preserves exact original document flow & visual formatting when exporting to Word / Excel / PowerPoint:
+   * - "TITLE": centered/prominent document title
+   * - "HEADING" / "SUBHEADING": section headers
+   * - "PARAGRAPH": regular body text with exact align (LEFT/CENTER/RIGHT/JUSTIFY), bold, italic, underline, fontSizePt
+   * - "BULLET": bulleted/numbered item
+   * - "TWO_COLUMN": side-by-side 2-column block (e.g. Quốc hiệu/Tiêu ngữ, Người gửi/Người nhận, Chữ ký 2 bên)
+   * - "KEY_VALUE": labeled metadata row (e.g. "Tổng tiền hàng:" + "21,100,000 VNĐ")
+   * - "TABLE": native table placed at its EXACT original position in the document
+   * - "DIVIDER": horizontal separator rule
+   * - "PAGE_BREAK": explicit page break between scanned pages
+   */
+  val type: String = "PARAGRAPH",
+  val text: String = "",
+  val align: String = "LEFT",
+  val bold: Boolean = false,
+  val italic: Boolean = false,
+  val underline: Boolean = false,
+  val fontSizePt: Int = 11,
+  val leftLines: List<String> = emptyList(),
+  val rightLines: List<String> = emptyList(),
+  val leftAlign: String = "CENTER",
+  val rightAlign: String = "CENTER",
+  val label: String = "",
+  val value: String = "",
+  val tableTitle: String = "",
+  val headers: List<String> = emptyList(),
+  val rows: List<List<String>> = emptyList(),
+  val columnWidthsPct: List<Int> = emptyList(),
+  val columnAligns: List<String> = emptyList(),
+)
+
+@Serializable
+data class DocumentLayout(
+  val orientation: String = "PORTRAIT", // "PORTRAIT" | "LANDSCAPE"
+  val fontFamily: String = "Times New Roman", // "Times New Roman" | "Arial" | "Calibri"
+  val blocks: List<DocumentBlock> = emptyList(),
 )
 
 @Serializable
 data class SlideData(
   val title: String = "",
+  val subtitle: String = "",
   val bullets: List<String> = emptyList(),
+  val leftColumn: List<String> = emptyList(),
+  val rightColumn: List<String> = emptyList(),
+  val table: TableData? = null,
   val notes: String = "",
 )
 
@@ -111,6 +158,7 @@ data class AiAnalysisResult(
   val documentType: String = "Tài liệu",
   val extractedText: String = "",
   val correctedText: String = "",
+  val layout: DocumentLayout = DocumentLayout(),
   val tables: List<TableData> = emptyList(),
   val slides: List<SlideData> = emptyList(),
   val auditReport: AuditReport = AuditReport(),

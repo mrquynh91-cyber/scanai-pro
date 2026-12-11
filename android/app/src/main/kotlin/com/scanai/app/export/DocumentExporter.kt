@@ -15,10 +15,17 @@ import com.scanai.app.data.model.AiAnalysisResult
 import com.scanai.app.data.model.AiWorkspaceMode
 import com.scanai.app.data.model.BilingualTranslationResult
 import com.scanai.app.data.model.ContractReviewResult
+import com.scanai.app.data.model.DocumentBlock
+import com.scanai.app.data.model.DocumentLayout
 import com.scanai.app.data.model.ExportFormat
 import com.scanai.app.data.model.MeetingAnalysisResult
 import com.scanai.app.data.model.ScannedPage
 import com.scanai.app.data.model.SlideData
+import com.scanai.app.data.model.TableData
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -69,14 +76,14 @@ object DocumentExporter {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractXlsx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationXlsx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditXlsx(context, aiResult)
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditXlsx(context, aiResult, pages)
           }
         }
         ExportFormat.WORD -> {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractDocx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationDocx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditDocx(context, aiResult, useCorrectedText)
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditDocx(context, aiResult, pages, useCorrectedText)
           }
         }
         ExportFormat.POWERPOINT -> {
@@ -330,24 +337,143 @@ object DocumentExporter {
     appendLine(t.fullTranslatedText)
   }
 
-  // -------------------- 2. EXCEL (.xlsx) --------------------
-  private fun exportAuditXlsx(context: Context, aiResult: AiAnalysisResult?): File {
-    val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
-    val sheet1Rows = buildList<List<String>> {
-      if (data.tables.isNotEmpty()) {
-        data.tables.forEach { table ->
-          add(listOf(table.title))
-          if (table.headers.isNotEmpty()) add(table.headers)
-          addAll(table.rows)
-          add(emptyList())
-        }
-      } else {
-        add(listOf("Nội dung văn bản scan"))
-        data.correctedText.ifBlank { data.extractedText }.lines().forEach { line ->
-          if (line.isNotBlank()) add(listOf(line))
-        }
+  // -------------------- LAYOUT RESOLVER (WORD / EXCEL / POWERPOINT) --------------------
+  internal fun resolveNormalizedFont(rawFont: String): String {
+    val low = rawFont.trim().lowercase()
+    return when {
+      low.contains("arial") || low.contains("helvetica") || low.contains("sans") -> "Arial"
+      low.contains("calibri") -> "Calibri"
+      low.contains("times") || low.contains("serif") -> "Times New Roman"
+      else -> "Times New Roman"
+    }
+  }
+
+  private fun detectLandscapeFromPages(pages: List<ScannedPage>): Boolean {
+    val firstPath = pages.firstOrNull()?.processedPath ?: return false
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(firstPath, opts)
+    return opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth > opts.outHeight * 1.08f
+  }
+
+  internal fun resolveDocumentLayout(
+    data: AiAnalysisResult,
+    pages: List<ScannedPage> = emptyList(),
+    useCorrectedText: Boolean = true,
+  ): DocumentLayout {
+    val isLandscape =
+      data.layout.orientation.equals("LANDSCAPE", ignoreCase = true) ||
+        (data.layout.blocks.isEmpty() && detectLandscapeFromPages(pages))
+    val fontFamily =
+      if (data.layout.fontFamily.isNotBlank()) resolveNormalizedFont(data.layout.fontFamily)
+      else if (data.tables.isNotEmpty()) "Arial"
+      else "Times New Roman"
+
+    if (data.layout.blocks.isNotEmpty()) {
+      return DocumentLayout(
+        orientation = if (isLandscape) "LANDSCAPE" else "PORTRAIT",
+        fontFamily = fontFamily,
+        blocks = data.layout.blocks,
+      )
+    }
+
+    // Smart fallback when Gemini didn't populate layout.blocks (e.g. legacy result or text-only):
+    // Automatically detects uppercase titles, numbered headings, bullets, Key: Value lines & tables!
+    val bodyText =
+      if (useCorrectedText && data.correctedText.isNotBlank()) data.correctedText
+      else data.extractedText
+    val inferred = ArrayList<DocumentBlock>()
+    val lines = bodyText.lines()
+    lines.forEachIndexed { idx, raw ->
+      val line = raw.trim()
+      if (line.isEmpty()) return@forEachIndexed
+      val letters = line.filter { it.isLetter() }
+      val isAllCaps = letters.length >= 4 && letters.all { it.isUpperCase() }
+      val colonIdx = line.indexOf(':')
+      when {
+        isAllCaps && idx <= 3 && line.length <= 80 ->
+          inferred.add(DocumentBlock(type = "TITLE", text = line, align = "CENTER", bold = true, fontSizePt = 15))
+        isAllCaps && line.length <= 75 ->
+          inferred.add(DocumentBlock(type = "HEADING", text = line, align = "LEFT", bold = true, fontSizePt = 12))
+        Regex("^(?:Điều|Mục|Phần|[IVX]+\\.|\\d+\\.)\\s+.+").matches(line) && line.length <= 90 ->
+          inferred.add(DocumentBlock(type = "HEADING", text = line, align = "LEFT", bold = true, fontSizePt = 12))
+        line.startsWith("- ") || line.startsWith("• ") || line.startsWith("* ") ->
+          inferred.add(DocumentBlock(type = "BULLET", text = line.drop(2).trim(), align = "LEFT", fontSizePt = 11))
+        colonIdx in 2..36 && colonIdx < line.lastIndex ->
+          inferred.add(
+            DocumentBlock(
+              type = "KEY_VALUE",
+              label = line.substring(0, colonIdx + 1).trim(),
+              value = line.substring(colonIdx + 1).trim(),
+              bold = line.contains("Tổng", ignoreCase = true) || line.contains("COD", ignoreCase = true),
+              fontSizePt = 11,
+            )
+          )
+        else ->
+          inferred.add(DocumentBlock(type = "PARAGRAPH", text = line, align = "LEFT", fontSizePt = 11))
       }
     }
+    data.tables.forEach { t ->
+      inferred.add(
+        DocumentBlock(
+          type = "TABLE",
+          tableTitle = t.title,
+          headers = t.headers,
+          rows = t.rows,
+          columnWidthsPct = t.columnWidthsPct,
+          columnAligns = t.columnAligns,
+        )
+      )
+    }
+    return DocumentLayout(
+      orientation = if (isLandscape) "LANDSCAPE" else "PORTRAIT",
+      fontFamily = fontFamily,
+      blocks = inferred,
+    )
+  }
+
+  // -------------------- 2. EXCEL (.xlsx) --------------------
+  private data class XlsxCellSpec(
+    val text: String,
+    val styleIdx: Int,
+    val numericValue: String? = null,
+  )
+
+  private data class XlsxRowSpec(
+    val cells: List<XlsxCellSpec>,
+    val heightPt: Double? = null,
+  )
+
+  private data class XlsxSheetSpec(
+    val name: String,
+    val rows: List<XlsxRowSpec>,
+    val colWidths: List<Double>,
+    val merges: List<String> = emptyList(),
+    val landscape: Boolean = false,
+  )
+
+  private val PURE_NUMBER_REGEX = Regex("^-?(?:0|[1-9]\\d{0,11})(?:\\.\\d{1,4})?$")
+
+  private fun detectNumericString(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > 14) return null
+    return if (PURE_NUMBER_REGEX.matches(trimmed)) trimmed else null
+  }
+
+  private fun looksRightAlignedValue(raw: String): Boolean {
+    val t = raw.trim()
+    if (t.isEmpty()) return false
+    if (detectNumericString(t) != null) return true
+    return Regex("^-?[\\d.,\\s]+(?:đ|d|vnđ|vnd|usd|%|g|kg)?$", RegexOption.IGNORE_CASE).matches(t)
+  }
+
+  private fun exportAuditXlsx(
+    context: Context,
+    aiResult: AiAnalysisResult?,
+    pages: List<ScannedPage> = emptyList(),
+  ): File {
+    val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
+    val layout = resolveDocumentLayout(data, pages, useCorrectedText = true)
+    val sheet1 = buildLayoutSheetSpec("NoiDungGoc", layout)
     val sheet2Rows = buildList<List<String>> {
       add(listOf("Trạng thái tổng quan", data.auditReport.overallStatus))
       add(listOf("Tóm tắt", data.auditReport.summary))
@@ -371,7 +497,214 @@ object DocumentExporter {
         add(listOf(issue.severity, issue.location, issue.original, issue.suggested, issue.reason))
       }
     }
-    return writeTwoSheetXlsx(context, "ScanAI", "DuLieuScan", sheet1Rows, "KiemToanAI", sheet2Rows)
+    val sheet2 = buildStyledSimpleSheet("KiemToanAI", sheet2Rows, landscape = true)
+    val outFile = File(exportDir(context), timestampName("ScanAI", "xlsx"))
+    FileOutputStream(outFile).use { fos ->
+      writeStyledXlsxToStream(fos, listOf(sheet1, sheet2), fontFamily = layout.fontFamily)
+    }
+    return outFile
+  }
+
+  private fun buildLayoutSheetSpec(sheetName: String, layout: DocumentLayout): XlsxSheetSpec {
+    // Determine total columns needed across all tables (minimum 2 so TWO_COLUMN & KEY_VALUE align nicely)
+    val maxTableCols =
+      layout.blocks
+        .filter { it.type.equals("TABLE", ignoreCase = true) }
+        .maxOfOrNull { b -> max(b.headers.size, b.rows.maxOfOrNull { it.size } ?: 0) }
+        ?.coerceAtLeast(2) ?: 2
+    val totalCols = maxTableCols.coerceIn(2, 14)
+
+    val rows = ArrayList<XlsxRowSpec>()
+    val merges = ArrayList<String>()
+    val maxCharPerCol = DoubleArray(totalCols) { 12.0 }
+
+    fun addMergedRow(text: String, styleIdx: Int, estHeightPt: Double? = null) {
+      val rNum = rows.size + 1
+      val cells = MutableList(totalCols) { idx ->
+        if (idx == 0) XlsxCellSpec(text, styleIdx) else XlsxCellSpec("", styleIdx)
+      }
+      val lines = max(1, text.lines().sumOf { max(1, ceil(it.length / 72.0).toInt()) })
+      val h = estHeightPt ?: (lines * 18.0 + 6.0)
+      rows.add(XlsxRowSpec(cells, heightPt = h))
+      if (totalCols > 1) {
+        merges.add("A$rNum:${columnLetter(totalCols - 1)}$rNum")
+      }
+    }
+
+    layout.blocks.forEach { block ->
+      when (block.type.uppercase()) {
+        "TITLE" -> {
+          if (block.text.isNotBlank()) addMergedRow(block.text, styleIdx = 1, estHeightPt = 28.0)
+        }
+        "HEADING", "SUBHEADING" -> {
+          if (block.text.isNotBlank()) addMergedRow(block.text, styleIdx = 2, estHeightPt = 22.0)
+        }
+        "TWO_COLUMN" -> {
+          val splitCol = max(1, totalCols / 2)
+          val lineCount = max(block.leftLines.size, block.rightLines.size)
+          for (i in 0 until lineCount) {
+            val leftTxt = block.leftLines.getOrNull(i).orEmpty()
+            val rightTxt = block.rightLines.getOrNull(i).orEmpty()
+            val rNum = rows.size + 1
+            val leftStyle = if (block.leftAlign.equals("CENTER", true)) 11 else if (block.bold) 2 else 0
+            val rightStyle =
+              when {
+                block.rightAlign.equals("CENTER", true) -> 11
+                block.rightAlign.equals("RIGHT", true) -> 10
+                block.bold -> 2
+                else -> 0
+              }
+            val cells = MutableList(totalCols) { c ->
+              when (c) {
+                0 -> XlsxCellSpec(leftTxt, leftStyle)
+                splitCol -> XlsxCellSpec(rightTxt, rightStyle)
+                else -> XlsxCellSpec("", if (c < splitCol) leftStyle else rightStyle)
+              }
+            }
+            rows.add(XlsxRowSpec(cells, heightPt = 20.0))
+            if (splitCol > 1) merges.add("A$rNum:${columnLetter(splitCol - 1)}$rNum")
+            if (totalCols - 1 > splitCol) merges.add("${columnLetter(splitCol)}$rNum:${columnLetter(totalCols - 1)}$rNum")
+          }
+          rows.add(XlsxRowSpec(emptyList(), heightPt = 10.0))
+        }
+        "KEY_VALUE" -> {
+          val rNum = rows.size + 1
+          val isTotal =
+            block.bold ||
+              block.label.contains("Tổng", ignoreCase = true) ||
+              block.label.contains("COD", ignoreCase = true)
+          val lblStyle = if (isTotal) 7 else 2
+          val valStyle =
+            if (isTotal) {
+              if (looksRightAlignedValue(block.value)) 8 else 7
+            } else if (looksRightAlignedValue(block.value)) {
+              6
+            } else {
+              4
+            }
+          val cells = MutableList(totalCols) { c ->
+            when (c) {
+              0 -> XlsxCellSpec(block.label, lblStyle)
+              1 -> XlsxCellSpec(block.value, valStyle, numericValue = detectNumericString(block.value))
+              else -> XlsxCellSpec("", valStyle)
+            }
+          }
+          maxCharPerCol[0] = max(maxCharPerCol[0], min(32.0, block.label.length + 4.0))
+          rows.add(XlsxRowSpec(cells, heightPt = 21.0))
+          if (totalCols > 2) merges.add("B$rNum:${columnLetter(totalCols - 1)}$rNum")
+        }
+        "TABLE" -> {
+          if (block.tableTitle.isNotBlank()) {
+            addMergedRow(block.tableTitle, styleIdx = 2, estHeightPt = 22.0)
+          }
+          val tblCols = max(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+          if (block.headers.isNotEmpty()) {
+            val hCells = (0 until tblCols).map { c ->
+              val txt = block.headers.getOrNull(c).orEmpty()
+              if (c < totalCols) maxCharPerCol[c] = max(maxCharPerCol[c], min(38.0, txt.length + 5.0))
+              XlsxCellSpec(txt, styleIdx = 3)
+            }
+            rows.add(XlsxRowSpec(hCells, heightPt = 24.0))
+          }
+          block.rows.forEach { r ->
+            val firstCell = r.firstOrNull().orEmpty()
+            val isSummaryRow =
+              firstCell.contains("Tổng", ignoreCase = true) ||
+                firstCell.contains("Cộng", ignoreCase = true) ||
+                firstCell.contains("Total", ignoreCase = true)
+            var maxLinesInRow = 1
+            val rCells = (0 until tblCols).map { c ->
+              val txt = r.getOrNull(c).orEmpty()
+              val colAlign = block.columnAligns.getOrNull(c)?.uppercase().orEmpty()
+              val isRight = colAlign == "RIGHT" || (colAlign.isEmpty() && looksRightAlignedValue(txt))
+              val isCenter = colAlign == "CENTER"
+              val style =
+                when {
+                  isSummaryRow && isRight -> 8
+                  isSummaryRow -> 7
+                  isRight -> 6
+                  isCenter -> 5
+                  else -> 4
+                }
+              val approxW =
+                if (c < block.columnWidthsPct.size && block.columnWidthsPct[c] > 0) {
+                  (block.columnWidthsPct[c] * 1.15).coerceIn(10.0, 48.0)
+                } else {
+                  min(42.0, max(12.0, txt.length + 4.0))
+                }
+              if (c < totalCols) maxCharPerCol[c] = max(maxCharPerCol[c], approxW)
+              val wrapped = max(1, txt.lines().sumOf { max(1, ceil(it.length / max(10.0, approxW - 2.0)).toInt()) })
+              if (wrapped > maxLinesInRow) maxLinesInRow = wrapped
+              XlsxCellSpec(txt, styleIdx = style, numericValue = detectNumericString(txt))
+            }
+            rows.add(XlsxRowSpec(rCells, heightPt = max(20.0, maxLinesInRow * 16.5 + 6.0)))
+          }
+          rows.add(XlsxRowSpec(emptyList(), heightPt = 10.0))
+        }
+        "BULLET" -> {
+          if (block.text.isNotBlank()) addMergedRow("• ${block.text}", styleIdx = 0)
+        }
+        "PARAGRAPH" -> {
+          if (block.text.isNotBlank()) {
+            val st =
+              when {
+                block.align.equals("CENTER", true) && block.bold -> 11
+                block.align.equals("RIGHT", true) -> 10
+                block.italic -> 9
+                block.bold -> 2
+                else -> 0
+              }
+            addMergedRow(block.text, styleIdx = st)
+          }
+        }
+        "DIVIDER", "PAGE_BREAK" -> {
+          rows.add(XlsxRowSpec(emptyList(), heightPt = 12.0))
+        }
+      }
+    }
+
+    if (rows.isEmpty()) {
+      rows.add(XlsxRowSpec(listOf(XlsxCellSpec("Không có dữ liệu", 0))))
+    }
+
+    return XlsxSheetSpec(
+      name = sheetName,
+      rows = rows,
+      colWidths = maxCharPerCol.map { it.coerceIn(11.0, 48.0) },
+      merges = merges,
+      landscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true) || totalCols >= 5,
+    )
+  }
+
+  private fun buildStyledSimpleSheet(
+    sheetName: String,
+    rawRows: List<List<String>>,
+    landscape: Boolean = false,
+  ): XlsxSheetSpec {
+    val maxCols = rawRows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+    val widths = DoubleArray(maxCols) { 14.0 }
+    val styledRows =
+      rawRows.mapIndexed { idx, r ->
+        val isHeader = idx == 0 || (r.size >= 3 && r.first().all { !it.isLowerCase() } && r.first().length >= 3)
+        val cells =
+          r.mapIndexed { c, v ->
+            if (c < maxCols) widths[c] = max(widths[c], min(44.0, v.length + 5.0))
+            val st =
+              when {
+                isHeader -> 3
+                looksRightAlignedValue(v) -> 6
+                else -> 4
+              }
+            XlsxCellSpec(v, st, numericValue = detectNumericString(v))
+          }
+        XlsxRowSpec(cells, heightPt = if (isHeader) 24.0 else 20.0)
+      }
+    return XlsxSheetSpec(
+      name = sheetName,
+      rows = styledRows,
+      colWidths = widths.map { it.coerceIn(12.0, 44.0) },
+      landscape = landscape || maxCols >= 5,
+    )
   }
 
   private fun exportContractXlsx(context: Context, contract: ContractReviewResult?): File {
@@ -439,89 +772,170 @@ object DocumentExporter {
     sheet2Name: String,
     sheet2Rows: List<List<String>>,
   ) {
+    val s1 = buildStyledSimpleSheet(sheet1Name, sheet1Rows)
+    val s2 = buildStyledSimpleSheet(sheet2Name, sheet2Rows)
+    writeStyledXlsxToStream(out, listOf(s1, s2), fontFamily = "Arial")
+  }
+
+  internal fun writeLayoutXlsxToStream(
+    out: java.io.OutputStream,
+    layout: DocumentLayout,
+    sheet1Name: String = "NoiDungGoc",
+    sheet2Name: String = "KiemToanAI",
+    sheet2Rows: List<List<String>> = emptyList(),
+  ) {
+    val s1 = buildLayoutSheetSpec(sheet1Name, layout)
+    val s2 = buildStyledSimpleSheet(sheet2Name, sheet2Rows.ifEmpty { listOf(listOf("Trạng thái", "Hoàn tất")) }, landscape = true)
+    writeStyledXlsxToStream(out, listOf(s1, s2), fontFamily = layout.fontFamily)
+  }
+
+  private fun writeStyledXlsxToStream(
+    out: java.io.OutputStream,
+    sheets: List<XlsxSheetSpec>,
+    fontFamily: String = "Arial",
+  ) {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
+    val safeSheets = sheets.ifEmpty { listOf(XlsxSheetSpec("Sheet1", emptyList(), listOf(18.0))) }
     ZipOutputStream(out).use { zip ->
+      val sheetOverrides =
+        safeSheets.indices.joinToString("\n") { i ->
+          """  <Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"""
+        }
       zip.putXml(
         "[Content_Types].xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-          <Default Extension="xml" ContentType="application/xml"/>
-          <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-          <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-          <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-          <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-        </Types>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+$sheetOverrides
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>""",
       )
       zip.putXml(
         "_rels/.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>""",
       )
+      val sheetRels =
+        safeSheets.indices.joinToString("\n") { i ->
+          """  <Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>"""
+        }
+      val styleRelId = "rId${safeSheets.size + 1}"
       zip.putXml(
         "xl/_rels/workbook.xml.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
-          <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+$sheetRels
+  <Relationship Id="$styleRelId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>""",
       )
+      val sheetTags =
+        safeSheets.mapIndexed { i, sh ->
+          val cleanName = sh.name.replace(Regex("[\\\\/*?:\\[\\]]"), "").take(31).ifBlank { "Sheet${i + 1}" }
+          """    <sheet name="${escapeXml(cleanName)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>"""
+        }.joinToString("\n")
       zip.putXml(
         "xl/workbook.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-                  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-          <sheets>
-            <sheet name="${escapeXml(sheet1Name)}" sheetId="1" r:id="rId1"/>
-            <sheet name="${escapeXml(sheet2Name)}" sheetId="2" r:id="rId2"/>
-          </sheets>
-        </workbook>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+$sheetTags
+  </sheets>
+</workbook>""",
       )
       zip.putXml(
         "xl/styles.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-          <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
-          <fills count="2">
-            <fill><patternFill patternType="none"/></fill>
-            <fill><patternFill patternType="gray125"/></fill>
-          </fills>
-          <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
-          <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-          <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
-        </styleSheet>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="4">
+    <font><sz val="11"/><name val="$safeFont"/></font>
+    <font><b/><sz val="11"/><name val="$safeFont"/></font>
+    <font><b/><sz val="14"/><color rgb="FF0F172A"/><name val="$safeFont"/></font>
+    <font><i/><sz val="10"/><color rgb="FF475569"/><name val="$safeFont"/></font>
+  </fonts>
+  <fills count="4">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCE6F1"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FF64748B"/></left>
+      <right style="thin"><color rgb="FF64748B"/></right>
+      <top style="thin"><color rgb="FF64748B"/></top>
+      <bottom style="thin"><color rgb="FF64748B"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="12">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="right" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+  </cellXfs>
+</styleSheet>""",
       )
-      zip.putXml("xl/worksheets/sheet1.xml", buildWorksheetXml(sheet1Rows))
-      zip.putXml("xl/worksheets/sheet2.xml", buildWorksheetXml(sheet2Rows))
+      safeSheets.forEachIndexed { idx, spec ->
+        zip.putXml("xl/worksheets/sheet${idx + 1}.xml", buildStyledWorksheetXml(spec))
+      }
     }
   }
 
-  private fun buildWorksheetXml(rows: List<List<String>>): String {
+  private fun buildStyledWorksheetXml(spec: XlsxSheetSpec): String {
     val sb = StringBuilder()
     sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-    sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>""")
-    rows.forEachIndexed { rIdx, row ->
+    sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+    sb.append("""<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>""")
+    if (spec.colWidths.isNotEmpty()) {
+      sb.append("<cols>")
+      spec.colWidths.forEachIndexed { i, w ->
+        val colIdx = i + 1
+        val wFmt = String.format(Locale.US, "%.2f", w.coerceIn(10.0, 50.0))
+        sb.append("""<col min="$colIdx" max="$colIdx" width="$wFmt" customWidth="1"/>""")
+      }
+      sb.append("</cols>")
+    }
+    sb.append("<sheetData>")
+    spec.rows.forEachIndexed { rIdx, row ->
       val rowNum = rIdx + 1
-      sb.append("""<row r="$rowNum">""")
-      row.forEachIndexed { cIdx, cellVal ->
+      val htAttr =
+        row.heightPt?.let { h ->
+          """ ht="${String.format(Locale.US, "%.1f", h.coerceIn(14.0, 140.0))}" customHeight="1""""
+        }.orEmpty()
+      sb.append("""<row r="$rowNum"$htAttr>""")
+      row.cells.forEachIndexed { cIdx, cell ->
         val colRef = columnLetter(cIdx) + rowNum
-        sb.append("""<c r="$colRef" t="inlineStr"><is><t xml:space="preserve">${escapeXml(cellVal)}</t></is></c>""")
+        if (cell.numericValue != null) {
+          sb.append("""<c r="$colRef" s="${cell.styleIdx}" t="n"><v>${cell.numericValue}</v></c>""")
+        } else {
+          sb.append("""<c r="$colRef" s="${cell.styleIdx}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(cell.text)}</t></is></c>""")
+        }
       }
       sb.append("</row>")
     }
-    sb.append("</sheetData></worksheet>")
+    sb.append("</sheetData>")
+    if (spec.merges.isNotEmpty()) {
+      sb.append("""<mergeCells count="${spec.merges.size}">""")
+      spec.merges.forEach { ref -> sb.append("""<mergeCell ref="$ref"/>""") }
+      sb.append("</mergeCells>")
+    }
+    val orient = if (spec.landscape) "landscape" else "portrait"
+    sb.append("""<pageSetup paperSize="9" orientation="$orient" fitToWidth="1" fitToHeight="0"/>""")
+    sb.append("</worksheet>")
     return sb.toString()
   }
 
@@ -539,40 +953,220 @@ object DocumentExporter {
   private fun exportAuditDocx(
     context: Context,
     aiResult: AiAnalysisResult?,
-    useCorrectedText: Boolean,
+    pages: List<ScannedPage> = emptyList(),
+    useCorrectedText: Boolean = true,
   ): File {
     val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
-    val bodyText =
-      if (useCorrectedText && data.correctedText.isNotBlank()) data.correctedText
-      else data.extractedText
+    val layout = resolveDocumentLayout(data, pages, useCorrectedText)
+    val isLandscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true)
+    val contentWidthDxa = if (isLandscape) 14570 else 9355
+    val fontFamily = layout.fontFamily
 
-    val paragraphs = buildString {
-      append(docxParagraph(data.documentType, bold = true, sizeHalfPt = 32))
-      append(docxParagraph("Trạng thái kiểm tra AI: ${data.auditReport.overallStatus}", bold = true, sizeHalfPt = 22))
-      append(docxParagraph("", bold = false, sizeHalfPt = 22))
-      bodyText.lines().forEach { line -> append(docxParagraph(line, bold = false, sizeHalfPt = 22)) }
-      if (data.tables.isNotEmpty()) {
-        data.tables.forEach { table ->
-          append(docxParagraph("", bold = false, sizeHalfPt = 20))
-          if (table.title.isNotBlank()) {
-            append(docxParagraph(table.title, bold = true, sizeHalfPt = 24))
-          }
-          append(docxTable(table.headers, table.rows))
+    val bodyXml = buildString {
+      append(renderLayoutBlocksToWordXml(layout.blocks, fontFamily, contentWidthDxa))
+
+      // Keep Pages 1..N 100% pure replica of original document; only append AI Audit on a clean
+      // separate appendix page if math checks or spelling/punctuation findings exist.
+      val hasAuditNotes =
+        data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty()
+      if (hasAuditNotes) {
+        append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+        append(docxParagraph("PHỤ LỤC: BÁO CÁO KIỂM TRA AI (${data.auditReport.overallStatus})", bold = true, sizeHalfPt = 26, align = "CENTER", fontFamily = fontFamily))
+        if (data.auditReport.summary.isNotBlank()) {
+          append(docxParagraph(data.auditReport.summary, bold = false, sizeHalfPt = 21, fontFamily = fontFamily))
         }
-      }
-      if (data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty()) {
-        append(docxParagraph("", bold = false, sizeHalfPt = 22))
-        append(docxParagraph("BÁO CÁO KIỂM TRA AI", bold = true, sizeHalfPt = 26))
-        data.auditReport.mathChecks.forEach { m ->
-          val tag = if (m.isCorrect) "[ĐÚNG]" else "[SAI]"
-          append(docxParagraph("$tag ${m.expression} = ${m.foundResult} (Chuẩn: ${m.expectedResult}) - ${m.explanation}", false, 20))
+        if (data.auditReport.mathChecks.isNotEmpty()) {
+          append(docxParagraph("1. Kiểm tra phép tính", bold = true, sizeHalfPt = 22, fontFamily = fontFamily, spaceBefore = 120))
+          append(
+            docxTable(
+              headers = listOf("Kết quả", "Biểu thức", "Trên giấy", "Đúng phải là", "Giải thích"),
+              rows = data.auditReport.mathChecks.map { m ->
+                listOf(if (m.isCorrect) "ĐÚNG" else "SAI", m.expression, m.foundResult, m.expectedResult, m.explanation)
+              },
+              columnWidthsPct = listOf(12, 26, 16, 16, 30),
+              columnAligns = listOf("CENTER", "LEFT", "RIGHT", "RIGHT", "LEFT"),
+              fontFamily = fontFamily,
+              tableWidthDxa = contentWidthDxa,
+            )
+          )
         }
-        data.auditReport.punctuationAndSpellingIssues.forEach { issue ->
-          append(docxParagraph("[${issue.severity}] ${issue.location}: '${issue.original}' -> '${issue.suggested}' (${issue.reason})", false, 20))
+        if (data.auditReport.punctuationAndSpellingIssues.isNotEmpty()) {
+          append(docxParagraph("2. Kiểm tra dấu câu & chính tả", bold = true, sizeHalfPt = 22, fontFamily = fontFamily, spaceBefore = 140))
+          append(
+            docxTable(
+              headers = listOf("Mức độ", "Vị trí", "Bản gốc", "Đề xuất sửa", "Lý do"),
+              rows = data.auditReport.punctuationAndSpellingIssues.map { i ->
+                listOf(i.severity, i.location, i.original, i.suggested, i.reason)
+              },
+              columnWidthsPct = listOf(12, 16, 24, 24, 24),
+              columnAligns = listOf("CENTER", "LEFT", "LEFT", "LEFT", "LEFT"),
+              fontFamily = fontFamily,
+              tableWidthDxa = contentWidthDxa,
+            )
+          )
         }
       }
     }
-    return writeDocx(context, "ScanAI", paragraphs)
+    return writeDocx(context, "ScanAI", bodyXml, landscape = isLandscape, fontFamily = fontFamily)
+  }
+
+  internal fun renderLayoutBlocksToWordXml(
+    blocks: List<DocumentBlock>,
+    fontFamily: String = "Times New Roman",
+    contentWidthDxa: Int = 9355,
+  ): String {
+    if (blocks.isEmpty()) {
+      return docxParagraph("Không có nội dung", bold = false, sizeHalfPt = 22, fontFamily = fontFamily)
+    }
+    return buildString {
+      blocks.forEach { block ->
+        val szHalf = (block.fontSizePt.coerceIn(8, 28)) * 2
+        when (block.type.uppercase()) {
+          "TITLE" -> {
+            if (block.text.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = block.text,
+                  bold = true,
+                  sizeHalfPt = max(26, szHalf),
+                  align = block.align.ifBlank { "CENTER" },
+                  italic = block.italic,
+                  underline = block.underline,
+                  fontFamily = fontFamily,
+                  spaceBefore = 120,
+                  spaceAfter = 120,
+                )
+              )
+            }
+          }
+          "HEADING" -> {
+            if (block.text.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = block.text,
+                  bold = true,
+                  sizeHalfPt = max(22, szHalf),
+                  align = block.align.ifBlank { "LEFT" },
+                  italic = block.italic,
+                  underline = block.underline,
+                  fontFamily = fontFamily,
+                  spaceBefore = 140,
+                  spaceAfter = 60,
+                )
+              )
+            }
+          }
+          "SUBHEADING" -> {
+            if (block.text.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = block.text,
+                  bold = block.bold || true,
+                  sizeHalfPt = max(20, szHalf),
+                  align = block.align.ifBlank { "LEFT" },
+                  italic = block.italic,
+                  underline = block.underline,
+                  fontFamily = fontFamily,
+                  spaceBefore = 80,
+                  spaceAfter = 40,
+                )
+              )
+            }
+          }
+          "TWO_COLUMN" -> {
+            append(
+              docxTwoColumn(
+                leftLines = block.leftLines,
+                rightLines = block.rightLines,
+                leftAlign = block.leftAlign,
+                rightAlign = block.rightAlign,
+                bold = block.bold,
+                italic = block.italic,
+                sizeHalfPt = szHalf,
+                fontFamily = fontFamily,
+                tableWidthDxa = contentWidthDxa,
+              )
+            )
+          }
+          "KEY_VALUE" -> {
+            append(
+              docxKeyValueParagraph(
+                label = block.label,
+                value = block.value,
+                valueBold = block.bold,
+                align = block.align,
+                sizeHalfPt = szHalf,
+                fontFamily = fontFamily,
+              )
+            )
+          }
+          "TABLE" -> {
+            if (block.tableTitle.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = block.tableTitle,
+                  bold = true,
+                  sizeHalfPt = 22,
+                  align = "LEFT",
+                  fontFamily = fontFamily,
+                  spaceBefore = 100,
+                  spaceAfter = 40,
+                )
+              )
+            }
+            append(
+              docxTable(
+                headers = block.headers,
+                rows = block.rows,
+                columnWidthsPct = block.columnWidthsPct,
+                columnAligns = block.columnAligns,
+                fontFamily = fontFamily,
+                tableWidthDxa = contentWidthDxa,
+              )
+            )
+          }
+          "BULLET" -> {
+            if (block.text.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = "• ${block.text}",
+                  bold = block.bold,
+                  sizeHalfPt = szHalf,
+                  align = block.align.ifBlank { "LEFT" },
+                  italic = block.italic,
+                  underline = block.underline,
+                  fontFamily = fontFamily,
+                  indentLeftDxa = 320,
+                  spaceAfter = 60,
+                )
+              )
+            }
+          }
+          "DIVIDER" -> {
+            append("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"94A3B8\"/></w:pBdr><w:spacing w:before=\"60\" w:after=\"80\"/></w:pPr></w:p>\n")
+          }
+          "PAGE_BREAK" -> {
+            append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+          }
+          else -> {
+            if (block.text.isNotBlank()) {
+              append(
+                docxParagraph(
+                  text = block.text,
+                  bold = block.bold,
+                  sizeHalfPt = szHalf,
+                  align = block.align.ifBlank { "LEFT" },
+                  italic = block.italic,
+                  underline = block.underline,
+                  fontFamily = fontFamily,
+                  spaceAfter = 80,
+                )
+              )
+            }
+          }
+        }
+      }
+    }
   }
 
   private fun exportContractDocx(context: Context, contract: ContractReviewResult?): File {
@@ -631,10 +1225,16 @@ object DocumentExporter {
     return writeDocx(context, "DichSongNgu", paragraphs)
   }
 
-  private fun writeDocx(context: Context, prefix: String, paragraphsXml: String): File {
+  private fun writeDocx(
+    context: Context,
+    prefix: String,
+    paragraphsXml: String,
+    landscape: Boolean = false,
+    fontFamily: String = "Times New Roman",
+  ): File {
     val outFile = File(exportDir(context), timestampName(prefix, "docx"))
     FileOutputStream(outFile).use { fos ->
-      writeDocxToStream(fos, paragraphsXml)
+      writeDocxToStream(fos, paragraphsXml, landscape = landscape, fontFamily = fontFamily)
     }
     return outFile
   }
@@ -642,12 +1242,16 @@ object DocumentExporter {
   /**
    * Builds a 100% standards-compliant Office Open XML (.docx) archive verified against
    * Microsoft Word Desktop (Word 2016 / 2019 / 2021 / Microsoft 365), Google Docs & WPS Office:
-   * - Includes [Content_Types].xml, _rels/.rels, word/_rels/document.xml.rels, word/document.xml,
-   *   word/styles.xml, word/settings.xml, word/fontTable.xml, docProps/core.xml, docProps/app.xml.
-   * - Zero leading whitespace before <?xml declaration on every part.
-   * - Clean A4 page margins & Times New Roman / Calibri Vietnamese Unicode font runs.
+   * - Preserves original orientation (Portrait/Landscape A4), font family (Arial/Times New Roman/Calibri),
+   *   two-column headers/signatures, alignments, bold/italic/underline, and proportional native tables.
    */
-  internal fun writeDocxToStream(out: java.io.OutputStream, bodyContentXml: String) {
+  internal fun writeDocxToStream(
+    out: java.io.OutputStream,
+    bodyContentXml: String,
+    landscape: Boolean = false,
+    fontFamily: String = "Times New Roman",
+  ) {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
       timeZone = java.util.TimeZone.getTimeZone("UTC")
     }.format(Date())
@@ -715,7 +1319,7 @@ object DocumentExporter {
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>
+        <w:rFonts w:ascii="$safeFont" w:hAnsi="$safeFont" w:cs="$safeFont"/>
         <w:sz w:val="22"/>
         <w:szCs w:val="22"/>
         <w:lang w:val="vi-VN"/>
@@ -723,7 +1327,7 @@ object DocumentExporter {
     </w:rPrDefault>
     <w:pPrDefault>
       <w:pPr>
-        <w:spacing w:after="100" w:line="276" w:lineRule="auto"/>
+        <w:spacing w:after="80" w:line="264" w:lineRule="auto"/>
       </w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
@@ -755,6 +1359,11 @@ object DocumentExporter {
     <w:family w:val="roman"/>
     <w:pitch w:val="variable"/>
   </w:font>
+  <w:font w:name="Arial">
+    <w:charset w:val="A3"/>
+    <w:family w:val="swiss"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
   <w:font w:name="Calibri">
     <w:charset w:val="A3"/>
     <w:family w:val="swiss"/>
@@ -763,57 +1372,204 @@ object DocumentExporter {
 </w:fonts>""",
       )
 
+      val sectPr =
+        if (landscape) {
+          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="1134" w:bottom="850" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
+        } else {
+          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1020" w:right="1134" w:bottom="1020" w:left="1417" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>"""
+        }
+
       val documentXml = buildString {
         append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
         append("\n")
         append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
         append("\n<w:body>\n")
         append(bodyContentXml)
-        append("\n<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1417\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>\n")
+        append("\n$sectPr\n")
         append("</w:body>\n</w:document>")
       }
       zip.putXml("word/document.xml", documentXml)
     }
   }
 
-  internal fun docxParagraph(text: String, bold: Boolean, sizeHalfPt: Int): String {
+  private fun wordAlignVal(align: String): String =
+    when (align.trim().uppercase()) {
+      "CENTER" -> "center"
+      "RIGHT" -> "right"
+      "JUSTIFY", "BOTH" -> "both"
+      else -> "left"
+    }
+
+  internal fun docxParagraph(
+    text: String,
+    bold: Boolean,
+    sizeHalfPt: Int,
+    align: String = "LEFT",
+    italic: Boolean = false,
+    underline: Boolean = false,
+    fontFamily: String = "Times New Roman",
+    spaceBefore: Int = 0,
+    spaceAfter: Int = 80,
+    indentLeftDxa: Int = 0,
+  ): String {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
+    val jcVal = wordAlignVal(align)
     val bTag = if (bold) "<w:b/><w:bCs/>" else ""
+    val iTag = if (italic) "<w:i/><w:iCs/>" else ""
+    val uTag = if (underline) "<w:u w:val=\"single\"/>" else ""
+    val indTag = if (indentLeftDxa > 0) "<w:ind w:left=\"$indentLeftDxa\"/>" else ""
     val clean = escapeXml(text)
-    return "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>$bTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r></w:p>\n"
+    return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r></w:p>\n"
   }
 
-  internal fun docxTable(headers: List<String>, rows: List<List<String>>): String {
+  private fun docxKeyValueParagraph(
+    label: String,
+    value: String,
+    valueBold: Boolean,
+    align: String,
+    sizeHalfPt: Int,
+    fontFamily: String,
+  ): String {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
+    val jcVal = wordAlignVal(align)
+    val valBTag = if (valueBold) "<w:b/><w:bCs/>" else ""
+    val lblClean = escapeXml(label.trimEnd() + if (value.isNotBlank()) " " else "")
+    val valClean = escapeXml(value)
+    return "<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"60\"/><w:jc w:val=\"$jcVal\"/></w:pPr>" +
+      "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/><w:b/><w:bCs/><w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$lblClean</w:t></w:r>" +
+      "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$valBTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$valClean</w:t></w:r></w:p>\n"
+  }
+
+  private fun docxTwoColumn(
+    leftLines: List<String>,
+    rightLines: List<String>,
+    leftAlign: String,
+    rightAlign: String,
+    bold: Boolean,
+    italic: Boolean,
+    sizeHalfPt: Int,
+    fontFamily: String,
+    tableWidthDxa: Int,
+  ): String {
+    val halfW = tableWidthDxa / 2
+    val rightW = tableWidthDxa - halfW
+    return buildString {
+      append("<w:tbl>")
+      append("<w:tblPr>")
+      append("<w:tblW w:w=\"$tableWidthDxa\" w:type=\"dxa\"/>")
+      append("<w:tblBorders>")
+      append("<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("</w:tblBorders>")
+      append("<w:tblCellMar><w:top w:w=\"20\" w:type=\"dxa\"/><w:left w:w=\"40\" w:type=\"dxa\"/><w:bottom w:w=\"20\" w:type=\"dxa\"/><w:right w:w=\"40\" w:type=\"dxa\"/></w:tblCellMar>")
+      append("</w:tblPr>")
+      append("<w:tblGrid><w:gridCol w:w=\"$halfW\"/><w:gridCol w:w=\"$rightW\"/></w:tblGrid>")
+      append("<w:tr><w:trPr><w:cantSplit/></w:trPr>")
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
+      if (leftLines.isEmpty()) {
+        append(docxParagraph("", false, sizeHalfPt, leftAlign, fontFamily = fontFamily, spaceAfter = 20))
+      } else {
+        leftLines.forEachIndexed { i, l ->
+          append(docxParagraph(l, bold = bold || i == 0 && l.all { !it.isLowerCase() }, sizeHalfPt = sizeHalfPt, align = leftAlign, italic = italic, fontFamily = fontFamily, spaceAfter = 30))
+        }
+      }
+      append("</w:tc>")
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$rightW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
+      if (rightLines.isEmpty()) {
+        append(docxParagraph("", false, sizeHalfPt, rightAlign, fontFamily = fontFamily, spaceAfter = 20))
+      } else {
+        rightLines.forEachIndexed { i, r ->
+          append(docxParagraph(r, bold = bold || i == 0 && r.all { !it.isLowerCase() }, sizeHalfPt = sizeHalfPt, align = rightAlign, italic = italic, fontFamily = fontFamily, spaceAfter = 30))
+        }
+      }
+      append("</w:tc></w:tr></w:tbl>\n")
+    }
+  }
+
+  private fun computeProportionalColumnWidths(colCount: Int, widthsPct: List<Int>, totalWidth: Int): List<Int> {
+    if (colCount <= 0) return emptyList()
+    val validPct = widthsPct.size == colCount && widthsPct.all { it > 0 }
+    if (!validPct) {
+      val each = totalWidth / colCount
+      return List(colCount) { i -> if (i == colCount - 1) totalWidth - each * (colCount - 1) else each }
+    }
+    val sum = widthsPct.sum().coerceAtLeast(1)
+    val out = MutableList(colCount) { i -> max(totalWidth / 15, (totalWidth.toLong() * widthsPct[i] / sum).toInt()) }
+    val diff = totalWidth - out.sum()
+    out[out.lastIndex] = (out.last() + diff).coerceAtLeast(totalWidth / 15)
+    return out
+  }
+
+  internal fun docxTable(
+    headers: List<String>,
+    rows: List<List<String>>,
+    columnWidthsPct: List<Int> = emptyList(),
+    columnAligns: List<String> = emptyList(),
+    fontFamily: String = "Times New Roman",
+    tableWidthDxa: Int = 9355,
+  ): String {
     val allRows = buildList {
       if (headers.isNotEmpty()) add(headers to true)
       rows.forEach { add(it to false) }
     }
     if (allRows.isEmpty()) return ""
     val colCount = allRows.maxOf { it.first.size }.coerceAtLeast(1)
-    val colWidthDxa = (9355 / colCount).coerceAtLeast(800)
+    val colWidths = computeProportionalColumnWidths(colCount, columnWidthsPct, tableWidthDxa)
 
     return buildString {
       append("<w:tbl>")
       append("<w:tblPr>")
-      append("<w:tblW w:w=\"9355\" w:type=\"dxa\"/>")
+      append("<w:tblW w:w=\"$tableWidthDxa\" w:type=\"dxa\"/>")
       append("<w:tblBorders>")
-      append("<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
-      append("<w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
-      append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
-      append("<w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"333333\"/>")
-      append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"666666\"/>")
-      append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"666666\"/>")
+      append("<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
+      append("<w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
+      append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
+      append("<w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
+      append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"94A3B8\"/>")
+      append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"94A3B8\"/>")
       append("</w:tblBorders>")
+      append("<w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid>")
-      repeat(colCount) { append("<w:gridCol w:w=\"$colWidthDxa\"/>") }
+      colWidths.forEach { w -> append("<w:gridCol w:w=\"$w\"/>") }
       append("</w:tblGrid>")
       allRows.forEach { (cells, isHeader) ->
-        append("<w:tr>")
+        val firstCell = cells.firstOrNull().orEmpty()
+        val isSummaryRow =
+          !isHeader && (firstCell.contains("Tổng", ignoreCase = true) || firstCell.contains("Cộng", ignoreCase = true))
+        val trPr = if (isHeader) "<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>" else "<w:trPr><w:cantSplit/></w:trPr>"
+        append("<w:tr>$trPr")
         for (c in 0 until colCount) {
           val cellText = cells.getOrNull(c).orEmpty()
-          val shd = if (isHeader) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EFEFEF\"/>" else ""
-          append("<w:tc><w:tcPr><w:tcW w:w=\"$colWidthDxa\" w:type=\"dxa\"/>$shd</w:tcPr>")
-          append(docxParagraph(cellText, bold = isHeader, sizeHalfPt = 20))
+          val w = colWidths[c]
+          val shd =
+            when {
+              isHeader -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>"
+              isSummaryRow -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/>"
+              else -> ""
+            }
+          val align =
+            when {
+              isHeader -> "CENTER"
+              c < columnAligns.size && columnAligns[c].isNotBlank() -> columnAligns[c]
+              looksRightAlignedValue(cellText) -> "RIGHT"
+              else -> "LEFT"
+            }
+          append("<w:tc><w:tcPr><w:tcW w:w=\"$w\" w:type=\"dxa\"/>$shd<w:vAlign w:val=\"center\"/></w:tcPr>")
+          append(
+            docxParagraph(
+              text = cellText,
+              bold = isHeader || isSummaryRow,
+              sizeHalfPt = 20,
+              align = align,
+              fontFamily = fontFamily,
+              spaceAfter = 20,
+            )
+          )
           append("</w:tc>")
         }
         append("</w:tr>")
@@ -829,18 +1585,110 @@ object DocumentExporter {
     useCorrectedText: Boolean,
   ): File {
     val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
-    val slides =
-      if (data.slides.isNotEmpty()) {
-        data.slides
-      } else {
-        val text = if (useCorrectedText && data.correctedText.isNotBlank()) data.correctedText else data.extractedText
-        val lines = text.lines().filter { it.isNotBlank() }
-        val chunks = lines.chunked(6).ifEmpty { listOf(listOf("Nội dung scan")) }
-        chunks.mapIndexed { idx, chunk ->
-          SlideData(title = "${data.documentType} (${idx + 1}/${chunks.size})", bullets = chunk)
+    val layout = resolveDocumentLayout(data, emptyList(), useCorrectedText)
+    val slides = buildStructuredSlidesFromLayout(data, layout)
+    return writePptx(context, "ScanAI", slides, fontFamily = layout.fontFamily)
+  }
+
+  internal fun buildStructuredSlidesFromLayout(
+    data: AiAnalysisResult,
+    layout: DocumentLayout,
+  ): List<SlideData> {
+    if (layout.blocks.isEmpty()) {
+      return data.slides.ifEmpty {
+        listOf(SlideData(title = data.documentType, bullets = listOf("Không có nội dung")))
+      }
+    }
+    val out = ArrayList<SlideData>()
+    var docTitle = data.documentType
+    var currentTitle = data.documentType
+    var currentSubtitle = ""
+    val pendingBullets = ArrayList<String>()
+
+    fun flushBullets() {
+      if (pendingBullets.isEmpty()) return
+      val chunks = pendingBullets.chunked(7)
+      chunks.forEachIndexed { idx, chunk ->
+        val t = if (chunks.size > 1) "$currentTitle (${idx + 1}/${chunks.size})" else currentTitle
+        out.add(SlideData(title = t, subtitle = currentSubtitle, bullets = chunk))
+      }
+      pendingBullets.clear()
+      currentSubtitle = ""
+    }
+
+    layout.blocks.forEach { block ->
+      when (block.type.uppercase()) {
+        "TITLE" -> {
+          flushBullets()
+          if (block.text.isNotBlank()) {
+            docTitle = block.text
+            currentTitle = block.text
+          }
+        }
+        "HEADING" -> {
+          flushBullets()
+          if (block.text.isNotBlank()) {
+            currentTitle = block.text
+          }
+        }
+        "SUBHEADING" -> {
+          if (block.text.isNotBlank()) {
+            if (pendingBullets.isEmpty()) currentSubtitle = block.text
+            else pendingBullets.add(block.text)
+          }
+        }
+        "TWO_COLUMN" -> {
+          flushBullets()
+          if (block.leftLines.isNotEmpty() || block.rightLines.isNotEmpty()) {
+            out.add(
+              SlideData(
+                title = currentTitle,
+                subtitle = docTitle.takeIf { it != currentTitle }.orEmpty(),
+                leftColumn = block.leftLines,
+                rightColumn = block.rightLines,
+              )
+            )
+          }
+        }
+        "KEY_VALUE" -> {
+          val line = "${block.label} ${block.value}".trim()
+          if (line.isNotBlank()) pendingBullets.add(line)
+        }
+        "TABLE" -> {
+          flushBullets()
+          val tblTitle = block.tableTitle.ifBlank { currentTitle }
+          val maxRowsPerSlide = 8
+          if (block.rows.isEmpty() && block.headers.isNotEmpty()) {
+            out.add(
+              SlideData(
+                title = tblTitle,
+                table = TableData(tblTitle, block.headers, emptyList(), block.columnWidthsPct, block.columnAligns),
+              )
+            )
+          } else {
+            val rowChunks = block.rows.chunked(maxRowsPerSlide)
+            rowChunks.forEachIndexed { idx, rChunk ->
+              val t = if (rowChunks.size > 1) "$tblTitle (${idx + 1}/${rowChunks.size})" else tblTitle
+              out.add(
+                SlideData(
+                  title = t,
+                  subtitle = docTitle.takeIf { it != tblTitle }.orEmpty(),
+                  table = TableData(tblTitle, block.headers, rChunk, block.columnWidthsPct, block.columnAligns),
+                )
+              )
+            }
+          }
+        }
+        "BULLET", "PARAGRAPH" -> {
+          if (block.text.isNotBlank()) pendingBullets.add(block.text)
+        }
+        "PAGE_BREAK" -> {
+          flushBullets()
         }
       }
-    return writePptx(context, "ScanAI", slides)
+    }
+    flushBullets()
+    return out.ifEmpty { data.slides.ifEmpty { listOf(SlideData(title = docTitle, bullets = listOf("Không có nội dung"))) } }
   }
 
   private fun exportContractPptx(context: Context, contract: ContractReviewResult?): File {
@@ -907,162 +1755,256 @@ object DocumentExporter {
     return writePptx(context, "DichSongNgu", slides)
   }
 
-  private fun writePptx(context: Context, prefix: String, slides: List<SlideData>): File {
+  private fun writePptx(
+    context: Context,
+    prefix: String,
+    slides: List<SlideData>,
+    fontFamily: String = "Arial",
+  ): File {
     val outFile = File(exportDir(context), timestampName(prefix, "pptx"))
-    FileOutputStream(outFile).use { fos -> writePptxToStream(fos, slides) }
+    FileOutputStream(outFile).use { fos -> writePptxToStream(fos, slides, fontFamily = fontFamily) }
     return outFile
   }
 
-  internal fun writePptxToStream(out: java.io.OutputStream, slides: List<SlideData>) {
+  /**
+   * Builds a modern 16:9 widescreen Office Open XML (.pptx) presentation with:
+   * - Clean executive header bar, typography matching the original document font, and slide numbers.
+   * - Native editable PowerPoint tables (<p:graphicFrame><a:tbl>) when slides include tables!
+   * - Clean side-by-side two-column layout cards when slides include TWO_COLUMN data!
+   */
+  internal fun writePptxToStream(
+    out: java.io.OutputStream,
+    slides: List<SlideData>,
+    fontFamily: String = "Arial",
+  ) {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val effectiveSlides = slides.ifEmpty { listOf(SlideData(title = "Scan AI", bullets = listOf("Không có nội dung"))) }
+    val slideW = 12192000 // Widescreen 16:9 (13.333 in)
+    val slideH = 6858000  // 7.5 in
 
     ZipOutputStream(out).use { zip ->
       val slideOverrides =
         effectiveSlides.indices.joinToString("\n") { idx ->
-          """<Override PartName="/ppt/slides/slide${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"""
+          """  <Override PartName="/ppt/slides/slide${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"""
         }
       zip.putXml(
         "[Content_Types].xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-          <Default Extension="xml" ContentType="application/xml"/>
-          <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
-          <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
-          <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
-          $slideOverrides
-        </Types>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+$slideOverrides
+</Types>""",
       )
       zip.putXml(
         "_rels/.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>""",
       )
 
       val slideRels =
         effectiveSlides.indices.joinToString("\n") { idx ->
-          """<Relationship Id="rId${idx + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${idx + 1}.xml"/>"""
+          """  <Relationship Id="rId${idx + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${idx + 1}.xml"/>"""
         }
       zip.putXml(
         "ppt/_rels/presentation.xml.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
-          $slideRels
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+$slideRels
+</Relationships>""",
       )
 
       val sldIdLst =
         effectiveSlides.indices.joinToString("\n") { idx ->
-          """<p:sldId id="${256 + idx}" r:id="rId${idx + 2}"/>"""
+          """    <p:sldId id="${256 + idx}" r:id="rId${idx + 2}"/>"""
         }
       zip.putXml(
         "ppt/presentation.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-                        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-          <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
-          <p:sldIdLst>$sldIdLst</p:sldIdLst>
-          <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
-          <p:notesSz cx="6858000" cy="9144000"/>
-        </p:presentation>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+  <p:sldIdLst>
+$sldIdLst
+  </p:sldIdLst>
+  <p:sldSz cx="$slideW" cy="$slideH"/>
+  <p:notesSz cx="6858000" cy="9144000"/>
+</p:presentation>""",
       )
 
       zip.putXml(
         "ppt/slideMasters/_rels/slideMaster1.xml.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>""",
       )
       zip.putXml(
         "ppt/slideMasters/slideMaster1.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-                     xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-                     xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-          <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
-          <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
-          <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
-        </p:sldMaster>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+</p:sldMaster>""",
       )
       zip.putXml(
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
-        </Relationships>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>""",
       )
       zip.putXml(
         "ppt/slideLayouts/slideLayout1.xml",
-        """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-                     xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-                     xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
-          <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
-        </p:sldLayout>
-        """.trimIndent(),
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+</p:sldLayout>""",
       )
 
       effectiveSlides.forEachIndexed { idx, slide ->
         zip.putXml(
           "ppt/slides/_rels/slide${idx + 1}.xml.rels",
-          """
-          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-          <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-          </Relationships>
-          """.trimIndent(),
+          """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>""",
         )
-        val bulletParas =
-          slide.bullets.joinToString("\n") { b ->
-            """<a:p><a:r><a:rPr lang="vi-VN" sz="1800"/><a:t>• ${escapeXml(b)}</a:t></a:r></a:p>"""
+
+        val bodyElementXml = buildString {
+          if (slide.table != null) {
+            append(buildPptxTableGraphicFrame(slide.table, safeFont, shapeId = 5))
+          } else if (slide.leftColumn.isNotEmpty() || slide.rightColumn.isNotEmpty()) {
+            val leftParas =
+              slide.leftColumn.joinToString("") { line ->
+                """<a:p><a:pPr algn="l"/><a:r><a:rPr lang="vi-VN" sz="1600"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>${escapeXml(line)}</a:t></a:r></a:p>"""
+              }.ifEmpty { """<a:p><a:endParaRPr lang="vi-VN"/></a:p>""" }
+            val rightParas =
+              slide.rightColumn.joinToString("") { line ->
+                """<a:p><a:pPr algn="l"/><a:r><a:rPr lang="vi-VN" sz="1600"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>${escapeXml(line)}</a:t></a:r></a:p>"""
+              }.ifEmpty { """<a:p><a:endParaRPr lang="vi-VN"/></a:p>""" }
+            // Left card
+            append("""<p:sp><p:nvSpPr><p:cNvPr id="5" name="LeftCol"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>""")
+            append("""<p:spPr><a:xfrm><a:off x="457200" y="1371600"/><a:ext cx="5486400" cy="4800000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></p:spPr>""")
+            append("""<p:txBody><a:bodyPr wrap="square" lIns="152400" tIns="152400" rIns="152400" bIns="152400"/><a:lstStyle/>$leftParas</p:txBody></p:sp>""")
+            // Right card
+            append("""<p:sp><p:nvSpPr><p:cNvPr id="6" name="RightCol"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>""")
+            append("""<p:spPr><a:xfrm><a:off x="6248400" y="1371600"/><a:ext cx="5486400" cy="4800000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></p:spPr>""")
+            append("""<p:txBody><a:bodyPr wrap="square" lIns="152400" tIns="152400" rIns="152400" bIns="152400"/><a:lstStyle/>$rightParas</p:txBody></p:sp>""")
+          } else {
+            val bulletParas =
+              slide.bullets.joinToString("") { b ->
+                """<a:p><a:pPr marL="228600" indent="-228600"><a:spcAft><a:spcPts val="800"/></a:spcAft></a:pPr><a:r><a:rPr lang="vi-VN" sz="1700"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>• ${escapeXml(b)}</a:t></a:r></a:p>"""
+              }.ifEmpty { """<a:p><a:endParaRPr lang="vi-VN"/></a:p>""" }
+            append("""<p:sp><p:nvSpPr><p:cNvPr id="5" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>""")
+            append("""<p:spPr><a:xfrm><a:off x="457200" y="1371600"/><a:ext cx="11277600" cy="4937760"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>""")
+            append("""<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>$bulletParas</p:txBody></p:sp>""")
           }
+        }
+
+        val subtitlePara =
+          if (slide.subtitle.isNotBlank()) {
+            """<a:p><a:r><a:rPr lang="vi-VN" sz="1300" i="1"><a:solidFill><a:srgbClr val="64748B"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>${escapeXml(slide.subtitle)}</a:t></a:r></a:p>"""
+          } else {
+            ""
+          }
+
         zip.putXml(
           "ppt/slides/slide${idx + 1}.xml",
-          """
-          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-          <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-                 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-                 xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-            <p:cSld>
-              <p:spTree>
-                <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
-                <p:grpSpPr/>
-                <p:sp>
-                  <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-                  <p:spPr><a:xfrm><a:off x="457200" y="365760"/><a:ext cx="8229600" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-                  <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="vi-VN" sz="3000" b="1"/><a:t>${escapeXml(slide.title)}</a:t></a:r></a:p></p:txBody>
-                </p:sp>
-                <p:sp>
-                  <p:nvSpPr><p:cNvPr id="3" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-                  <p:spPr><a:xfrm><a:off x="457200" y="1463040"/><a:ext cx="8229600" cy="4937760"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-                  <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>$bulletParas</p:txBody>
-                </p:sp>
-              </p:spTree>
-            </p:cSld>
-          </p:sld>
-          """.trimIndent(),
+          """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="TopAccent"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$slideW" cy="114300"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="1E3A8A"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="228600"/><a:ext cx="11277600" cy="960000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/><a:p><a:r><a:rPr lang="vi-VN" sz="2400" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>${escapeXml(slide.title)}</a:t></a:r></a:p>$subtitlePara</p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Rule"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="1219200"/><a:ext cx="11277600" cy="19050"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr>
+      </p:sp>
+      $bodyElementXml
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="9" name="Footer"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="9600000" y="6400000"/><a:ext cx="2134800" cy="300000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="r"/><a:r><a:rPr lang="vi-VN" sz="1000"><a:solidFill><a:srgbClr val="94A3B8"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>ScanAI Pro • ${idx + 1}/${effectiveSlides.size}</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>""",
         )
       }
+    }
+  }
+
+  private fun buildPptxTableGraphicFrame(table: TableData, safeFont: String, shapeId: Int): String {
+    val allRows = buildList {
+      if (table.headers.isNotEmpty()) add(table.headers to true)
+      table.rows.forEach { add(it to false) }
+    }
+    if (allRows.isEmpty()) return ""
+    val colCount = allRows.maxOf { it.first.size }.coerceAtLeast(1)
+    val tableW = 11277600 // 12.33 in wide inside 16:9 slide
+    val colWidths = computeProportionalColumnWidths(colCount, table.columnWidthsPct, tableW)
+    val rowH = (4800000 / allRows.size.coerceAtLeast(1)).coerceIn(360000, 620000)
+    val totalH = rowH * allRows.size
+
+    return buildString {
+      append("<p:graphicFrame>")
+      append("""<p:nvGraphicFramePr><p:cNvPr id="$shapeId" name="Table"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>""")
+      append("""<p:xfrm><a:off x="457200" y="1371600"/><a:ext cx="$tableW" cy="$totalH"/></p:xfrm>""")
+      append("""<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl>""")
+      append("""<a:tblPr firstRow="1" bandRow="1"/>""")
+      append("<a:tblGrid>")
+      colWidths.forEach { w -> append("""<a:gridCol w="$w"/>""") }
+      append("</a:tblGrid>")
+      allRows.forEachIndexed { rIdx, (cells, isHeader) ->
+        append("""<a:tr h="$rowH">""")
+        for (c in 0 until colCount) {
+          val txt = cells.getOrNull(c).orEmpty()
+          val fillHex =
+            when {
+              isHeader -> "1E3A8A"
+              rIdx % 2 == 0 -> "F8FAFC"
+              else -> "FFFFFF"
+            }
+          val textHex = if (isHeader) "FFFFFF" else "0F172A"
+          val boldAttr = if (isHeader) """ b="1"""" else ""
+          val fontSz = if (colCount >= 6) 1100 else 1300
+          val algn =
+            when {
+              isHeader -> "ctr"
+              c < table.columnAligns.size && table.columnAligns[c].equals("CENTER", true) -> "ctr"
+              c < table.columnAligns.size && table.columnAligns[c].equals("RIGHT", true) -> "r"
+              looksRightAlignedValue(txt) -> "r"
+              else -> "l"
+            }
+          append("<a:tc>")
+          append("""<a:txBody><a:bodyPr wrap="square" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="$algn"/><a:r><a:rPr lang="vi-VN" sz="$fontSz"$boldAttr><a:solidFill><a:srgbClr val="$textHex"/></a:solidFill><a:latin typeface="$safeFont"/></a:rPr><a:t>${escapeXml(txt)}</a:t></a:r></a:p></a:txBody>""")
+          append("""<a:tcPr marL="72000" marR="72000" marT="45720" marB="45720" anchor="ctr">""")
+          append("""<a:lnL w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnL>""")
+          append("""<a:lnR w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnR>""")
+          append("""<a:lnT w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnT>""")
+          append("""<a:lnB w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnB>""")
+          append("""<a:solidFill><a:srgbClr val="$fillHex"/></a:solidFill>""")
+          append("</a:tcPr></a:tc>")
+        }
+        append("</a:tr>")
+      }
+      append("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
     }
   }
 

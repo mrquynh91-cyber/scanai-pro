@@ -477,14 +477,28 @@ object ScanAiApiClient {
     withContext(Dispatchers.IO) {
       val systemPrompt =
         """
-        Bạn là chuyên gia AI OCR & Kiểm toán tài liệu (Scan AI).
+        Bạn là chuyên gia AI OCR, Tái tạo Bố cục Office (Word/Excel/PowerPoint) & Kiểm toán tài liệu (Scan AI).
         Hãy đọc toàn bộ tài liệu (ảnh scan hoặc văn bản PDF/Word) và CHỈ trả về 1 JSON object hợp lệ đúng cấu trúc sau:
         {
-          "documentType": "Loại tài liệu (vd: Phiếu gửi hàng EMS, Hóa đơn, Hợp đồng...)",
-          "extractedText": "Toàn bộ văn bản gốc đọc được",
+          "documentType": "Loại tài liệu (vd: Phiếu gửi hàng EMS, Hóa đơn, Phiếu bảo hành, Hợp đồng, Thông báo...)",
+          "extractedText": "Toàn bộ văn bản gốc đọc được theo đúng thứ tự từ trên xuống dưới",
           "correctedText": "Văn bản đã chuẩn hóa sạch lỗi dấu câu/chính tả (không bịa thêm thông tin)",
-          "tables": [{"title": "Tên bảng", "headers": ["Cột 1", "Cột 2"], "rows": [["gt1", "gt2"]]}],
-          "slides": [{"title": "Tiêu đề slide", "bullets": ["Ý 1", "Ý 2"], "notes": "Ghi chú"}],
+          "layout": {
+            "orientation": "PORTRAIT hoặc LANDSCAPE (khớp hướng giấy gốc: phiếu ngang/bảng rộng chọn LANDSCAPE, văn bản A4 dọc chọn PORTRAIT)",
+            "fontFamily": "Arial (cho hóa đơn/phiếu bảng/EMS) hoặc Times New Roman (cho công văn/hợp đồng/thông báo hành chính)",
+            "blocks": [
+              {"type": "TWO_COLUMN", "leftLines": ["CƠ QUAN BAN HÀNH / BÊN TRÁI"], "rightLines": ["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "Độc lập - Tự do - Hạnh phúc"], "leftAlign": "CENTER", "rightAlign": "CENTER", "bold": true, "fontSizePt": 11},
+              {"type": "TITLE", "text": "TIÊU ĐỀ CHÍNH CỦA VĂN BẢN", "align": "CENTER", "bold": true, "fontSizePt": 15},
+              {"type": "KEY_VALUE", "label": "Tổng tiền hàng:", "value": "21,100,000 VNĐ", "bold": true, "align": "LEFT", "fontSizePt": 11},
+              {"type": "HEADING", "text": "1. Tên mục hoặc tiêu đề bảng", "align": "LEFT", "bold": true, "fontSizePt": 12},
+              {"type": "TABLE", "tableTitle": "", "headers": ["Cột 1", "Cột 2", "Số tiền"], "rows": [["gt1", "gt2", "1,000,000"]], "columnWidthsPct": [15, 60, 25], "columnAligns": ["CENTER", "LEFT", "RIGHT"]},
+              {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên căn lề, đậm/nghiêng/gạch chân như bản gốc", "align": "JUSTIFY", "bold": false, "italic": false, "underline": false, "fontSizePt": 11},
+              {"type": "BULLET", "text": "Ý gạch đầu dòng", "align": "LEFT", "bold": false, "fontSizePt": 11},
+              {"type": "PAGE_BREAK"}
+            ]
+          },
+          "tables": [{"title": "Tên bảng", "headers": ["Cột 1", "Cột 2"], "rows": [["gt1", "gt2"]], "columnWidthsPct": [40, 60], "columnAligns": ["LEFT", "RIGHT"]}],
+          "slides": [{"title": "Tiêu đề slide", "subtitle": "Phụ đề ngắn", "bullets": ["Ý 1", "Ý 2"], "notes": "Ghi chú"}],
           "auditReport": {
             "overallStatus": "PASS | WARNING | ERROR",
             "summary": "Tóm tắt kết quả kiểm toán bằng tiếng Việt",
@@ -496,7 +510,12 @@ object ScanAiApiClient {
             ]
           }
         }
-        LƯU Ý QUAN TRỌNG: Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
+        QUY TẮC BẮT BUỘC GIỮ NGUYÊN ĐỊNH DẠNG GỐC (layout.blocks):
+        1. Phải tái tạo ĐẦY ĐỦ 100% nội dung tài liệu vào mảng `layout.blocks` theo ĐÚNG THỨ TỰ từ trên xuống dưới (KHÔNG bỏ sót dòng nào, KHÔNG lặp lại bảng ở cuối).
+        2. Dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ, Thông tin người gửi/người nhận, Thông tin bên A/bên B, và phần Ký tên 2 bên cuối trang.
+        3. Dùng `TABLE` tại ĐÚNG VỊ TRÍ bảng xuất hiện trên giấy; giữ đủ số cột, tỷ lệ `columnWidthsPct` (tổng ~100), và `columnAligns` (số/tiền tệ dùng `RIGHT`, STT dùng `CENTER`, văn bản dùng `LEFT`).
+        4. Giữ đúng căn lề (`CENTER` cho tiêu đề/ngày tháng giữa, `RIGHT` cho ngày tháng góc phải hoặc tổng tiền căn phải, `JUSTIFY` cho đoạn văn dài), giữ đúng `bold`, `italic`, `underline`, `fontSizePt`. Nếu có nhiều trang ảnh, chèn `{"type": "PAGE_BREAK"}` giữa các trang.
+        5. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
         """.trimIndent()
 
       val contents = buildJsonArray {
@@ -507,12 +526,20 @@ object ScanAiApiClient {
             buildDocumentParts(
               imagePaths,
               documentText,
-              "Hãy scan toàn bộ nội dung tài liệu, chuẩn hóa văn bản, trích xuất bảng/slide và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
+              "Hãy scan toàn bộ nội dung tài liệu, tái tạo chính xác 100% bố cục gốc vào layout.blocks (để xuất Word, Excel, PowerPoint giữ nguyên định dạng bảng, 2 cột, căn lề, đậm/nghiêng như bản gốc) và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
             ),
           )
         }
       }
-      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.1)
+      val (text, _) =
+        callGeminiWithFallback(
+          endpoint,
+          systemPrompt,
+          contents,
+          expectJson = true,
+          temperature = 0.1,
+          maxOutputTokens = 8192,
+        )
       json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
     }
 

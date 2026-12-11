@@ -1,6 +1,10 @@
 package com.scanai.app.export
 
+import com.scanai.app.data.model.AiAnalysisResult
+import com.scanai.app.data.model.DocumentBlock
+import com.scanai.app.data.model.DocumentLayout
 import com.scanai.app.data.model.SlideData
+import com.scanai.app.data.model.TableData
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.ZipInputStream
@@ -153,5 +157,85 @@ class DocumentExporterOoxmlTest {
   fun escapeXmlStripsIllegalControlCharsAndEscapesEntities() {
     val cleaned = DocumentExporter.escapeXml("A & B <C> \"D\" 'E'\u0000\u0007\u000B\u000C\u001F\r\nTiếng Việt")
     assertEquals("A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;\nTiếng Việt", cleaned)
+  }
+
+  @Test
+  fun layoutPreservingWordExcelAndPowerPointGenerateStrictOoxmlWithTablesAndTwoColumns() {
+    val layout =
+      DocumentLayout(
+        orientation = "LANDSCAPE",
+        fontFamily = "Arial",
+        blocks =
+          listOf(
+            DocumentBlock(
+              type = "TWO_COLUMN",
+              leftLines = listOf("VI TÍNH KHANG BÌNH", "212 Cộng Hòa, Tân Bình"),
+              rightLines = listOf("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "Độc lập - Tự do - Hạnh phúc"),
+              leftAlign = "LEFT",
+              rightAlign = "CENTER",
+              bold = true,
+              fontSizePt = 11,
+            ),
+            DocumentBlock(
+              type = "TITLE",
+              text = "HÓA ĐƠN BÁN HÀNG & PHIẾU BẢO HÀNH",
+              align = "CENTER",
+              bold = true,
+              fontSizePt = 16,
+            ),
+            DocumentBlock(
+              type = "TABLE",
+              tableTitle = "Danh sách hàng hóa",
+              headers = listOf("STT", "Mã Hàng", "Tên hàng", "SL", "Thành tiền"),
+              rows =
+                listOf(
+                  listOf("1", "100926-CCDKM", "Chuột có dây KM-42", "1", "150000"),
+                  listOf("2", "231026-LS019", "Laptop Dell Precision 7560", "1", "20950000"),
+                  listOf("Tổng cộng", "", "", "2", "21,100,000 VNĐ"),
+                ),
+              columnWidthsPct = listOf(8, 22, 42, 8, 20),
+              columnAligns = listOf("CENTER", "LEFT", "LEFT", "CENTER", "RIGHT"),
+            ),
+            DocumentBlock(
+              type = "KEY_VALUE",
+              label = "Tổng tiền hàng:",
+              value = "21,100,000 VNĐ",
+              bold = true,
+              align = "RIGHT",
+            ),
+            DocumentBlock(type = "BULLET", text = "Xin Quý khách giữ phiếu để được bảo hành."),
+          ),
+      )
+
+    // 1. Word (.docx) in Landscape Arial with borderless 2-column header & proportional table
+    val wordBody = DocumentExporter.renderLayoutBlocksToWordXml(layout.blocks, layout.fontFamily, contentWidthDxa = 14570)
+    val docxOut = ByteArrayOutputStream()
+    DocumentExporter.writeDocxToStream(docxOut, wordBody, landscape = true, fontFamily = layout.fontFamily)
+    validateOoxmlArchive(
+      docxOut.toByteArray(),
+      requiredEntries = listOf("[Content_Types].xml", "word/document.xml", "word/styles.xml", "word/fontTable.xml"),
+    )
+
+    // 2. Excel (.xlsx) preserving full layout (merges, cols, styles, numeric cells, landscape setup)
+    val xlsxOut = ByteArrayOutputStream()
+    DocumentExporter.writeLayoutXlsxToStream(xlsxOut, layout)
+    validateOoxmlArchive(
+      xlsxOut.toByteArray(),
+      requiredEntries = listOf("[Content_Types].xml", "xl/workbook.xml", "xl/styles.xml", "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"),
+    )
+
+    // 3. PowerPoint (.pptx) 16:9 widescreen with native <a:tbl> table slide & 2-column card slide
+    val aiData = AiAnalysisResult(documentType = "Hóa đơn bán hàng", layout = layout)
+    val slides = DocumentExporter.buildStructuredSlidesFromLayout(aiData, layout)
+    assertTrue("Expected at least 3 slides (2-col, table, bullets), got ${slides.size}", slides.size >= 3)
+    assertTrue("Expected native table slide", slides.any { it.table != null })
+    assertTrue("Expected 2-column slide", slides.any { it.leftColumn.isNotEmpty() && it.rightColumn.isNotEmpty() })
+
+    val pptxOut = ByteArrayOutputStream()
+    DocumentExporter.writePptxToStream(pptxOut, slides, fontFamily = layout.fontFamily)
+    validateOoxmlArchive(
+      pptxOut.toByteArray(),
+      requiredEntries = listOf("[Content_Types].xml", "ppt/presentation.xml", "ppt/slides/slide1.xml", "ppt/slides/slide2.xml", "ppt/slides/slide3.xml"),
+    )
   }
 }
