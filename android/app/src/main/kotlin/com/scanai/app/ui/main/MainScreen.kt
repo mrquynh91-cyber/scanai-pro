@@ -529,6 +529,13 @@ private fun ScanTabContent(
       var showCornerDialog by remember { mutableStateOf(false) }
       var showStraightenDialog by remember { mutableStateOf(false) }
 
+      val otherDupIdx =
+        uiState.pages.indices.firstOrNull { idx ->
+          idx != uiState.selectedPageIndex &&
+            uiState.pages[idx].duplicateOfPageNumber != null &&
+            !uiState.pages[idx].duplicateWarningDismissed
+        }
+
       PagePreviewCard(
         imagePath = if (showOriginalPreview) currentPage.originalPath else currentPage.processedPath,
         showingOriginal = showOriginalPreview,
@@ -537,12 +544,19 @@ private fun ScanTabContent(
         totalPages = uiState.pages.size,
         isProcessing = uiState.isProcessingImage,
         isExporting = uiState.isExporting,
+        duplicateOfPageNumber =
+          if (currentPage.duplicateWarningDismissed) null else currentPage.duplicateOfPageNumber,
+        duplicateSimilarity = currentPage.duplicateSimilarity,
+        otherDuplicatePageIndex = otherDupIdx,
+        otherDuplicateOfPageNumber = otherDupIdx?.let { uiState.pages[it].duplicateOfPageNumber },
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
         onAddMorePages = onMlKitScanClick,
         onQuickSavePdf = { viewModel.exportDocument(ExportFormat.PDF) },
         onPrev = { viewModel.selectPage(uiState.selectedPageIndex - 1) },
         onNext = { viewModel.selectPage(uiState.selectedPageIndex + 1) },
         onDelete = { viewModel.removeCurrentPage() },
+        onDismissDuplicateWarning = { viewModel.dismissDuplicateWarningForCurrentPage() },
+        onJumpToPage = { viewModel.selectPage(it) },
       )
 
       FilterAndRotateBar(
@@ -968,12 +982,18 @@ private fun PagePreviewCard(
   totalPages: Int,
   isProcessing: Boolean,
   isExporting: Boolean,
+  duplicateOfPageNumber: Int? = null,
+  duplicateSimilarity: Float = 0f,
+  otherDuplicatePageIndex: Int? = null,
+  otherDuplicateOfPageNumber: Int? = null,
   onToggleCompare: () -> Unit,
   onAddMorePages: () -> Unit,
   onQuickSavePdf: () -> Unit,
   onPrev: () -> Unit,
   onNext: () -> Unit,
   onDelete: () -> Unit,
+  onDismissDuplicateWarning: () -> Unit = {},
+  onJumpToPage: (Int) -> Unit = {},
 ) {
   Card(
     modifier = Modifier.fillMaxWidth(),
@@ -1120,6 +1140,77 @@ private fun PagePreviewCard(
           color = Color(0xFF93C5FD),
           style = MaterialTheme.typography.labelSmall,
         )
+      }
+      if (duplicateOfPageNumber != null) {
+        val simPct = (duplicateSimilarity * 100f).toInt().coerceIn(70, 99)
+        Spacer(Modifier.height(8.dp))
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(12.dp),
+          color = Color(0xFF451A03),
+          border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+        ) {
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+              text = "⚠️ Cảnh báo: Trang ${currentIndex + 1} có nội dung giống Trang $duplicateOfPageNumber (~$simPct%)",
+              color = Color(0xFFFDE68A),
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Button(
+                onClick = onDelete,
+                shape = RoundedCornerShape(10.dp),
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFDC2626),
+                    contentColor = Color.White,
+                  ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("Xóa trang trùng", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+              }
+              OutlinedButton(
+                onClick = onDismissDuplicateWarning,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("Giữ lại", color = Color(0xFFFDE68A), style = MaterialTheme.typography.labelSmall)
+              }
+            }
+          }
+        }
+      } else if (otherDuplicatePageIndex != null && otherDuplicateOfPageNumber != null) {
+        Spacer(Modifier.height(8.dp))
+        Surface(
+          modifier = Modifier.fillMaxWidth().clickable { onJumpToPage(otherDuplicatePageIndex) },
+          shape = RoundedCornerShape(10.dp),
+          color = Color(0xFF451A03),
+          border = BorderStroke(1.dp, Color(0xFFD97706)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "⚠️ Trang ${otherDuplicatePageIndex + 1} trùng nội dung với Trang $otherDuplicateOfPageNumber",
+              color = Color(0xFFFDE68A),
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+              text = "Xem ngay →",
+              color = Color(0xFFFBBF24),
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
       }
     }
   }

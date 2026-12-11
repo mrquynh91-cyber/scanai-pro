@@ -2,6 +2,7 @@ package com.scanai.app.data.model
 
 import com.scanai.app.scanner.LichAmDocScannerEngine
 import com.scanai.app.scanner.NormPoint
+import com.scanai.app.scanner.PageContentFingerprint
 import kotlinx.serialization.Serializable
 
 enum class AppBottomTab(val labelVi: String) {
@@ -54,6 +55,10 @@ data class ScannedPage(
   val manualArch: Float = 0f,
   val manualTiltTop: Float = 0f,
   val straightenSummary: String = "",
+  val ocrFingerprint: PageContentFingerprint? = null,
+  val duplicateOfPageNumber: Int? = null,
+  val duplicateSimilarity: Float = 0f,
+  val duplicateWarningDismissed: Boolean = false,
 )
 
 data class ImportedTextDocument(

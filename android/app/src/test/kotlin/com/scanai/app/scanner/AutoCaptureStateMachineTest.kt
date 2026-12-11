@@ -47,9 +47,21 @@ class AutoCaptureStateMachineTest {
       lumaGrid = IntArray(256) { 220 },
       whitePaperFraction = 0.98f,
       textEdgeCount = 0,
+      smoothWhiteFraction = 0.95f,
     )
     assertFalse(sm.onFrame(blankWall, 3000L, false).shouldCapture)
     assertFalse(sm.onFrame(blankWall, 4200L, false).shouldCapture)
+
+    // 3. Silver/gray Dell laptop keyboard (measured real metrics: whiteFrac=0.058, smoothWhite=0.011, edges=33)
+    val laptopKeyboard = AutoCaptureFrameMetrics(
+      lumaGrid = IntArray(256) { idx -> if ((idx / 16 + idx % 16) % 2 == 0) 148 else 92 },
+      whitePaperFraction = 0.058f,
+      textEdgeCount = 33,
+      smoothWhiteFraction = 0.011f,
+    )
+    assertFalse(sm.onFrame(laptopKeyboard, 5000L, false).shouldCapture)
+    assertFalse(sm.onFrame(laptopKeyboard, 5500L, false).shouldCapture)
+    assertFalse(sm.onFrame(laptopKeyboard, 6600L, false).shouldCapture)
   }
 
   @Test

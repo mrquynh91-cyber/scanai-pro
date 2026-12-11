@@ -33,6 +33,7 @@ import com.scanai.app.export.PdfToolOutcome
 import com.scanai.app.export.PdfToolkit
 import com.scanai.app.meeting.MeetingAudioRecorder
 import com.scanai.app.ota.OtaReleaseInfo
+import com.scanai.app.scanner.DuplicatePageDetector
 import com.scanai.app.ota.OtaUpdateState
 import com.scanai.app.ota.OtaUpdater
 import com.scanai.app.scanner.DocumentImportHelper
@@ -356,6 +357,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 sharpenTextEnabled = true,
                 skipAutoCrop = skipAutoCrop,
               )
+            val ocrFp = DuplicatePageDetector.extractFingerprint(res.processedPath)
             ScannedPage(
               id = UUID.randomUUID().toString(),
               originalPath = orig,
@@ -368,22 +370,45 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               removeShadowEnabled = true,
               sharpenTextEnabled = true,
               straightenSummary = res.straightenSummary,
+              ocrFingerprint = ocrFp,
             )
           }
         val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
         _uiState.update { state ->
-          val combined = state.pages + newPages
+          val combined = recomputeDuplicateFlags(state.pages + newPages)
+          val newStartIdx = state.pages.size
+          val newlyFlagged =
+            combined.mapIndexedNotNull { idx, page ->
+              val dupOf = page.duplicateOfPageNumber
+              if (idx >= newStartIdx && dupOf != null && !page.duplicateWarningDismissed) {
+                "Trang ${idx + 1} giống Trang $dupOf"
+              } else {
+                null
+              }
+            }
+          val firstNewDupIdx =
+            combined.indices.firstOrNull { idx ->
+              idx >= newStartIdx &&
+                combined[idx].duplicateOfPageNumber != null &&
+                !combined[idx].duplicateWarningDismissed
+            }
+          val msg =
+            if (newlyFlagged.isNotEmpty()) {
+              "⚠️ Cảnh báo trùng nội dung: ${newlyFlagged.joinToString(", ")}!"
+            } else {
+              "Đã thêm ${newPages.size} trang scan (Tổng: ${combined.size} trang)."
+            }
           state.copy(
             pages = combined,
             importedTextDoc = null,
-            selectedPageIndex = combined.lastIndex.coerceAtLeast(0),
+            selectedPageIndex = firstNewDupIdx ?: combined.lastIndex.coerceAtLeast(0),
             isProcessingImage = remaining > 0,
             aiResult = null,
             vectorResult = null,
             vectorErrorMessage = null,
             contractResult = null,
             translationResult = null,
-            statusMessage = "Đã thêm ${newPages.size} trang scan (Tổng: ${combined.size} trang).",
+            statusMessage = msg,
           )
         }
       } catch (e: Exception) {
@@ -409,14 +434,15 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       if (state.pages.isEmpty()) return@update state
       val mutable = state.pages.toMutableList()
       mutable.removeAt(state.selectedPageIndex)
+      val recomputed = recomputeDuplicateFlags(mutable)
       val nextIdx =
         when {
-          mutable.isEmpty() -> 0
-          state.selectedPageIndex >= mutable.size -> mutable.lastIndex
+          recomputed.isEmpty() -> 0
+          state.selectedPageIndex >= recomputed.size -> recomputed.lastIndex
           else -> state.selectedPageIndex
         }
       state.copy(
-        pages = mutable,
+        pages = recomputed,
         selectedPageIndex = nextIdx,
         aiResult = null,
         vectorResult = null,
@@ -424,6 +450,41 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         contractResult = null,
         translationResult = null,
       )
+    }
+  }
+
+  fun dismissDuplicateWarningForCurrentPage() {
+    _uiState.update { state ->
+      val idx = state.selectedPageIndex
+      if (idx !in state.pages.indices) return@update state
+      val updated =
+        state.pages.mapIndexed { i, p ->
+          if (i == idx) p.copy(duplicateWarningDismissed = true) else p
+        }
+      state.copy(pages = updated)
+    }
+  }
+
+  private fun recomputeDuplicateFlags(pages: List<ScannedPage>): List<ScannedPage> {
+    if (pages.size < 2) {
+      return pages.map { it.copy(duplicateOfPageNumber = null, duplicateSimilarity = 0f) }
+    }
+    val earlierFps = ArrayList<com.scanai.app.scanner.PageContentFingerprint?>(pages.size)
+    return pages.map { page ->
+      val match = DuplicatePageDetector.findDuplicateOfEarlierPage(page.ocrFingerprint, earlierFps)
+      earlierFps.add(page.ocrFingerprint)
+      if (match != null) {
+        page.copy(
+          duplicateOfPageNumber = match.first + 1,
+          duplicateSimilarity = match.second,
+        )
+      } else {
+        page.copy(
+          duplicateOfPageNumber = null,
+          duplicateSimilarity = 0f,
+          duplicateWarningDismissed = false,
+        )
+      }
     }
   }
 

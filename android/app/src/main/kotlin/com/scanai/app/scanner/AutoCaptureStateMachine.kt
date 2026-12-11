@@ -11,10 +11,15 @@ enum class AutoCapturePhase {
 
 data class AutoCaptureFrameMetrics(
   val lumaGrid: IntArray,
-  /** Fraction (0..1) of center pixels that are bright neutral white paper (high Y, low UV chroma). */
+  /** Fraction (0..1) of center pixels that are bright neutral white paper (Y >= 176, low UV chroma <= 20). */
   val whitePaperFraction: Float,
   /** Count of dark-ink-to-white-paper micro-edges inside the center region (rejects blank wall/desk). */
   val textEdgeCount: Int,
+  /**
+   * Fraction (0..1) of locally-smooth flat bright-white paper cells (rejects metallic silver laptop
+   * keyboards / palm rests whose 3D key edges & darker aluminum sheen fail smooth white paper checks).
+   */
+  val smoothWhiteFraction: Float = whitePaperFraction,
 )
 
 data class AutoCaptureDecision(
@@ -47,8 +52,9 @@ class AutoCaptureStateMachine(
   private val minSwapNormDiff: Float = 24.0f,
   private val requiredSwapFrames: Int = 3,
   private val requiredNoPaperFrames: Int = 2,
-  private val minWhitePaperFraction: Float = 0.14f,
-  private val minTextEdgeCount: Int = 14,
+  private val minWhitePaperFraction: Float = 0.16f,
+  private val minSmoothWhiteFraction: Float = 0.09f,
+  private val minTextEdgeCount: Int = 16,
   private val minLumaStdDev: Float = 14f,
 ) {
   private var phase: AutoCapturePhase = AutoCapturePhase.SEARCHING
@@ -104,7 +110,9 @@ class AutoCaptureStateMachine(
     val frameDiff = if (prev != null && prev.size == currNorm.size) meanAbsDiffF(prev, currNorm) else 99f
     prevNormGrid = currNorm
 
-    val hasWhitePaper = metrics.whitePaperFraction >= minWhitePaperFraction
+    val hasWhitePaper =
+      metrics.whitePaperFraction >= minWhitePaperFraction &&
+        metrics.smoothWhiteFraction >= minSmoothWhiteFraction
     val hasTextContent = metrics.textEdgeCount >= minTextEdgeCount
     val looksLikeDocument = hasWhitePaper && hasTextContent && stdDev >= minLumaStdDev
 

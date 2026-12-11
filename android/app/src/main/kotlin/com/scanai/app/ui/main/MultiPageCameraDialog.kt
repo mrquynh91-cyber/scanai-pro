@@ -60,6 +60,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -70,6 +71,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +97,8 @@ import coil.compose.AsyncImage
 import com.scanai.app.scanner.AutoCaptureFrameMetrics
 import com.scanai.app.scanner.AutoCapturePhase
 import com.scanai.app.scanner.AutoCaptureStateMachine
+import com.scanai.app.scanner.DuplicatePageDetector
+import com.scanai.app.scanner.PageContentFingerprint
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
@@ -103,8 +107,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private data class CameraDuplicateAlert(
+  val newPageNum: Int,
+  val duplicateOfPageNum: Int,
+  val newUri: Uri,
+  val similarityPct: Int,
+)
 
 /**
  * Full-screen in-app CameraX continuous multi-page scanner.
@@ -125,8 +138,11 @@ fun MultiPageCameraDialog(
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val haptic = LocalHapticFeedback.current
+  val scope = rememberCoroutineScope()
 
   val capturedUris = remember { mutableStateListOf<Uri>() }
+  val capturedFingerprints = remember { mutableMapOf<Uri, PageContentFingerprint>() }
+  var duplicateAlert by remember { mutableStateOf<CameraDuplicateAlert?>(null) }
   var isAutoCapture by remember { mutableStateOf(initialAutoCapture) }
   var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
   var isCapturing by remember { mutableStateOf(false) }
@@ -214,6 +230,7 @@ fun MultiPageCameraDialog(
               val uri =
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
               capturedUris.add(uri)
+              val newIndex = capturedUris.lastIndex
               isCapturing = false
               captureBusyFlag.set(false)
               holdProgress = 0f
@@ -223,6 +240,26 @@ fun MultiPageCameraDialog(
                 } else {
                   "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
                 }
+
+              // Background offline OCR check: immediately warn user if this page duplicates an earlier page!
+              val earlierUrisSnapshot = capturedUris.take(newIndex)
+              scope.launch {
+                val fp = DuplicatePageDetector.extractFingerprint(outFile.absolutePath)
+                capturedFingerprints[uri] = fp
+                val earlierFps = earlierUrisSnapshot.map { capturedFingerprints[it] }
+                val dup = DuplicatePageDetector.findDuplicateOfEarlierPage(fp, earlierFps)
+                if (dup != null && capturedUris.contains(uri)) {
+                  val currentNum = capturedUris.indexOf(uri) + 1
+                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                  duplicateAlert =
+                    CameraDuplicateAlert(
+                      newPageNum = currentNum,
+                      duplicateOfPageNum = dup.first + 1,
+                      newUri = uri,
+                      similarityPct = (dup.second * 100f).roundToInt().coerceIn(70, 99),
+                    )
+                }
+              }
             }
           }
         }
@@ -575,6 +612,60 @@ fun MultiPageCameraDialog(
             textAlign = TextAlign.Center,
           )
         }
+
+        // Live Duplicate-Page Warning Card (triggered offline via ML Kit OCR)
+        duplicateAlert?.let { alert ->
+          Surface(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xEE451A03),
+            border = BorderStroke(1.5.dp, Color(0xFFF59E0B)),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                text = "⚠️ Cảnh báo: Trang ${alert.newPageNum} trùng nội dung với Trang ${alert.duplicateOfPageNum} (~${alert.similarityPct}%)!",
+                color = Color(0xFFFDE68A),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+              )
+              Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                  onClick = {
+                    capturedUris.remove(alert.newUri)
+                    capturedFingerprints.remove(alert.newUri)
+                    duplicateAlert = null
+                    stateMachine.reset()
+                    holdProgress = 0f
+                    autoPhase = AutoCapturePhase.SEARCHING
+                    statusHint = "Đã xóa trang trùng • Đưa trang mới vào khung"
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  colors =
+                    ButtonDefaults.buttonColors(
+                      containerColor = Color(0xFFDC2626),
+                      contentColor = Color.White,
+                    ),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                  Text("Xóa trang trùng", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                  onClick = { duplicateAlert = null },
+                  shape = RoundedCornerShape(10.dp),
+                  border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                  Text("Giữ lại", color = Color(0xFFFDE68A), style = MaterialTheme.typography.labelSmall)
+                }
+              }
+            }
+          }
+        }
       }
 
       // Optional quick delete popup for the last captured thumbnail
@@ -601,7 +692,9 @@ fun MultiPageCameraDialog(
             )
             Button(
               onClick = {
-                capturedUris.removeAt(capturedUris.lastIndex)
+                val removed = capturedUris.removeAt(capturedUris.lastIndex)
+                capturedFingerprints.remove(removed)
+                if (duplicateAlert?.newUri == removed) duplicateAlert = null
                 showLastPreviewMenu = false
                 stateMachine.reset()
                 holdProgress = 0f
@@ -844,8 +937,10 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
   }
 
   fun isNeutralWhitePaper(px: Int, py: Int, yVal: Int): Boolean {
-    if (yVal < 145) return false
-    if (!hasUv || uPlane == null || vPlane == null || uBuf == null || vBuf == null) return yVal >= 175
+    // True white paper under office/daylight AE has Y >= 176 and very low UV chroma (<= 20).
+    // Silver/gray laptop keyboards & palm rests sit at Y = 100..168 and fail cleanly!
+    if (yVal < 176) return false
+    if (!hasUv || uPlane == null || vPlane == null || uBuf == null || vBuf == null) return yVal >= 184
     val uvX = (px / 2).coerceIn(0, (w / 2 - 1).coerceAtLeast(0))
     val uvY = (py / 2).coerceIn(0, (h / 2 - 1).coerceAtLeast(0))
     val uPos = uvY * uPlane.rowStride + uvX * uPlane.pixelStride
@@ -854,7 +949,7 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
     val du = (uBuf.get(uPos).toInt() and 0xFF) - 128
     val dv = (vBuf.get(vPos).toInt() and 0xFF) - 128
     val chromaDist = hypot(du.toDouble(), dv.toDouble())
-    return chromaDist <= 24.0
+    return chromaDist <= 20.0
   }
 
   // 1. 16x16 luma grid + white-paper neutrality fraction
@@ -871,7 +966,8 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
   }
   val whiteFrac = whiteCount / 256f
 
-  // 2. 36x36 micro-edge scan for dark ink / table lines on neutral white paper
+  // 2. 36x36 micro-edge scan for dark ink / table lines on true bright white paper
+  //    + smooth-white paper background ratio (distinguishes flat paper from 3D keyboard keys!)
   val fineN = 36
   val fineY = IntArray(fineN * fineN)
   val finePaper = BooleanArray(fineN * fineN)
@@ -895,24 +991,45 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
       if (gx + 1 < fineN) {
         val j = i + 1
         val y1 = fineY[j]
-        if (abs(y0 - y1) >= 26 && ((finePaper[i] && y1 <= y0 - 26) || (finePaper[j] && y0 <= y1 - 26))) {
+        if (abs(y0 - y1) >= 28 && ((finePaper[i] && y1 <= y0 - 28) || (finePaper[j] && y0 <= y1 - 28))) {
           textEdgeCount++
         }
       }
       if (gy + 1 < fineN) {
         val j = i + fineN
         val y1 = fineY[j]
-        if (abs(y0 - y1) >= 26 && ((finePaper[i] && y1 <= y0 - 26) || (finePaper[j] && y0 <= y1 - 26))) {
+        if (abs(y0 - y1) >= 28 && ((finePaper[i] && y1 <= y0 - 28) || (finePaper[j] && y0 <= y1 - 28))) {
           textEdgeCount++
         }
       }
     }
   }
 
+  var smoothWhiteCount = 0
+  val innerCells = (fineN - 2) * (fineN - 2)
+  for (gy in 1 until fineN - 1) {
+    val rowOff = gy * fineN
+    for (gx in 1 until fineN - 1) {
+      val i = rowOff + gx
+      if (!finePaper[i]) continue
+      val nL = fineY[i - 1]
+      val nR = fineY[i + 1]
+      val nU = fineY[i - fineN]
+      val nD = fineY[i + fineN]
+      val lo = min(min(nL, nR), min(nU, nD))
+      val hi = max(max(nL, nR), max(nU, nD))
+      if (lo >= 170 && hi - lo <= 22) {
+        smoothWhiteCount++
+      }
+    }
+  }
+  val smoothWhiteFrac = smoothWhiteCount.toFloat() / innerCells.toFloat()
+
   return AutoCaptureFrameMetrics(
     lumaGrid = out,
     whitePaperFraction = whiteFrac,
     textEdgeCount = textEdgeCount,
+    smoothWhiteFraction = smoothWhiteFrac,
   )
 }
 
