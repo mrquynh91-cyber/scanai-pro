@@ -344,20 +344,20 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       activeImageTasks.incrementAndGet()
       _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
       try {
+        val origPaths = uris.map { uri -> ImageProcessor.saveUriToCache(ctx, uri) }
+        val batchResults =
+          ImageProcessor.autoDetectAndProcessBatch(
+            context = ctx,
+            originalPaths = origPaths,
+            filterMode = defaultFilter,
+            dewarpEnabled = true,
+            strongDewarpEnabled = false,
+            removeShadowEnabled = true,
+            sharpenTextEnabled = true,
+            skipAutoCrop = skipAutoCrop,
+          )
         val newPages =
-          uris.map { uri ->
-            val orig = ImageProcessor.saveUriToCache(ctx, uri)
-            val res =
-              ImageProcessor.autoDetectAndProcessPage(
-                context = ctx,
-                originalPath = orig,
-                filterMode = defaultFilter,
-                dewarpEnabled = true,
-                strongDewarpEnabled = false,
-                removeShadowEnabled = true,
-                sharpenTextEnabled = true,
-                skipAutoCrop = skipAutoCrop,
-              )
+          origPaths.zip(batchResults).map { (orig, res) ->
             val ocrAnalysis = DuplicatePageDetector.analyzePageOcr(res.processedPath)
             ScannedPage(
               id = UUID.randomUUID().toString(),

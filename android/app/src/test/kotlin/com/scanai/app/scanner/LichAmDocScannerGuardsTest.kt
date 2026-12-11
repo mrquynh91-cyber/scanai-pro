@@ -342,4 +342,143 @@ class LichAmDocScannerGuardsTest {
     assertTrue("TL.y=${c[0].y} should be near 0.31", c[0].y in 0.27f..0.36f)
     assertTrue("BR.y=${c[2].y} should be near 0.57", c[2].y in 0.53f..0.61f)
   }
+
+  @Test
+  fun houghDetectorDoesNotSliceInternalVerticalTableBorderOnEmsSlip() {
+    // Reproduces exact 8/12, 9/12, 12/12 failure mode:
+    // Full-width landscape EMS receipt (x=4..234, y=78..240) on dark desk (score=10, luma=40),
+    // with strong printed black internal vertical column borders at x=28 (outer table border)
+    // and x=106 (center divider between Col 1 & Col 2) plus horizontal table lines!
+    val w = 240
+    val h = 320
+    val score = IntArray(w * h) { 10 }
+    val luma = FloatArray(w * h) { 40f }
+
+    // 1. White EMS slip nearly spanning full width (x=4..234, y=78..240)
+    for (y in 78..240) {
+      for (x in 4..234) {
+        score[y * w + x] = 235
+        luma[y * w + x] = 238f
+      }
+    }
+    // 2. Strong internal black vertical table lines (2px wide) at x=28..29 and x=106..107
+    //    and x=166..167, plus horizontal dividers & barcode stripes
+    for (y in 84..234) {
+      for (vx in intArrayOf(28, 29, 106, 107, 166, 167)) {
+        score[y * w + vx] = 20
+        luma[y * w + vx] = 35f
+      }
+    }
+    for (x in 28..228) {
+      for (hy in intArrayOf(108, 134, 186, 232)) {
+        score[hy * w + x] = 25
+        luma[hy * w + x] = 40f
+      }
+    }
+    // Barcode at top spanning across x=106 divider
+    for (y in 84..102) {
+      for (x in 60..176) {
+        if (x % 3 == 0) {
+          score[y * w + x] = 15
+          luma[y * w + x] = 30f
+        }
+      }
+    }
+
+    val result = LichAmDocScannerEngine.detectPaperCornersHough(score, luma, w, h)
+    assertTrue("Expected Hough detector to detect full EMS slip", result != null)
+    val c = result!!.corners
+    // Must lock onto the TRUE outer left edge (~0.017), NOT internal borders at 0.117 or 0.442!
+    assertTrue("TL.x=${c[0].x} must stay on outer left paper edge (<= 0.06), not internal table line!", c[0].x <= 0.06f)
+    assertTrue("TR.x=${c[1].x} must stay on outer right paper edge (>= 0.93)", c[1].x >= 0.93f)
+    assertTrue("TL.y=${c[0].y} should be near 0.244", c[0].y in 0.20f..0.29f)
+    assertTrue("BR.y=${c[2].y} should be near 0.750", c[2].y in 0.70f..0.79f)
+  }
+
+  @Test
+  fun batchConsensusRescuesCollapsedOutlierPagesWhenCameraIsStationary() {
+    val goodQuad =
+      listOf(
+        NormPoint(0.04f, 0.24f),
+        NormPoint(0.96f, 0.24f),
+        NormPoint(0.96f, 0.76f),
+        NormPoint(0.04f, 0.76f),
+      )
+    val slicedHalfQuad =
+      listOf(
+        NormPoint(0.44f, 0.24f),
+        NormPoint(0.96f, 0.24f),
+        NormPoint(0.96f, 0.76f),
+        NormPoint(0.44f, 0.76f),
+      )
+    val slicedMarginQuad =
+      listOf(
+        NormPoint(0.16f, 0.24f),
+        NormPoint(0.96f, 0.24f),
+        NormPoint(0.96f, 0.76f),
+        NormPoint(0.16f, 0.76f),
+      )
+
+    // 12-page batch: 9 consistent full-width EMS pages + 3 collapsed outliers (pages 8, 9, 12 -> idx 7, 8, 11)
+    val candidates =
+      (0 until 12).map { i ->
+        when (i) {
+          7, 8 -> BatchCornerCandidate(slicedHalfQuad, areaRatio = 0.27f, confidence = 0.85f, autoDetected = true)
+          11 -> BatchCornerCandidate(slicedMarginQuad, areaRatio = 0.41f, confidence = 0.86f, autoDetected = true)
+          else -> {
+            val jitter = (i % 3 - 1) * 0.008f
+            val shifted = goodQuad.map { NormPoint((it.x + jitter).coerceIn(0f, 1f), it.y) }
+            BatchCornerCandidate(shifted, areaRatio = 0.48f, confidence = 0.92f, autoDetected = true)
+          }
+        }
+      }
+
+    val proposals = LichAmDocScannerEngine.computeBatchConsensusCorners(candidates)
+    assertEquals(12, proposals.size)
+    // All 9 consistent pages stay untouched (null proposal)
+    for (i in listOf(0, 1, 2, 3, 4, 5, 6, 9, 10)) {
+      assertTrue("Consistent page $i should not be overridden", proposals[i] == null)
+    }
+    // Pages 8, 9, 12 (indices 7, 8, 11) get rescued with the full-width median consensus quad
+    for (i in listOf(7, 8, 11)) {
+      val rescued = proposals[i]
+      assertTrue("Outlier page $i must receive consensus rescue quad", rescued != null)
+      assertTrue("Rescued TL.x=${rescued!![0].x} should match consensus (~0.04)", rescued[0].x in 0.02f..0.06f)
+      assertTrue("Rescued TR.x=${rescued[1].x} should match consensus (~0.96)", rescued[1].x in 0.94f..0.98f)
+    }
+  }
+
+  @Test
+  fun batchConsensusDoesNotOverrideWhenCameraMovedAcrossPages() {
+    val candidates =
+      listOf(
+        BatchCornerCandidate(
+          listOf(NormPoint(0.05f, 0.10f), NormPoint(0.95f, 0.10f), NormPoint(0.95f, 0.90f), NormPoint(0.05f, 0.90f)),
+          areaRatio = 0.72f,
+          confidence = 0.90f,
+          autoDetected = true,
+        ),
+        BatchCornerCandidate(
+          listOf(NormPoint(0.20f, 0.30f), NormPoint(0.80f, 0.30f), NormPoint(0.80f, 0.65f), NormPoint(0.20f, 0.65f)),
+          areaRatio = 0.21f,
+          confidence = 0.88f,
+          autoDetected = true,
+        ),
+        BatchCornerCandidate(
+          listOf(NormPoint(0.10f, 0.45f), NormPoint(0.90f, 0.45f), NormPoint(0.90f, 0.95f), NormPoint(0.10f, 0.95f)),
+          areaRatio = 0.40f,
+          confidence = 0.89f,
+          autoDetected = true,
+        ),
+        BatchCornerCandidate(
+          listOf(NormPoint(0.30f, 0.05f), NormPoint(0.75f, 0.05f), NormPoint(0.75f, 0.85f), NormPoint(0.30f, 0.85f)),
+          areaRatio = 0.36f,
+          confidence = 0.91f,
+          autoDetected = true,
+        ),
+      )
+
+    val proposals = LichAmDocScannerEngine.computeBatchConsensusCorners(candidates)
+    assertTrue("No page should be overridden when there is no stationary-camera consensus", proposals.all { it == null })
+  }
 }

@@ -27,6 +27,13 @@ data class PaperDetectionResult(
   val areaRatio: Float,
 )
 
+data class BatchCornerCandidate(
+  val corners: List<NormPoint>,
+  val areaRatio: Float,
+  val confidence: Float,
+  val autoDetected: Boolean,
+)
+
 data class ScanRenderOptions(
   val filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
   val removeShadow: Boolean = true,
@@ -824,6 +831,7 @@ object LichAmDocScannerEngine {
       return houghResult
     }
     if (houghResult != null) {
+      val s1AreaRatio = bestCandArea.toFloat() / (w * h)
       val s1BorderTouches =
         finalPadded.count { p ->
           p[0] <= pad + 4.0 || p[0] >= pad + w - 4.0 || p[1] <= pad + 4.0 || p[1] >= pad + h - 4.0
@@ -832,12 +840,18 @@ object LichAmDocScannerEngine {
         houghResult.corners.count { p ->
           p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
         }
-      // Prefer Stage-2 Hough whenever Stage-1 touches frame edges while Hough found a complete unclipped sheet,
-      // OR Stage-2 has strictly stronger confidence / Stage-1 rectangularity*purity is below 0.90!
+      // Guard: if Stage-1 already isolated a clean solid rectangular sheet (bestCandRect >= 0.86),
+      // NEVER let Stage-2 Hough slice off a smaller sub-rectangle (e.g. snapping onto an internal
+      // vertical table divider inside an EMS form)!
+      val houghIsSmallerSubcropOfCleanS1 =
+        bestCandRect >= 0.86 && houghResult.areaRatio < s1AreaRatio * 0.82f
+      // Prefer Stage-2 Hough when Stage-1 merged multiple papers into an L-shape (bestCandRect < 0.88),
+      // OR Stage-1 touches frame edges while Hough found a comparable-size complete sheet.
       val houghCleaner =
-        (s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.78f) ||
-          bestCandRect < 0.90 ||
-          houghResult.confidence >= bestCandRect.toFloat() + 0.04f
+        !houghIsSmallerSubcropOfCleanS1 &&
+          ((s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.82f) ||
+            bestCandRect < 0.88 ||
+            houghResult.confidence >= bestCandRect.toFloat() + 0.06f)
       if (houghCleaner) {
         return houghResult
       }
@@ -1143,6 +1157,7 @@ object LichAmDocScannerEngine {
         val edgeContrasts = DoubleArray(4)
         val edgeSeamGrads = DoubleArray(4)
         var minEdgeInBright = 1.0
+        var interiorSliceCount = 0
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
@@ -1188,6 +1203,73 @@ object LichAmDocScannerEngine {
           val meanOutE = if (outEdgeCnt > 0) outEdgeSum / outEdgeCnt else 0.0
           edgeContrasts[k] = max(0.0, meanInE - meanOutE)
           edgeSeamGrads[k] = seamGradSum / samples
+
+          // Internal table/column border detector:
+          // If an edge has bright white paper on BOTH sides (edgeContrast < 50), verify whether the
+          // SAME white sheet continues seamlessly past this edge (with dark desk continuing past both
+          // ends of the edge). Printed vertical/horizontal table lines inside EMS forms fail this
+          // check cleanly, whereas adjacent/misaligned stacked sheets do not!
+          if (edgeContrasts[k] < 50.0) {
+            var outBandCnt = 0
+            var outBandPaper = 0
+            var inWhiteLumaSum = 0.0
+            var inWhiteCnt = 0
+            var outWhiteLumaSum = 0.0
+            var outWhiteCnt = 0
+            val bandSamples = 8
+            for (si in 0 until bandSamples) {
+              val t = 0.14 + 0.72 * si / (bandSamples - 1)
+              val ex = a[0] + t * dx
+              val ey = a[1] + t * dy
+              val inX = clampI((ex - nx * 8.0).roundToInt(), 0, w - 1)
+              val inY = clampI((ey - ny * 8.0).roundToInt(), 0, h - 1)
+              val inPIdx = inY * w + inX
+              if (score[inPIdx] >= 130) {
+                inWhiteLumaSum += lumaArr[inPIdx]
+                inWhiteCnt++
+              }
+              for (dOut in doubleArrayOf(10.0, 18.0)) {
+                val ox = (ex + nx * dOut).roundToInt()
+                val oy = (ey + ny * dOut).roundToInt()
+                if (ox in 0 until w && oy in 0 until h) {
+                  val oIdx = oy * w + ox
+                  outBandCnt++
+                  if (paperOrInkMask[oIdx].toInt() == 1 || score[oIdx] >= 125) outBandPaper++
+                  if (score[oIdx] >= 130) {
+                    outWhiteLumaSum += lumaArr[oIdx]
+                    outWhiteCnt++
+                  }
+                }
+              }
+            }
+            var flankCnt = 0
+            var flankDark = 0
+            for (tFlank in doubleArrayOf(-0.10, 1.10)) {
+              for (dOut in doubleArrayOf(10.0, 18.0)) {
+                val fx = (a[0] + tFlank * dx + nx * dOut).roundToInt()
+                val fy = (a[1] + tFlank * dy + ny * dOut).roundToInt()
+                if (fx in 0 until w && fy in 0 until h) {
+                  flankCnt++
+                  if (score[fy * w + fx] < 120) flankDark++
+                }
+              }
+            }
+            val outPaperFrac = if (outBandCnt > 0) outBandPaper.toDouble() / outBandCnt else 0.0
+            val flankDarkFrac = if (flankCnt > 0) flankDark.toDouble() / flankCnt else 0.0
+            val lumaMatch =
+              if (inWhiteCnt > 0 && outWhiteCnt > 0) {
+                abs(inWhiteLumaSum / inWhiteCnt - outWhiteLumaSum / outWhiteCnt) <= 24.0
+              } else {
+                true
+              }
+            val flankConfirmsSameSheet =
+              (flankCnt > 0 && flankDarkFrac >= 0.50) || (flankCnt == 0 && outPaperFrac >= 0.88)
+            if (outBandCnt >= 8 && outPaperFrac >= 0.78 && flankConfirmsSameSheet && lumaMatch) {
+              interiorSliceCount++
+              // Printed black table borders inside a sheet must NOT earn paper-seam credit
+              edgeSeamGrads[k] = 0.0
+            }
+          }
         }
         if (minEdgeInBright < 0.55) continue
         val sortedEc = edgeContrasts.sortedArray()
@@ -1200,7 +1282,7 @@ object LichAmDocScannerEngine {
         if (!hasValidBoundary) continue
 
         val borderClips =
-          normPts.count { p -> p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f }
+          normPts.count { p -> p.x <= 0.005f || p.x >= 0.995f || p.y <= 0.005f || p.y >= 0.995f }
         // Ink/text bonus rewards real printed document over a blank flipped-back cover sheet!
         val inkBonus = min(1.0, inLumaStd / 28.0) * 0.85
         // Seam bonus rewards the TOP sheet (crisp shadow seam on all 4 sides) over an occluded bottom sheet!
@@ -1211,10 +1293,11 @@ object LichAmDocScannerEngine {
             (meanInScore / 255.0) * 1.5 +
             (edgeContrasts.sum() / (4.0 * 220.0)) * 2.1 +
             (sortedEc[0] / 220.0) * 0.7 +
-            min(ar, 0.70) * 0.85 +
+            min(ar, 0.82) * 1.10 +
             inkBonus +
             seamBonus -
-            borderClips * 0.65 -
+            interiorSliceCount * 2.8 -
+            borderClips * 0.25 -
             centerDist * 0.85
 
         if (qScore > bestScore) {
@@ -1238,6 +1321,176 @@ object LichAmDocScannerEngine {
     val chosen = bestCorners ?: return null
     if (!isSafeAutoCropQuad(chosen, w, h, bestAreaRatio)) return null
     return PaperDetectionResult(corners = chosen, confidence = bestConfidence, areaRatio = bestAreaRatio)
+  }
+
+  /**
+   * Fixed-camera multi-page batch stabilizer:
+   * When scanning N >= 3 pages from a stationary camera (just flipping pages of a stack), if a
+   * clear majority (>= max(2, ceil(50%))) of pages agree on the exact same document frame within
+   * ±8.5% per corner, returns the median consensus quad as a rescue proposal for any outlier page
+   * whose single-frame detector collapsed onto an internal table line or failed.
+   *
+   * Returns a list of the same size as [candidates]: `null` at index `i` means keep page `i`'s own
+   * detection; non-null means propose rescuing page `i` with those consensus corners (after
+   * pixel-level white-paper verification via [verifyQuadHasWhitePaper]).
+   */
+  internal fun computeBatchConsensusCorners(
+    candidates: List<BatchCornerCandidate>,
+  ): List<List<NormPoint>?> {
+    val n = candidates.size
+    if (n < 3) return List(n) { null }
+
+    val validIndices =
+      candidates.indices.filter { i ->
+        val c = candidates[i]
+        c.autoDetected && c.corners.size == 4 && c.areaRatio >= 0.08f
+      }
+    val minClusterSize = max(2, kotlin.math.ceil(n * 0.50).toInt())
+    if (validIndices.size < minClusterSize) return List(n) { null }
+
+    fun maxCornerDist(a: List<NormPoint>, b: List<NormPoint>): Float {
+      var m = 0f
+      for (k in 0 until 4) {
+        val d = hypot(a[k].x - b[k].x, a[k].y - b[k].y)
+        if (d > m) m = d
+      }
+      return m
+    }
+
+    var bestCluster: List<Int> = emptyList()
+    var bestClusterScore = -1.0
+    for (seedIdx in validIndices) {
+      val seed = candidates[seedIdx]
+      val cluster =
+        validIndices.filter { j ->
+          val other = candidates[j]
+          val areaSim =
+            min(seed.areaRatio, other.areaRatio) / max(1e-4f, max(seed.areaRatio, other.areaRatio))
+          maxCornerDist(seed.corners, other.corners) <= 0.085f && areaSim >= 0.80f
+        }
+      if (cluster.size >= minClusterSize) {
+        val meanArea = cluster.map { candidates[it].areaRatio.toDouble() }.average()
+        val meanConf = cluster.map { candidates[it].confidence.toDouble() }.average()
+        val clusterScore = cluster.size * 10.0 + meanArea * 3.0 + meanConf
+        if (clusterScore > bestClusterScore) {
+          bestClusterScore = clusterScore
+          bestCluster = cluster
+        }
+      }
+    }
+    if (bestCluster.size < minClusterSize) return List(n) { null }
+
+    fun medianFloat(vals: List<Float>): Float {
+      val s = vals.sorted()
+      val mid = s.size ushr 1
+      return if (s.size % 2 == 1) s[mid] else (s[mid - 1] + s[mid]) * 0.5f
+    }
+
+    val consensusCorners =
+      (0 until 4).map { k ->
+        NormPoint(
+          x = medianFloat(bestCluster.map { candidates[it].corners[k].x }),
+          y = medianFloat(bestCluster.map { candidates[it].corners[k].y }),
+        )
+      }
+    val consensusArea = medianFloat(bestCluster.map { candidates[it].areaRatio })
+
+    return candidates.indices.map { i ->
+      val c = candidates[i]
+      val isConsistent =
+        c.autoDetected &&
+          c.corners.size == 4 &&
+          maxCornerDist(c.corners, consensusCorners) <= 0.085f &&
+          c.areaRatio >= consensusArea * 0.82f &&
+          c.areaRatio <= consensusArea * 1.22f
+      if (isConsistent) null else consensusCorners
+    }
+  }
+
+  /**
+   * Pixel-level verification that a proposed [corners] quad genuinely encloses a bright white
+   * document on [source] (prevents batch consensus from overriding a page where the user moved
+   * the camera or swapped to a smaller/differently oriented sheet).
+   */
+  fun verifyQuadHasWhitePaper(source: Bitmap, corners: List<NormPoint>): Boolean {
+    if (corners.size != 4 || source.width < 60 || source.height < 60) return false
+    val maxSide = 320f
+    val sc = min(1f, maxSide / max(source.width, source.height))
+    val w = max(60, (source.width * sc).roundToInt())
+    val h = max(60, (source.height * sc).roundToInt())
+    val small = Bitmap.createScaledBitmap(source, w, h, true)
+    val px = IntArray(w * h)
+    small.getPixels(px, 0, w, 0, 0, w, h)
+    if (small !== source) small.recycle()
+
+    val score = IntArray(w * h)
+    for (p in 0 until w * h) {
+      val c = px[p]
+      val r = (c shr 16) and 0xFF
+      val g = (c shr 8) and 0xFF
+      val b = c and 0xFF
+      val luma = 0.299 * r + 0.587 * g + 0.114 * b
+      val sat = max(r, max(g, b)) - min(r, min(g, b))
+      val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
+      val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
+      score[p] = clampI((luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt(), 0, 255)
+    }
+    val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 125) 1 else 0 }
+    val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
+
+    var paperOrInkCnt = 0
+    var rawBrightCnt = 0
+    val gridN = 10
+    for (ui in 0 until gridN) {
+      val u = 0.06 + 0.88 * ui / (gridN - 1)
+      for (vi in 0 until gridN) {
+        val v = 0.06 + 0.88 * vi / (gridN - 1)
+        val qx =
+          (1 - u) * (1 - v) * corners[0].x +
+            u * (1 - v) * corners[1].x +
+            u * v * corners[2].x +
+            (1 - u) * v * corners[3].x
+        val qy =
+          (1 - u) * (1 - v) * corners[0].y +
+            u * (1 - v) * corners[1].y +
+            u * v * corners[2].y +
+            (1 - u) * v * corners[3].y
+        val ix = clampI((qx * w).roundToInt(), 0, w - 1)
+        val iy = clampI((qy * h).roundToInt(), 0, h - 1)
+        val idx = iy * w + ix
+        if (paperOrInkMask[idx].toInt() == 1) paperOrInkCnt++
+        if (score[idx] >= 125) rawBrightCnt++
+      }
+    }
+    val total = gridN * gridN
+    if (paperOrInkCnt.toFloat() / total < 0.78f || rawBrightCnt.toFloat() / total < 0.45f) {
+      return false
+    }
+
+    // Also verify all 4 inner edge strips (5% inside each edge) actually sit on paper, not desk!
+    val edgeSamples = 8
+    var validEdges = 0
+    for (k in 0 until 4) {
+      val a = corners[k]
+      val b = corners[(k + 1) % 4]
+      val oppA = corners[(k + 3) % 4]
+      val oppB = corners[(k + 2) % 4]
+      var ok = 0
+      for (si in 0 until edgeSamples) {
+        val t = 0.12 + 0.76 * si / (edgeSamples - 1)
+        val ex = a.x + t * (b.x - a.x)
+        val ey = a.y + t * (b.y - a.y)
+        val ox = oppA.x + t * (oppB.x - oppA.x)
+        val oy = oppA.y + t * (oppB.y - oppA.y)
+        val sx = ex + 0.06 * (ox - ex)
+        val sy = ey + 0.06 * (oy - ey)
+        val ix = clampI((sx * w).roundToInt(), 0, w - 1)
+        val iy = clampI((sy * h).roundToInt(), 0, h - 1)
+        if (paperOrInkMask[iy * w + ix].toInt() == 1 || score[iy * w + ix] >= 120) ok++
+      }
+      if (ok.toFloat() / edgeSamples >= 0.75f) validEdges++
+    }
+    return validEdges >= 3
   }
 
   /* ==================== 2. 3x3 HOMOGRAPHY & OPPO-GRADE ENHANCEMENT ==================== */

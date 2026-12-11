@@ -92,6 +92,115 @@ object ImageProcessor {
     }
 
   /**
+   * Batch-aware auto-detect & render for continuous multi-page scans (N >= 3 pages):
+   * 1. Runs fast lightweight corner detection (maxDim = 640) on every page.
+   * 2. Computes stationary-camera consensus via [LichAmDocScannerEngine.computeBatchConsensusCorners].
+   * 3. For any outlier page whose single-frame detector collapsed inward or missed, verifies the
+   *    consensus quad directly on that page's pixels via [LichAmDocScannerEngine.verifyQuadHasWhitePaper]
+   *    before rendering at full resolution (peak memory stays 1 full-res Bitmap at a time).
+   */
+  suspend fun autoDetectAndProcessBatch(
+    context: Context,
+    originalPaths: List<String>,
+    filterMode: ScanFilterMode = ScanFilterMode.BLACK_AND_WHITE,
+    dewarpEnabled: Boolean = true,
+    strongDewarpEnabled: Boolean = false,
+    removeShadowEnabled: Boolean = true,
+    sharpenTextEnabled: Boolean = true,
+    skipAutoCrop: Boolean = false,
+  ): List<ProcessedPageResult> =
+    withContext(Dispatchers.IO) {
+      if (originalPaths.size < 3 || skipAutoCrop) {
+        return@withContext originalPaths.map { path ->
+          autoDetectAndProcessPage(
+            context = context,
+            originalPath = path,
+            filterMode = filterMode,
+            dewarpEnabled = dewarpEnabled,
+            strongDewarpEnabled = strongDewarpEnabled,
+            removeShadowEnabled = removeShadowEnabled,
+            sharpenTextEnabled = sharpenTextEnabled,
+            skipAutoCrop = skipAutoCrop,
+          )
+        }
+      }
+
+      // Pass 1: Fast 640px corner detection across all pages to detect fixed-camera consensus
+      val candidates =
+        originalPaths.map { path ->
+          val smallBmp = decodeSafeBitmap(path, maxDim = 640)
+          try {
+            val detected = LichAmDocScannerEngine.detectPaperCornersCV(smallBmp)
+            val valid = detected?.takeIf { it.confidence >= 0.45f }
+            if (valid != null) {
+              BatchCornerCandidate(
+                corners = valid.corners,
+                areaRatio = valid.areaRatio,
+                confidence = valid.confidence,
+                autoDetected = true,
+              )
+            } else {
+              BatchCornerCandidate(
+                corners = LichAmDocScannerEngine.DEFAULT_FULL_CORNERS,
+                areaRatio = 1f,
+                confidence = 0f,
+                autoDetected = false,
+              )
+            }
+          } finally {
+            smallBmp.recycle()
+          }
+        }
+
+      val consensusProposals = LichAmDocScannerEngine.computeBatchConsensusCorners(candidates)
+
+      // Pass 2: Full-resolution render (1 Bitmap in memory at a time)
+      originalPaths.mapIndexed { idx, path ->
+        val bitmap = decodeSafeBitmap(path, maxDim = 2400)
+        try {
+          val cand = candidates[idx]
+          val proposal = consensusProposals[idx]
+          val rescued =
+            proposal != null && LichAmDocScannerEngine.verifyQuadHasWhitePaper(bitmap, proposal)
+          val finalCorners = if (rescued && proposal != null) proposal else cand.corners
+          val useAutoCrop = rescued || cand.autoDetected
+          val rendered =
+            LichAmDocScannerEngine.renderWarpedDocument(
+              srcBitmap = bitmap,
+              cornersNorm = finalCorners,
+              opts =
+                ScanRenderOptions(
+                  filterMode = filterMode,
+                  removeShadow = removeShadowEnabled,
+                  sharpenText = sharpenTextEnabled,
+                  straightenLines = dewarpEnabled,
+                  strongDewarp = strongDewarpEnabled,
+                  maxOutDim = 1800,
+                ),
+            )
+          val outPath = saveBitmapToCache(context, rendered.bitmap)
+          rendered.bitmap.recycle()
+
+          val summary =
+            buildStraightenSummary(
+              autoCropped = useAutoCrop,
+              deskewDeg = rendered.deskewDeg,
+              dewarpPx = rendered.dewarpPx,
+              strongDewarp = strongDewarpEnabled,
+              batchStabilized = rescued,
+            )
+          ProcessedPageResult(
+            processedPath = outPath,
+            detectedCorners = finalCorners,
+            straightenSummary = summary,
+          )
+        } finally {
+          bitmap.recycle()
+        }
+      }
+    }
+
+  /**
    * Re-renders an existing scanned page with explicit 4 corners, rotation, filters, and manual sliders.
    */
   suspend fun processPage(
@@ -159,9 +268,14 @@ object ImageProcessor {
     deskewDeg: Float,
     dewarpPx: Int,
     strongDewarp: Boolean,
+    batchStabilized: Boolean = false,
   ): String {
     val parts = buildList {
-      if (autoCropped) add("Tự bắt 4 góc giấy") else add("Giữ toàn khung ảnh gốc")
+      when {
+        batchStabilized -> add("Tự bắt 4 góc giấy (khớp khung bộ)")
+        autoCropped -> add("Tự bắt 4 góc giấy")
+        else -> add("Giữ toàn khung ảnh gốc")
+      }
       if (abs(deskewDeg) >= 0.4f) add("Chỉnh nghiêng nhẹ ${deskewDeg}°")
       if (dewarpPx >= 6) {
         add(if (strongDewarp) "Làm phẳng mạnh ${dewarpPx}px" else "Làm phẳng nhẹ ${dewarpPx}px")
