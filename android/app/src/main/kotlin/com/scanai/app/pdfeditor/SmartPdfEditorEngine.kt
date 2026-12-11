@@ -35,6 +35,33 @@ enum class PdfTextColorPreset(val labelVi: String, val argb: Int) {
   RED_INK("Đỏ", 0xFFC62828.toInt()),
 }
 
+enum class PdfFontFamily(val labelVi: String) {
+  SANS_CLASSIC("Arial"),
+  SERIF("Times"),
+  BE_VIETNAM("BeVN"),
+  MONOSPACE("Mono"),
+  ;
+
+  fun next(): PdfFontFamily {
+    val all = entries
+    return all[(ordinal + 1) % all.size]
+  }
+}
+
+/**
+ * Pixel-exact typography properties measured directly from the original PDF line bitmap before whiteout.
+ */
+data class SampledLineStyle(
+  val fontFamily: PdfFontFamily,
+  val fontSizeRatio: Float,
+  val matchedScaleX: Float,
+  val isBold: Boolean,
+  val textColorArgb: Int,
+  val bgColorArgb: Int,
+  val baselineOffsetNorm: Float?,
+  val maxRightNorm: Float?,
+)
+
 /**
  * An OCR-detected text line on a PDF page, stored in normalized page coordinates (0f..1f)
  * so preview touch mapping and PDF export coordinates match 100% identically at any zoom.
@@ -62,10 +89,14 @@ data class PdfTextOverlay(
   val widthNorm: Float,
   val heightNorm: Float,
   val fontSizeRatio: Float, // textSizePx / pageHeightPx
+  val matchedScaleX: Float = 1f, // Horizontal width ratio matched to original PDF font (Arial/Calibri/Times)
   val isBold: Boolean = false,
-  val useSerifFont: Boolean = false,
+  val fontFamily: PdfFontFamily = PdfFontFamily.SANS_CLASSIC,
   val autoFitWidth: Boolean = true,
+  val baselineOffsetNorm: Float? = null,
+  val maxRightNorm: Float? = null,
   val textColorArgb: Int = PdfTextColorPreset.SCAN_INK.argb,
+  val sampledInkColorArgb: Int? = null,
   val fillBackground: Boolean = true,
   val bgColorArgb: Int = Color.WHITE,
   val isWhiteoutOnly: Boolean = false,
@@ -76,6 +107,7 @@ data class PdfEditorSession(
   val cachedPdfFile: File,
   val displayName: String,
   val pageCount: Int,
+  val defaultFontFamily: PdfFontFamily = PdfFontFamily.SANS_CLASSIC,
 )
 
 data class RenderedPdfPage(
@@ -124,14 +156,76 @@ object SmartPdfEditorEngine {
     }
   }
 
-  private fun resolveTypeface(isBold: Boolean, useSerif: Boolean): Typeface {
-    if (useSerif) {
-      return Typeface.create(Typeface.SERIF, if (isBold) Typeface.BOLD else Typeface.NORMAL)
+  private fun resolveTypeface(fontFamily: PdfFontFamily, isBold: Boolean): Typeface {
+    val style = if (isBold) Typeface.BOLD else Typeface.NORMAL
+    return when (fontFamily) {
+      PdfFontFamily.SANS_CLASSIC -> Typeface.create(Typeface.SANS_SERIF, style)
+      PdfFontFamily.SERIF -> Typeface.create(Typeface.SERIF, style)
+      PdfFontFamily.MONOSPACE -> Typeface.create(Typeface.MONOSPACE, style)
+      PdfFontFamily.BE_VIETNAM ->
+        if (isBold) (cachedBoldTypeface ?: Typeface.DEFAULT_BOLD)
+        else (cachedRegularTypeface ?: Typeface.SANS_SERIF)
     }
-    return if (isBold) {
-      cachedBoldTypeface ?: Typeface.DEFAULT_BOLD
-    } else {
-      cachedRegularTypeface ?: Typeface.SANS_SERIF
+  }
+
+  /**
+   * Scans raw PDF bytes (first ~1.5 MB) for embedded `/BaseFont /...` declarations to identify
+   * whether the original PDF uses classic sans-serif (Arial/Calibri/Helvetica), serif (Times New Roman),
+   * geometric (Be Vietnam), or monospace (Courier) — preserving original document typography automatically!
+   */
+  fun detectDominantPdfFontFamily(pdfFile: File): PdfFontFamily {
+    return runCatching {
+      val maxRead = min(pdfFile.length(), 1_500_000L).toInt()
+      if (maxRead <= 0) return@runCatching PdfFontFamily.SANS_CLASSIC
+      val bytes = ByteArray(maxRead)
+      pdfFile.inputStream().use { input ->
+        var off = 0
+        while (off < maxRead) {
+          val n = input.read(bytes, off, maxRead - off)
+          if (n <= 0) break
+          off += n
+        }
+      }
+      detectDominantPdfFontFamilyFromMetadata(String(bytes, Charsets.ISO_8859_1))
+    }.getOrDefault(PdfFontFamily.SANS_CLASSIC)
+  }
+
+  internal fun detectDominantPdfFontFamilyFromMetadata(rawLatin1Text: String): PdfFontFamily {
+    val regex = Regex("/BaseFont\\s*/(?:[A-Z]{6}\\+)?([A-Za-z0-9_,\\-]+)")
+    var serifVotes = 0
+    var sansVotes = 0
+    var monoVotes = 0
+    var beVnVotes = 0
+    for (m in regex.findAll(rawLatin1Text)) {
+      val name = m.groupValues[1].lowercase()
+      when {
+        name.contains("times") ||
+          name.contains("serif") && !name.contains("sans") ||
+          name.contains("georgia") ||
+          name.contains("cambria") ||
+          name.contains("garamond") ||
+          name.contains("palatino") ||
+          name.contains("minion") -> serifVotes++
+        name.contains("courier") || name.contains("consolas") || name.contains("mono") -> monoVotes++
+        name.contains("bevietnam") || name.contains("montserrat") || name.contains("quicksand") -> beVnVotes++
+        name.contains("arial") ||
+          name.contains("helvetica") ||
+          name.contains("calibri") ||
+          name.contains("tahoma") ||
+          name.contains("roboto") ||
+          name.contains("segoe") ||
+          name.contains("verdana") ||
+          name.contains("sans") ||
+          name.contains("inter") -> sansVotes++
+      }
+    }
+    val maxVotes = max(max(serifVotes, sansVotes), max(monoVotes, beVnVotes))
+    if (maxVotes == 0) return PdfFontFamily.SANS_CLASSIC
+    return when (maxVotes) {
+      sansVotes -> PdfFontFamily.SANS_CLASSIC
+      serifVotes -> PdfFontFamily.SERIF
+      beVnVotes -> PdfFontFamily.BE_VIETNAM
+      else -> PdfFontFamily.MONOSPACE
     }
   }
 
@@ -150,10 +244,12 @@ object SmartPdfEditorEngine {
         }
       if (count <= 0) error("File PDF không có trang nào hợp lệ.")
 
+      val dominantFont = detectDominantPdfFontFamily(cached)
       PdfEditorSession(
         cachedPdfFile = cached,
         displayName = displayName,
         pageCount = count,
+        defaultFontFamily = dominantFont,
       )
     }
 
@@ -165,7 +261,13 @@ object SmartPdfEditorEngine {
           PdfRenderer(pfd).use { it.pageCount }
         }
       if (count <= 0) error("File PDF không có trang nào hợp lệ.")
-      PdfEditorSession(cachedPdfFile = file, displayName = file.name, pageCount = count)
+      val dominantFont = detectDominantPdfFontFamily(file)
+      PdfEditorSession(
+        cachedPdfFile = file,
+        displayName = file.name,
+        pageCount = count,
+        defaultFontFamily = dominantFont,
+      )
     }
 
   /**
@@ -339,6 +441,249 @@ object SmartPdfEditorEngine {
   }
 
   /**
+   * Pure-math ink color estimator from dark foreground pixels inside a text bounding box.
+   * Selects the 18th–42nd percentile darkest ink pixels so anti-aliased gray fringes are ignored
+   * while matching the true ink tone of the original PDF (e.g. charcoal #383838 or crisp #000000).
+   */
+  internal fun computeInkColorFromSamples(inkArgbSamples: List<Int>): Int {
+    if (inkArgbSamples.isEmpty()) return PdfTextColorPreset.SCAN_INK.argb
+    val sortedByLuma =
+      inkArgbSamples.sortedBy { c ->
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        r * 299 + g * 587 + b * 114
+      }
+    val lo = ((sortedByLuma.size * 0.18).toInt()).coerceIn(0, sortedByLuma.lastIndex)
+    val hi = ((sortedByLuma.size * 0.42).toInt()).coerceIn(lo, sortedByLuma.lastIndex)
+    var sumR = 0
+    var sumG = 0
+    var sumB = 0
+    var cnt = 0
+    for (i in lo..hi) {
+      val c = sortedByLuma[i]
+      sumR += (c shr 16) and 0xFF
+      sumG += (c shr 8) and 0xFF
+      sumB += c and 0xFF
+      cnt++
+    }
+    if (cnt == 0) return PdfTextColorPreset.SCAN_INK.argb
+    return (0xFF shl 24) or ((sumR / cnt) shl 16) or ((sumG / cnt) shl 8) or (sumB / cnt)
+  }
+
+  /**
+   * Measures the EXACT visual typography of an original OCR-detected text line directly from the
+   * high-resolution page bitmap BEFORE whiteout covers it:
+   * - Exact paper background color & exact original ink color
+   * - Exact tight glyph ink height, width & vertical baseline position
+   * - Auto-detected Bold vs Regular stroke thickness
+   * - Pixel-matched `fontSizeRatio` and `matchedScaleX` via `Paint.getTextBounds(originalText)`
+   * - Table cell right border (`maxRightNorm`) so editing to a slightly longer string keeps 100% of
+   *   the original font size without shrinking unless it actually reaches the next column line!
+   */
+  fun sampleOriginalTextStyle(
+    bitmap: Bitmap,
+    line: DetectedTextLine,
+    defaultFontFamily: PdfFontFamily = PdfFontFamily.SANS_CLASSIC,
+  ): SampledLineStyle {
+    val bgColor =
+      sampleSmartBackgroundColor(bitmap, line.leftNorm, line.topNorm, line.widthNorm, line.heightNorm)
+    val w = bitmap.width
+    val h = bitmap.height
+    val fallbackSizeRatio = estimateFontSizeRatio(line.heightNorm)
+    if (w < 16 || h < 16 || line.text.isBlank()) {
+      return SampledLineStyle(
+        fontFamily = defaultFontFamily,
+        fontSizeRatio = fallbackSizeRatio,
+        matchedScaleX = 1f,
+        isBold = false,
+        textColorArgb = PdfTextColorPreset.SCAN_INK.argb,
+        bgColorArgb = bgColor,
+        baselineOffsetNorm = null,
+        maxRightNorm = null,
+      )
+    }
+
+    val bgR = (bgColor shr 16) and 0xFF
+    val bgG = (bgColor shr 8) and 0xFF
+    val bgB = bgColor and 0xFF
+    val bgLuma = (bgR * 299 + bgG * 587 + bgB * 114) / 1000
+    val inkLumaCutoff = (bgLuma - 34).coerceIn(30, 210)
+
+    val x0 = (line.leftNorm * w).roundToInt().coerceIn(0, w - 1)
+    val y0 = (line.topNorm * h).roundToInt().coerceIn(0, h - 1)
+    val x1 = ((line.leftNorm + line.widthNorm) * w).roundToInt().coerceIn(x0 + 1, w)
+    val y1 = ((line.topNorm + line.heightNorm) * h).roundToInt().coerceIn(y0 + 1, h)
+    val bw = x1 - x0
+    val bh = y1 - y0
+    if (bw < 4 || bh < 4) {
+      return SampledLineStyle(
+        fontFamily = defaultFontFamily,
+        fontSizeRatio = fallbackSizeRatio,
+        matchedScaleX = 1f,
+        isBold = false,
+        textColorArgb = PdfTextColorPreset.SCAN_INK.argb,
+        bgColorArgb = bgColor,
+        baselineOffsetNorm = null,
+        maxRightNorm = null,
+      )
+    }
+
+    val pixels = IntArray(bw * bh)
+    bitmap.getPixels(pixels, 0, bw, x0, y0, bw, bh)
+
+    val inkSamples = ArrayList<Int>(bw * bh / 4)
+    val rowInkCount = IntArray(bh)
+    val colInkCount = IntArray(bw)
+    val isInk = BooleanArray(bw * bh)
+
+    for (ry in 0 until bh) {
+      val rowOff = ry * bw
+      for (rx in 0 until bw) {
+        val c = pixels[rowOff + rx]
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        val luma = (r * 299 + g * 587 + b * 114) / 1000
+        if (luma <= inkLumaCutoff) {
+          isInk[rowOff + rx] = true
+          rowInkCount[ry]++
+          colInkCount[rx]++
+          inkSamples.add(c)
+        }
+      }
+    }
+
+    val sampledInkColor = computeInkColorFromSamples(inkSamples)
+
+    // Tight vertical & horizontal ink bounds (ignore isolated 1px speckles or edge table border lines)
+    val minRowInk = max(2, bw / 80)
+    // Skip any full-width horizontal table border touching the extreme top/bottom row (> 80% dark)
+    val maxRowInk = (bw * 0.80f).roundToInt().coerceAtLeast(minRowInk + 2)
+    var inkTop = 0
+    while (inkTop < bh && (rowInkCount[inkTop] < minRowInk || rowInkCount[inkTop] > maxRowInk)) inkTop++
+    var inkBottom = bh - 1
+    while (inkBottom > inkTop && (rowInkCount[inkBottom] < minRowInk || rowInkCount[inkBottom] > maxRowInk)) inkBottom--
+
+    val maxColInk = (bh * 0.85f).roundToInt().coerceAtLeast(3)
+    var inkLeft = 0
+    while (inkLeft < bw && (colInkCount[inkLeft] < 1 || colInkCount[inkLeft] > maxColInk)) inkLeft++
+    var inkRight = bw - 1
+    while (inkRight > inkLeft && (colInkCount[inkRight] < 1 || colInkCount[inkRight] > maxColInk)) inkRight--
+
+    val inkHeightPx = (inkBottom - inkTop + 1).toFloat()
+    val inkWidthPx = (inkRight - inkLeft + 1).toFloat()
+
+    // Detect Bold vs Regular via median horizontal ink stroke width across the middle 60% of glyph height
+    var isBold = false
+    if (inkHeightPx >= 11f && inkWidthPx >= 16f) {
+      val runLengths = ArrayList<Int>(128)
+      val scanY0 = (inkTop + inkHeightPx * 0.20f).roundToInt().coerceIn(0, bh - 1)
+      val scanY1 = (inkTop + inkHeightPx * 0.80f).roundToInt().coerceIn(scanY0, bh - 1)
+      for (ry in scanY0..scanY1) {
+        val rowOff = ry * bw
+        var run = 0
+        for (rx in inkLeft..inkRight) {
+          if (isInk[rowOff + rx]) {
+            run++
+          } else if (run > 0) {
+            if (run <= inkHeightPx * 0.45f) runLengths.add(run)
+            run = 0
+          }
+        }
+        if (run in 1..(inkHeightPx * 0.45f).toInt()) runLengths.add(run)
+      }
+      if (runLengths.size >= 8) {
+        runLengths.sort()
+        val medianStroke = runLengths[runLengths.size / 2].toFloat()
+        val strokeRatio = medianStroke / inkHeightPx
+        isBold = strokeRatio >= 0.125f
+      }
+    }
+
+    // Match exact font size & horizontal width ratio against the actual original glyph ink pixels!
+    var matchedSizeRatio = fallbackSizeRatio
+    var matchedScaleX = 1f
+    var baselineOffsetNorm: Float? = null
+
+    if (inkHeightPx >= 6f && inkHeightPx <= bh * 1.15f) {
+      val refSize = 100f
+      val refPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+          typeface = resolveTypeface(defaultFontFamily, isBold)
+          textSize = refSize
+          textScaleX = 1f
+        }
+      val refBounds = Rect()
+      refPaint.getTextBounds(line.text, 0, line.text.length, refBounds)
+      val refH = refBounds.height().toFloat()
+      if (refH >= 12f) {
+        val exactTextSizePx = (refSize * (inkHeightPx / refH)).coerceIn(bh * 0.62f, bh * 1.30f)
+        matchedSizeRatio = (exactTextSizePx / h.toFloat()).coerceIn(0.007f, 0.11f)
+
+        val measuredRefW = refPaint.measureText(line.text)
+        val measuredAtSizeW = measuredRefW * (exactTextSizePx / refSize)
+        if (measuredAtSizeW >= 12f && inkWidthPx >= 12f) {
+          matchedScaleX = (inkWidthPx / measuredAtSizeW).coerceIn(0.86f, 1.16f)
+        }
+
+        // Exact baseline position so drawn glyphs align vertically 1:1 with original text!
+        val baselineInBoxPx = inkTop - refBounds.top * (exactTextSizePx / refSize)
+        baselineOffsetNorm = (baselineInBoxPx / h.toFloat())
+      }
+    }
+
+    // Scan right from x1 to locate the table cell's right vertical border (so slightly longer edits
+    // keep 100% of the original font size instead of shrinking inside the old tight OCR box!)
+    val maxRightNorm = detectCellRightBorderNorm(bitmap, x1, y0 + inkTop, y0 + inkBottom, inkLumaCutoff)
+
+    return SampledLineStyle(
+      fontFamily = defaultFontFamily,
+      fontSizeRatio = matchedSizeRatio,
+      matchedScaleX = matchedScaleX,
+      isBold = isBold,
+      textColorArgb = sampledInkColor,
+      bgColorArgb = bgColor,
+      baselineOffsetNorm = baselineOffsetNorm,
+      maxRightNorm = maxRightNorm,
+    )
+  }
+
+  private fun detectCellRightBorderNorm(
+    bitmap: Bitmap,
+    startX: Int,
+    bandTop: Int,
+    bandBottom: Int,
+    inkLumaCutoff: Int,
+  ): Float {
+    val w = bitmap.width
+    val h = bitmap.height
+    val limitX = (w * 0.975f).roundToInt().coerceAtMost(w - 1)
+    val yLo = (bandTop - 4).coerceIn(0, h - 1)
+    val yHi = (bandBottom + 4).coerceIn(yLo + 1, h - 1)
+    val bandH = (yHi - yLo + 1).coerceAtLeast(1)
+    val borderMinDark = (bandH * 0.68f).roundToInt().coerceAtLeast(3)
+
+    // Skip small 4px buffer right after existing text before scanning for next column line
+    var x = (startX + 6).coerceAtMost(limitX)
+    while (x < limitX) {
+      var darkCnt = 0
+      var y = yLo
+      while (y <= yHi) {
+        val c = bitmap.getPixel(x, y)
+        val luma = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
+        if (luma <= inkLumaCutoff) darkCnt++
+        y += 2
+      }
+      if (darkCnt * 2 >= borderMinDark) {
+        return ((x - 4).coerceAtLeast(startX).toFloat() / w.toFloat()).coerceIn(0.05f, 0.975f)
+      }
+      x += 2
+    }
+    return 0.975f
+  }
+
+  /**
    * Auto-estimates normalized font size ratio (textSizePx / pageHeightPx) matching real printed
    * Vietnamese text height inside an ML Kit OCR boundingBox (avoids oversized overflowing text).
    */
@@ -444,31 +789,38 @@ object SmartPdfEditorEngine {
 
     if (!overlay.isWhiteoutOnly && overlay.text.isNotEmpty()) {
       val baseTextSize = (overlay.fontSizeRatio * pageHeightPx).coerceAtLeast(5.5f)
+      val baseScaleX = overlay.matchedScaleX.coerceIn(0.80f, 1.20f)
       val textPaint =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
           color = overlay.textColorArgb
-          typeface = resolveTypeface(overlay.isBold, overlay.useSerifFont)
+          typeface = resolveTypeface(overlay.fontFamily, overlay.isBold)
           textSize = baseTextSize
-          textScaleX = 1f
+          textScaleX = baseScaleX
         }
       val lines = overlay.text.split("\n")
       val boxWidth = (boxRight - boxLeft).coerceAtLeast(12f)
-      val maxLineRightBound = (pageLeftPx + pageWidthPx * 0.985f - boxLeft).coerceAtLeast(boxWidth)
-      val targetAvailWidth = if (overlay.autoFitWidth) boxWidth else maxLineRightBound
+      val maxLineRightBound = (pageLeftPx + pageWidthPx * 0.975f - boxLeft).coerceAtLeast(boxWidth)
+      val cellAvailWidth =
+        overlay.maxRightNorm?.let { maxR ->
+          (pageLeftPx + maxR * pageWidthPx - boxLeft).coerceAtLeast(boxWidth)
+        } ?: maxLineRightBound
+      val targetAvailWidth = if (overlay.autoFitWidth) cellAvailWidth else maxLineRightBound
 
       val longestLineWidth = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
       if (longestLineWidth > targetAvailWidth) {
-        val (fittedSize, fittedScaleX) =
+        val (fittedSize, fittedScaleRatio) =
           computeFittedFontMetrics(baseTextSize, longestLineWidth, targetAvailWidth)
         textPaint.textSize = fittedSize
-        textPaint.textScaleX = fittedScaleX
+        textPaint.textScaleX = (baseScaleX * fittedScaleRatio).coerceIn(0.76f, 1.20f)
       }
 
       val fm = textPaint.fontMetrics
       val lineHeight = (fm.descent - fm.ascent) * 1.12f
       val boxHeight = boxBottom - boxTop
       val baselineY =
-        if (lines.size == 1) {
+        if (lines.size == 1 && overlay.baselineOffsetNorm != null) {
+          boxTop + overlay.baselineOffsetNorm * pageHeightPx
+        } else if (lines.size == 1) {
           boxTop + (boxHeight - (fm.descent - fm.ascent)) * 0.5f - fm.ascent
         } else {
           boxTop - fm.ascent

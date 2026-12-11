@@ -86,4 +86,39 @@ class SmartPdfEditorMathTest {
     assertTrue("Expected fitted width <= 200px, got ${260f * effectiveRatio}", 260f * effectiveRatio <= 201f)
     assertTrue("scaleX must remain readable (>= 0.90)", scaleX >= 0.899f)
   }
+
+  @Test
+  fun detectsDominantPdfFontFamilyFromEmbeddedBaseFontMetadata() {
+    assertEquals(
+      PdfFontFamily.SANS_CLASSIC,
+      SmartPdfEditorEngine.detectDominantPdfFontFamilyFromMetadata("/BaseFont /ABCDEF+ArialMT /BaseFont /BCDEFG+Arial-BoldMT"),
+    )
+    assertEquals(
+      PdfFontFamily.SERIF,
+      SmartPdfEditorEngine.detectDominantPdfFontFamilyFromMetadata("/BaseFont /ABCDE1+TimesNewRomanPSMT /BaseFont /Times-Bold"),
+    )
+    assertEquals(
+      PdfFontFamily.MONOSPACE,
+      SmartPdfEditorEngine.detectDominantPdfFontFamilyFromMetadata("/BaseFont /CourierNewPSMT"),
+    )
+    assertEquals(
+      PdfFontFamily.SANS_CLASSIC,
+      SmartPdfEditorEngine.detectDominantPdfFontFamilyFromMetadata("scanned-image-only-pdf-no-basefont"),
+    )
+  }
+
+  @Test
+  fun inkColorSamplerMatchesOriginalCharcoalInkIgnoringAntiAliasHalo() {
+    val charcoalInk = (0xFF shl 24) or (56 shl 16) or (56 shl 8) or 56
+    val antiAliasFringe = (0xFF shl 24) or (175 shl 16) or (175 shl 8) or 175
+    val samples = List(60) { charcoalInk } + List(40) { antiAliasFringe }
+
+    val sampled = SmartPdfEditorEngine.computeInkColorFromSamples(samples)
+    val r = (sampled shr 16) and 0xFF
+    val g = (sampled shr 8) and 0xFF
+    val b = sampled and 0xFF
+    assertEquals(56, r)
+    assertEquals(56, g)
+    assertEquals(56, b)
+  }
 }

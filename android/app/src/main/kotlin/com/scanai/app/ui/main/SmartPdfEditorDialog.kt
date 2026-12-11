@@ -104,6 +104,7 @@ import androidx.core.content.FileProvider
 import com.scanai.app.pdfeditor.DetectedTextLine
 import com.scanai.app.pdfeditor.PdfEditExportResult
 import com.scanai.app.pdfeditor.PdfEditorSession
+import com.scanai.app.pdfeditor.PdfFontFamily
 import com.scanai.app.pdfeditor.PdfTextColorPreset
 import com.scanai.app.pdfeditor.PdfTextOverlay
 import com.scanai.app.pdfeditor.RenderedPdfPage
@@ -627,6 +628,7 @@ fun SmartPdfEditorDialog(
                                   widthNorm = rw,
                                   heightNorm = rh,
                                   fontSizeRatio = SmartPdfEditorEngine.estimateFontSizeRatio(rh),
+                                  fontFamily = session?.defaultFontFamily ?: PdfFontFamily.SANS_CLASSIC,
                                   fillBackground = true,
                                   bgColorArgb = sampledBg,
                                   isWhiteoutOnly = latestWhiteoutOnRegion,
@@ -666,13 +668,11 @@ fun SmartPdfEditorDialog(
                                 if (existing != null) {
                                   selectedOverlayId = existing.id
                                 } else {
-                                  val sampledBg =
-                                    SmartPdfEditorEngine.sampleSmartBackgroundColor(
-                                      page.bitmap,
-                                      hitLine.leftNorm,
-                                      hitLine.topNorm,
-                                      hitLine.widthNorm,
-                                      hitLine.heightNorm,
+                                  val sampledStyle =
+                                    SmartPdfEditorEngine.sampleOriginalTextStyle(
+                                      bitmap = page.bitmap,
+                                      line = hitLine,
+                                      defaultFontFamily = session?.defaultFontFamily ?: PdfFontFamily.SANS_CLASSIC,
                                     )
                                   val created =
                                     PdfTextOverlay(
@@ -683,9 +683,16 @@ fun SmartPdfEditorDialog(
                                       topNorm = hitLine.topNorm,
                                       widthNorm = hitLine.widthNorm,
                                       heightNorm = hitLine.heightNorm,
-                                      fontSizeRatio = SmartPdfEditorEngine.estimateFontSizeRatio(hitLine.heightNorm),
+                                      fontSizeRatio = sampledStyle.fontSizeRatio,
+                                      matchedScaleX = sampledStyle.matchedScaleX,
+                                      isBold = sampledStyle.isBold,
+                                      fontFamily = sampledStyle.fontFamily,
+                                      baselineOffsetNorm = sampledStyle.baselineOffsetNorm,
+                                      maxRightNorm = sampledStyle.maxRightNorm,
+                                      textColorArgb = sampledStyle.textColorArgb,
+                                      sampledInkColorArgb = sampledStyle.textColorArgb,
                                       fillBackground = true,
-                                      bgColorArgb = sampledBg,
+                                      bgColorArgb = sampledStyle.bgColorArgb,
                                       sourceOcrLineId = hitLine.id,
                                     )
                                   updateOverlay(created, recordUndo = true)
@@ -875,18 +882,18 @@ fun SmartPdfEditorDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
                 SmallEditorActionBtn(
-                  icon = Icons.Default.TextDecrease,
+                  icon = null,
                   label = "A-",
                   onClick = {
-                    val nextRatio = (sel.fontSizeRatio * 0.90f).coerceIn(0.006f, 0.14f)
+                    val nextRatio = (sel.fontSizeRatio * 0.92f).coerceIn(0.006f, 0.14f)
                     updateOverlay(sel.copy(fontSizeRatio = nextRatio, autoFitWidth = false), recordUndo = true)
                   },
                 )
                 SmallEditorActionBtn(
-                  icon = Icons.Default.TextIncrease,
+                  icon = null,
                   label = "A+",
                   onClick = {
-                    val nextRatio = (sel.fontSizeRatio * 1.11f).coerceIn(0.006f, 0.14f)
+                    val nextRatio = (sel.fontSizeRatio * 1.09f).coerceIn(0.006f, 0.14f)
                     updateOverlay(sel.copy(fontSizeRatio = nextRatio, autoFitWidth = false), recordUndo = true)
                   },
                 )
@@ -897,13 +904,33 @@ fun SmartPdfEditorDialog(
                   onClick = { updateOverlay(sel.copy(isBold = !sel.isBold), recordUndo = true) },
                 )
                 SmallEditorActionBtn(
-                  icon = Icons.Default.TextIncrease,
-                  label = if (sel.useSerifFont) "Font Times" else "Font In",
-                  selected = sel.useSerifFont,
-                  onClick = { updateOverlay(sel.copy(useSerifFont = !sel.useSerifFont), recordUndo = true) },
+                  icon = null,
+                  label = "Font: ${sel.fontFamily.labelVi}",
+                  selected = sel.fontFamily != (session?.defaultFontFamily ?: PdfFontFamily.SANS_CLASSIC),
+                  onClick = {
+                    updateOverlay(sel.copy(fontFamily = sel.fontFamily.next()), recordUndo = true)
+                  },
                 )
 
-                // 4 Ink Color Swatches
+                // Auto-sampled original ink color swatch (if distinct from presets) + 4 standard ink presets
+                val sampledOrigInk = sel.sampledInkColorArgb
+                if (sampledOrigInk != null && PdfTextColorPreset.entries.none { it.argb == sampledOrigInk }) {
+                  val isOrigSelected = sel.textColorArgb == sampledOrigInk
+                  Box(
+                    modifier =
+                      Modifier.size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(sampledOrigInk))
+                        .border(
+                          width = if (isOrigSelected) 2.5.dp else 1.dp,
+                          color = if (isOrigSelected) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                          shape = CircleShape,
+                        )
+                        .clickable {
+                          updateOverlay(sel.copy(textColorArgb = sampledOrigInk), recordUndo = true)
+                        },
+                  )
+                }
                 PdfTextColorPreset.entries.forEach { preset ->
                   val isColorSelected = sel.textColorArgb == preset.argb
                   Box(
@@ -972,10 +999,11 @@ fun SmartPdfEditorDialog(
                         widthNorm = 0.42f,
                         heightNorm = 0.030f,
                         fontSizeRatio = 0.018f,
+                        fontFamily = session?.defaultFontFamily ?: PdfFontFamily.SANS_CLASSIC,
                         autoFitWidth = false,
                         fillBackground = false,
                         bgColorArgb = AndroidColor.WHITE,
-                        textColorArgb = PdfTextColorPreset.BLACK.argb,
+                        textColorArgb = PdfTextColorPreset.SCAN_INK.argb,
                       )
                     updateOverlay(newOverlay, recordUndo = true)
                     selectedOverlayId = newOverlay.id
@@ -1052,7 +1080,7 @@ fun SmartPdfEditorDialog(
 
 @Composable
 private fun SmallEditorActionBtn(
-  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  icon: androidx.compose.ui.graphics.vector.ImageVector?,
   label: String,
   selected: Boolean = false,
   danger: Boolean = false,
@@ -1080,7 +1108,9 @@ private fun SmallEditorActionBtn(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-      Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(16.dp))
+      if (icon != null) {
+        Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(16.dp))
+      }
       Text(label, color = fg, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
     }
   }
