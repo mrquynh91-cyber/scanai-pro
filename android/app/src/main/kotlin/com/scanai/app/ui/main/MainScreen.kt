@@ -458,6 +458,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       onSaveOtaConfig = { src, tok, auto -> viewModel.updateOtaConfig(src, tok, auto) },
       onCheckOtaNow = { src, tok -> viewModel.checkOtaUpdateManual(src, tok) },
       onDownloadOta = { rel -> viewModel.downloadAndInstallOta(rel) },
+      onCancelOtaDownload = { rel -> viewModel.cancelOtaDownload(rel) },
+      onOpenOtaInBrowser = { rel -> viewModel.openOtaInBrowser(rel) },
       onInstallOtaApk = { file -> viewModel.installDownloadedApk(file) },
       onDismiss = { showSettingsDialog = false },
       onSave = { model, url, token, personalKey ->
@@ -501,6 +503,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       otaState = uiState.otaState,
       onDismiss = { viewModel.dismissOtaStartupPrompt() },
       onDownload = { rel -> viewModel.downloadAndInstallOta(rel) },
+      onCancelDownload = { rel -> viewModel.cancelOtaDownload(rel) },
+      onOpenInBrowser = { rel -> viewModel.openOtaInBrowser(rel) },
       onInstall = { file -> viewModel.installDownloadedApk(file) },
     )
   }
@@ -1898,6 +1902,8 @@ private fun BackendSettingsDialog(
   onSaveOtaConfig: (String, String, Boolean) -> Unit,
   onCheckOtaNow: (String, String) -> Unit,
   onDownloadOta: (com.scanai.app.ota.OtaReleaseInfo) -> Unit,
+  onCancelOtaDownload: (com.scanai.app.ota.OtaReleaseInfo) -> Unit,
+  onOpenOtaInBrowser: (com.scanai.app.ota.OtaReleaseInfo) -> Unit,
   onInstallOtaApk: (File) -> Unit,
   onDismiss: () -> Unit,
   onSave: (String, String, String, String) -> Unit,
@@ -2135,6 +2141,8 @@ private fun BackendSettingsDialog(
           onSaveOtaConfig = onSaveOtaConfig,
           onCheckNow = onCheckOtaNow,
           onDownloadRelease = onDownloadOta,
+          onCancelDownload = onCancelOtaDownload,
+          onOpenInBrowser = onOpenOtaInBrowser,
           onInstallApk = onInstallOtaApk,
         )
       }

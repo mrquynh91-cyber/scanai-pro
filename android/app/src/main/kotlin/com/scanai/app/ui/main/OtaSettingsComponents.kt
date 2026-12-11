@@ -58,6 +58,8 @@ fun OtaSettingsSection(
   onSaveOtaConfig: (source: String, token: String, autoCheck: Boolean) -> Unit,
   onCheckNow: (source: String, token: String) -> Unit,
   onDownloadRelease: (OtaReleaseInfo) -> Unit,
+  onCancelDownload: (OtaReleaseInfo) -> Unit = {},
+  onOpenInBrowser: (OtaReleaseInfo) -> Unit = {},
   onInstallApk: (File) -> Unit,
 ) {
   var sourceInput by remember(currentSource) { mutableStateOf(currentSource) }
@@ -169,22 +171,51 @@ fun OtaSettingsSection(
               Spacer(Modifier.width(6.dp))
               Text("Tải & Cài đặt ngay")
             }
+            OutlinedButton(
+              onClick = { onOpenInBrowser(otaState.release) },
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Text("Tải trực tiếp qua Chrome", color = tealPrimary, style = MaterialTheme.typography.labelMedium)
+            }
           }
         }
       }
       is OtaUpdateState.Downloading -> {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
             "Đang tải ${otaState.release.tagName}: ${otaState.progressPercent}% (${PdfToolkit.formatSize(otaState.downloadedBytes)} / ${PdfToolkit.formatSize(otaState.totalBytes)})",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
             color = tealPrimary,
           )
+          if (otaState.statusNote.isNotBlank()) {
+            Text(
+              otaState.statusNote,
+              style = MaterialTheme.typography.labelSmall,
+              color = Color(0xFF475569),
+            )
+          }
           LinearProgressIndicator(
             progress = { otaState.progressPercent / 100f },
             modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
             color = tealPrimary,
           )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+              onClick = { onOpenInBrowser(otaState.release) },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Text("Tải qua Chrome", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = { onCancelDownload(otaState.release) },
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Text("Hủy", color = Color(0xFFDC2626), style = MaterialTheme.typography.labelSmall)
+            }
+          }
         }
       }
       is OtaUpdateState.ReadyToInstall -> {
@@ -198,11 +229,32 @@ fun OtaSettingsSection(
         }
       }
       is OtaUpdateState.Error -> {
-        Text(
-          "⚠️ ${otaState.message}",
-          style = MaterialTheme.typography.labelSmall,
-          color = Color(0xFFDC2626),
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            "⚠️ ${otaState.message}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color(0xFFDC2626),
+          )
+          otaState.release?.let { rel ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Button(
+                onClick = { onDownloadRelease(rel) },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = tealPrimary),
+              ) {
+                Text("Thử lại", style = MaterialTheme.typography.labelSmall)
+              }
+              OutlinedButton(
+                onClick = { onOpenInBrowser(rel) },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+              ) {
+                Text("Tải qua Chrome", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+              }
+            }
+          }
+        }
       }
     }
 
@@ -266,6 +318,8 @@ fun OtaStartupUpdateDialog(
   otaState: OtaUpdateState,
   onDismiss: () -> Unit,
   onDownload: (OtaReleaseInfo) -> Unit,
+  onCancelDownload: (OtaReleaseInfo) -> Unit = {},
+  onOpenInBrowser: (OtaReleaseInfo) -> Unit = {},
   onInstall: (File) -> Unit,
 ) {
   when (otaState) {
@@ -287,7 +341,10 @@ fun OtaStartupUpdateDialog(
           Button(onClick = { onDownload(otaState.release) }) { Text("Cập nhật ngay") }
         },
         dismissButton = {
-          TextButton(onClick = onDismiss) { Text("Để sau") }
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { onOpenInBrowser(otaState.release) }) { Text("Tải Chrome") }
+            TextButton(onClick = onDismiss) { Text("Để sau") }
+          }
         },
       )
     }
@@ -305,9 +362,25 @@ fun OtaStartupUpdateDialog(
               "${otaState.progressPercent}% (${PdfToolkit.formatSize(otaState.downloadedBytes)} / ${PdfToolkit.formatSize(otaState.totalBytes)})",
               style = MaterialTheme.typography.bodySmall,
             )
+            if (otaState.statusNote.isNotBlank()) {
+              Text(
+                otaState.statusNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF475569),
+              )
+            }
           }
         },
-        confirmButton = {},
+        confirmButton = {
+          TextButton(onClick = { onOpenInBrowser(otaState.release) }) {
+            Text("Tải qua Chrome")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { onCancelDownload(otaState.release) }) {
+            Text("Hủy", color = Color(0xFFDC2626))
+          }
+        },
       )
     }
     is OtaUpdateState.ReadyToInstall -> {
@@ -320,6 +393,29 @@ fun OtaStartupUpdateDialog(
         },
         dismissButton = {
           TextButton(onClick = onDismiss) { Text("Đóng") }
+        },
+      )
+    }
+    is OtaUpdateState.Error -> {
+      AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Không tải được bản cập nhật") },
+        text = { Text(otaState.message, style = MaterialTheme.typography.bodySmall) },
+        confirmButton = {
+          val rel = otaState.release
+          if (rel != null) {
+            Button(onClick = { onOpenInBrowser(rel) }) { Text("Tải qua Chrome") }
+          } else {
+            TextButton(onClick = onDismiss) { Text("Đóng") }
+          }
+        },
+        dismissButton = {
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            otaState.release?.let { rel ->
+              TextButton(onClick = { onDownload(rel) }) { Text("Thử lại") }
+            }
+            TextButton(onClick = onDismiss) { Text("Đóng") }
+          }
         },
       )
     }

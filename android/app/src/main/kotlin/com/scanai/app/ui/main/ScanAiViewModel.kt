@@ -155,6 +155,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
   private val audioRecorder = MeetingAudioRecorder(application)
   private val otaUpdater = OtaUpdater(application)
   private var recordingTimerJob: Job? = null
+  private var otaDownloadJob: Job? = null
   private val activeImageTasks = java.util.concurrent.atomic.AtomicInteger(0)
 
   private val _uiState =
@@ -1520,9 +1521,28 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun downloadAndInstallOta(release: OtaReleaseInfo) {
     val token = _uiState.value.otaToken
-    viewModelScope.launch {
-      val result = otaUpdater.downloadApk(release, token)
-      result.onSuccess { apkFile -> installDownloadedApk(apkFile) }
+    otaDownloadJob?.cancel()
+    otaDownloadJob =
+      viewModelScope.launch {
+        val result = otaUpdater.downloadApk(release, token)
+        result.onSuccess { apkFile -> installDownloadedApk(apkFile) }
+      }
+  }
+
+  fun cancelOtaDownload(release: OtaReleaseInfo? = null) {
+    otaUpdater.cancelDownload(release)
+    otaDownloadJob?.cancel()
+    otaDownloadJob = null
+  }
+
+  fun openOtaInBrowser(release: OtaReleaseInfo) {
+    cancelOtaDownload(release)
+    val intent = otaUpdater.createOpenBrowserDownloadIntent(release)
+    if (intent != null) {
+      runCatching { getApplication<Application>().startActivity(intent) }
+        .onFailure { e ->
+          _uiState.update { it.copy(errorMessage = "Không thể mở trình duyệt: ${e.message}") }
+        }
     }
   }
 
