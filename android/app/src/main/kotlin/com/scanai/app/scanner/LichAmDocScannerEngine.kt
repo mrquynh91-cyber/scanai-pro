@@ -2104,6 +2104,11 @@ object LichAmDocScannerEngine {
           labL
         }
 
+      // Pass 4b: Border-connected black edge strip, curled corner wedge & grainy desk corner cleaner
+      // Wipes dark desk borders/wedges clinging to the outer margin or curled corners to pure #FFFFFF
+      // without ever touching interior text, tables, barcodes, or red stamps!
+      cleanBlackScanBorders(finalL, labA, labB, outW, outH)
+
       for (p in 0 until totalPx) {
         dPixels[p] = labToArgb(finalL[p], labA[p], labB[p], opts.filterMode)
       }
@@ -2140,6 +2145,270 @@ object LichAmDocScannerEngine {
     }
 
     return ScanRenderOutput(bitmap = outBmp, deskewDeg = appliedDeskew, dewarpPx = appliedDewarpPx)
+  }
+
+  /**
+   * Post-warp border-connected black-rim, curled corner wedge & grainy desk corner eraser.
+   *
+   * Operates on a 4x4 superpixel grid (~2-5ms at 1800px) so salt-and-pepper grainy desk corners
+   * merge into solid border-connected blobs while remaining cleanly separated from printed text
+   * by the white paper margin.
+   *
+   * Safety guarantees:
+   * - Restricted strictly to the outer 5.5% edge band + 24% triangular corner pockets.
+   * - Interior-leak guard: if a border-touching component extends deeply past the safe margin zone
+   *   into the document interior (e.g. a real table border or dense dark graphic touching the frame),
+   *   it is NOT erased beyond the outermost 1% hairline rim.
+   * - Wipes both luminance (`finalL = 255f`) and chroma (`labA = 0f, labB = 0f`) so both B&W and
+   *   Color Enhanced modes produce clean snow-white `#FFFFFF` page margins.
+   */
+  internal fun cleanBlackScanBorders(
+    finalL: FloatArray,
+    labA: FloatArray?,
+    labB: FloatArray?,
+    w: Int,
+    h: Int,
+  ): Int {
+    if (w < 64 || h < 64 || finalL.size < w * h) return 0
+
+    val cs = 4
+    val gw = (w + cs - 1) / cs
+    val gh = (h + cs - 1) / cs
+    val totalCells = gw * gh
+    val darkCell = ByteArray(totalCells)
+    val softGrayCell = ByteArray(totalCells)
+
+    for (gy in 0 until gh) {
+      val y0 = gy * cs
+      val y1 = min(h, y0 + cs)
+      val cRow = gy * gw
+      for (gx in 0 until gw) {
+        val x0 = gx * cs
+        val x1 = min(w, x0 + cs)
+        var darkCnt = 0
+        var veryDarkCnt = 0
+        var lSum = 0f
+        var pCnt = 0
+        var y = y0
+        while (y < y1) {
+          val row = y * w
+          var x = x0
+          while (x < x1) {
+            val lv = finalL[row + x]
+            lSum += lv
+            pCnt++
+            if (lv < 236f) darkCnt++
+            if (lv < 200f) veryDarkCnt++
+            x++
+          }
+          y++
+        }
+        val cellIdx = cRow + gx
+        if (darkCnt >= 2 || veryDarkCnt >= 1) {
+          darkCell[cellIdx] = 1
+        }
+        if (pCnt > 0 && lSum / pCnt < 246f) {
+          softGrayCell[cellIdx] = 1
+        }
+      }
+    }
+
+    val invGw = 1f / max(1, gw - 1)
+    val invGh = 1f / max(1, gh - 1)
+
+    fun inSafeZone(gx: Int, gy: Int): Boolean {
+      val dX = min(gx, gw - 1 - gx) * invGw
+      val dY = min(gy, gh - 1 - gy) * invGh
+      if (dX <= 0.055f || dY <= 0.055f) return true
+      return (dX / 0.24f + dY / 0.24f) <= 1.0f
+    }
+
+    fun inTightSafeZone(gx: Int, gy: Int): Boolean {
+      val dX = min(gx, gw - 1 - gx) * invGw
+      val dY = min(gy, gh - 1 - gy) * invGh
+      if (dX <= 0.045f || dY <= 0.045f) return true
+      return (dX / 0.20f + dY / 0.20f) <= 1.0f
+    }
+
+    fun inOuterRim(gx: Int, gy: Int): Boolean {
+      val dX = min(gx, gw - 1 - gx) * invGw
+      val dY = min(gy, gh - 1 - gy) * invGh
+      return dX <= 0.010f || dY <= 0.010f
+    }
+
+    val visited = ByteArray(totalCells)
+    val eraseMask = ByteArray(totalCells)
+    val queue = IntArray(totalCells)
+    val compCells = IntArray(totalCells)
+
+    fun processSeed(sx: Int, sy: Int) {
+      val start = sy * gw + sx
+      if (darkCell[start].toInt() == 0 || visited[start].toInt() != 0) return
+
+      var qh = 0
+      var qt = 0
+      var compSize = 0
+      var touchedOuterBorder = false
+      var leakCells = 0
+
+      visited[start] = 1
+      queue[qt++] = start
+
+      while (qh < qt) {
+        val cur = queue[qh++]
+        compCells[compSize++] = cur
+        val cy = cur / gw
+        val cx = cur - cy * gw
+        if (cx == 0 || cx == gw - 1 || cy == 0 || cy == gh - 1) {
+          touchedOuterBorder = true
+        }
+        for (dy in -1..1) {
+          val ny = cy + dy
+          if (ny !in 0 until gh) continue
+          val nRow = ny * gw
+          for (dx in -1..1) {
+            if (dx == 0 && dy == 0) continue
+            val nx = cx + dx
+            if (nx !in 0 until gw) continue
+            val nIdx = nRow + nx
+            if (darkCell[nIdx].toInt() == 0) continue
+            if (inSafeZone(nx, ny)) {
+              if (visited[nIdx].toInt() == 0) {
+                visited[nIdx] = 1
+                queue[qt++] = nIdx
+              }
+            } else {
+              leakCells++
+            }
+          }
+        }
+      }
+
+      // If seed only touched the 2nd ring (gx=1/gw-2) without touching the outer 0-edge, require >= 4 cells
+      if (!touchedOuterBorder && compSize < 4) return
+
+      when {
+        leakCells == 0 -> {
+          // 100% isolated from interior content by white paper -> safe to wipe completely
+          for (i in 0 until compSize) eraseMask[compCells[i]] = 1
+        }
+        leakCells <= 3 && compSize >= 16 -> {
+          // Large dark border wedge barely grazed a tiny crease speck -> wipe tight margin zone
+          for (i in 0 until compSize) {
+            val c = compCells[i]
+            val cy = c / gw
+            val cx = c - cy * gw
+            if (inTightSafeZone(cx, cy)) eraseMask[c] = 1
+          }
+        }
+        else -> {
+          // Extends significantly into interior (possible real table/graphic) -> wipe outer 1% rim only
+          for (i in 0 until compSize) {
+            val c = compCells[i]
+            val cy = c / gw
+            val cx = c - cy * gw
+            if (inOuterRim(cx, cy)) eraseMask[c] = 1
+          }
+        }
+      }
+    }
+
+    // Seed along the outer 2-cell perimeter (covers 0..7px, catching dark borders even past 1-3px warp OOB)
+    for (gx in 0 until gw) {
+      processSeed(gx, 0)
+      if (gh > 1) processSeed(gx, 1)
+      if (gh > 2) processSeed(gx, gh - 2)
+      processSeed(gx, gh - 1)
+    }
+    for (gy in 1 until gh - 1) {
+      processSeed(0, gy)
+      if (gw > 1) processSeed(1, gy)
+      if (gw > 2) processSeed(gw - 2, gy)
+      processSeed(gw - 1, gy)
+    }
+
+    // 1-cell soft gray fringe cleanup right next to erased border wedges (eliminates gray shadow halo)
+    val fringeMask = eraseMask.copyOf()
+    for (gy in 0 until gh) {
+      val row = gy * gw
+      for (gx in 0 until gw) {
+        val idx = row + gx
+        if (eraseMask[idx].toInt() != 0 || softGrayCell[idx].toInt() == 0 || !inSafeZone(gx, gy)) continue
+        val touchesErased =
+          (gx > 0 && eraseMask[idx - 1].toInt() != 0) ||
+            (gx + 1 < gw && eraseMask[idx + 1].toInt() != 0) ||
+            (gy > 0 && eraseMask[idx - gw].toInt() != 0) ||
+            (gy + 1 < gh && eraseMask[idx + gw].toInt() != 0)
+        if (!touchesErased) continue
+        var touchesInteriorDark = false
+        for (dy in -1..1) {
+          val ny = gy + dy
+          if (ny !in 0 until gh) continue
+          for (dx in -1..1) {
+            val nx = gx + dx
+            if (nx !in 0 until gw) continue
+            if (!inSafeZone(nx, ny) && darkCell[ny * gw + nx].toInt() != 0) {
+              touchesInteriorDark = true
+            }
+          }
+        }
+        if (!touchesInteriorDark) fringeMask[idx] = 1
+      }
+    }
+
+    var erasedPixels = 0
+    for (gy in 0 until gh) {
+      val y0 = gy * cs
+      val y1 = min(h, y0 + cs)
+      val cRow = gy * gw
+      for (gx in 0 until gw) {
+        if (fringeMask[cRow + gx].toInt() == 0) continue
+        val x0 = gx * cs
+        val x1 = min(w, x0 + cs)
+        var y = y0
+        while (y < y1) {
+          val row = y * w
+          var x = x0
+          while (x < x1) {
+            val p = row + x
+            if (finalL[p] < 254.5f) {
+              finalL[p] = 255f
+              labA?.set(p, 0f)
+              labB?.set(p, 0f)
+              erasedPixels++
+            }
+            x++
+          }
+          y++
+        }
+      }
+    }
+
+    // Final 2px warp-boundary hairline sweep
+    for (x in 0 until w) {
+      for (y in intArrayOf(0, 1, h - 2, h - 1)) {
+        val p = y * w + x
+        if (finalL[p] < 200f) {
+          finalL[p] = 255f
+          labA?.set(p, 0f)
+          labB?.set(p, 0f)
+          erasedPixels++
+        }
+      }
+    }
+    for (y in 2 until h - 2) {
+      for (x in intArrayOf(0, 1, w - 2, w - 1)) {
+        val p = y * w + x
+        if (finalL[p] < 200f) {
+          finalL[p] = 255f
+          labA?.set(p, 0f)
+          labB?.set(p, 0f)
+          erasedPixels++
+        }
+      }
+    }
+
+    return erasedPixels
   }
 
   /* ==================== 3. RLSA 2D TEXT-LINE & MARGIN STRAIGHTENING ENGINE ==================== */

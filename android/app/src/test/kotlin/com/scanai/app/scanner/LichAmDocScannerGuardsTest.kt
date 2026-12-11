@@ -481,4 +481,80 @@ class LichAmDocScannerGuardsTest {
     val proposals = LichAmDocScannerEngine.computeBatchConsensusCorners(candidates)
     assertTrue("No page should be overridden when there is no stationary-camera consensus", proposals.all { it == null })
   }
+
+  @Test
+  fun cleanBlackScanBordersWipesEdgeStripsAndGrainyCornerWedgesWhilePreservingTextAndQr() {
+    val w = 400
+    val h = 560
+    val finalL = FloatArray(w * h) { 255f }
+    val labA = FloatArray(w * h) { 0f }
+    val labB = FloatArray(w * h) { 0f }
+
+    // 1. Thick black borders along all 4 edges (reproducing user's WPS Office screenshots)
+    for (y in 0..10) for (x in 0 until w) finalL[y * w + x] = 15f
+    for (y in 542 until h) for (x in 0 until w) finalL[y * w + x] = 18f
+    for (y in 0 until h) for (x in 0..8) finalL[y * w + x] = 12f
+    for (y in 0 until h) for (x in 388 until w) finalL[y * w + x] = 16f
+
+    // 2. Large top-right curled black wedge + salt-and-pepper grainy desk texture
+    for (y in 0..92) {
+      val startX = 320 + (y * 78) / 92
+      for (x in startX until w) {
+        val grainy = ((x + y) % 2 == 0)
+        finalL[y * w + x] = if (x > startX + 8 || grainy) 25f else 175f
+        labA[y * w + x] = -12f
+        labB[y * w + x] = -18f
+      }
+    }
+
+    // 3. Small semicircular punch/desk mark on mid-left edge
+    for (y in 380..400) for (x in 0..11) finalL[y * w + x] = 20f
+
+    // 4. Real interior printed text, top-right QR code (with white margin), and red stamp
+    for (y in 90..98) for (x in 56..310) finalL[y * w + x] = 18f
+    for (y in 120..156) for (x in 328..364) if ((x + y) % 3 == 0) finalL[y * w + x] = 15f
+    for (y in 420..465) {
+      for (x in 260..305) {
+        finalL[y * w + x] = 120f
+        labA[y * w + x] = 48f
+      }
+    }
+
+    val erased = LichAmDocScannerEngine.cleanBlackScanBorders(finalL, labA, labB, w, h)
+    assertTrue("Expected significant border pixels erased, got $erased", erased > 10_000)
+
+    // Assert all black border strips, grainy top-right corner wedge & left smudge are snow-white #FFFFFF
+    assertEquals(255f, finalL[4 * w + 200], 0.01f)
+    assertEquals(255f, finalL[550 * w + 200], 0.01f)
+    assertEquals(255f, finalL[280 * w + 4], 0.01f)
+    assertEquals(255f, finalL[280 * w + 394], 0.01f)
+    assertEquals(255f, finalL[24 * w + 372], 0.01f)
+    assertEquals(0f, labA[24 * w + 372], 0.01f)
+    assertEquals(255f, finalL[390 * w + 6], 0.01f)
+
+    // Assert interior text, top-right QR code & red stamp are 100% preserved
+    assertEquals(18f, finalL[94 * w + 180], 0.01f)
+    assertEquals(15f, finalL[135 * w + 345], 0.01f)
+    assertEquals(120f, finalL[440 * w + 280], 0.01f)
+    assertEquals(48f, labA[440 * w + 280], 0.01f)
+  }
+
+  @Test
+  fun cleanBlackScanBordersProtectsInteriorConnectedContentViaLeakGuard() {
+    val w = 400
+    val h = 560
+    val finalL = FloatArray(w * h) { 255f }
+
+    // Wide dark graphic / box touching x=0 and extending deeply to x=160 (well past 5.5% margin)
+    for (y in 200..300) {
+      for (x in 0..160) {
+        finalL[y * w + x] = 30f
+      }
+    }
+
+    LichAmDocScannerEngine.cleanBlackScanBorders(finalL, null, null, w, h)
+    // Interior pixels of the real graphic (x=20..160) MUST remain intact (not wiped!)
+    assertEquals(30f, finalL[250 * w + 20], 0.01f)
+    assertEquals(30f, finalL[250 * w + 100], 0.01f)
+  }
 }
