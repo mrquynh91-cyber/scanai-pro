@@ -12,6 +12,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -327,14 +328,26 @@ fun MultiPageCameraDialog(
                       }
 
                   cameraProvider.unbindAll()
-                  cameraRef =
-                    cameraProvider.bindToLifecycle(
-                      lifecycleOwner,
-                      CameraSelector.DEFAULT_BACK_CAMERA,
-                      preview,
-                      imageCapture,
-                      imageAnalysis,
-                    )
+                  previewView.post {
+                    try {
+                      val groupBuilder =
+                        UseCaseGroup.Builder()
+                          .addUseCase(preview)
+                          .addUseCase(imageCapture)
+                          .addUseCase(imageAnalysis)
+                      // Attach PreviewView's ViewPort so ImageCapture saves the EXACT WYSIWYG framing
+                      // seen on screen (instead of an uncropped wider 4:3 frame where the receipt shrinks!)
+                      previewView.viewPort?.let { groupBuilder.setViewPort(it) }
+                      cameraRef =
+                        cameraProvider.bindToLifecycle(
+                          lifecycleOwner,
+                          CameraSelector.DEFAULT_BACK_CAMERA,
+                          groupBuilder.build(),
+                        )
+                    } catch (e: Exception) {
+                      cameraError = e.message ?: "Không thể khởi động CameraX trên thiết bị này."
+                    }
+                  }
                 } catch (e: Exception) {
                   cameraError = e.message ?: "Không thể khởi động CameraX trên thiết bị này."
                 }

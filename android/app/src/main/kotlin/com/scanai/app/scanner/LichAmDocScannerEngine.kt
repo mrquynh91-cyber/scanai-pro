@@ -384,12 +384,12 @@ object LichAmDocScannerEngine {
     blobAreaRatio: Float,
   ): Boolean {
     if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
-    // Landscape A5 receipts (like EMS bills) shot in portrait mode legitimately cover ~18–35% of the frame!
-    if (blobAreaRatio < 0.14f || blobAreaRatio > 0.99f) return false
+    // Landscape A5 receipts / small bills shot from slightly higher up can cover ~7-35% of the frame!
+    if (blobAreaRatio < 0.065f || blobAreaRatio > 0.99f) return false
 
     val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
     val qAreaRatio = quadArea(pxPts) / (imgW.toDouble() * imgH.toDouble())
-    if (qAreaRatio < 0.14 || qAreaRatio > 0.995) return false
+    if (qAreaRatio < 0.065 || qAreaRatio > 0.995) return false
 
     // Skip cropping ONLY if all 4 corners are already practically flush with the full frame
     // (<= 1.5% inset). Close-up sheets with visible dark top/side triangles (> 1.5% inset)
@@ -405,7 +405,7 @@ object LichAmDocScannerEngine {
     val leftH = hypot(pxPts[3][0] - pxPts[0][0], pxPts[3][1] - pxPts[0][1])
     val rightH = hypot(pxPts[2][0] - pxPts[1][0], pxPts[2][1] - pxPts[1][1])
 
-    if (min(topW, botW) < imgW * 0.25 || min(leftH, rightH) < imgH * 0.20) return false
+    if (min(topW, botW) < imgW * 0.18 || min(leftH, rightH) < imgH * 0.14) return false
 
     // Reject extreme trapezoid distortion (prevents warped cuts from partial shadows/creases)
     val widthSymmetry = min(topW, botW) / max(1.0, max(topW, botW))
@@ -638,7 +638,7 @@ object LichAmDocScannerEngine {
           }
 
           val areaRatio = area.toDouble() / (w * h)
-          if (areaRatio < 0.14 || areaRatio > 0.99) continue
+          if (areaRatio < 0.065 || areaRatio > 0.99) continue
           val bboxFill = area.toDouble() / max(1, (maxX - minX + 1) * (maxY - minY + 1))
           // A 45°-rotated A5 rectangle has bboxFill ~ 0.48 -> allow down to 0.34 and validate true rotated quad!
           if (bboxFill < 0.34 || inTotalCnt < 16) continue
@@ -1018,9 +1018,9 @@ object LichAmDocScannerEngine {
       return doubleArrayOf(x, y)
     }
 
-    // 5. Pair near-parallel opposite lines separated by >= 20% of min(w, h)
+    // 5. Pair near-parallel opposite lines separated by >= 14% of min(w, h)
     data class LinePair(val i: Int, val j: Int, val angleDeg: Int)
-    val minSep = min(w, h) * 0.20
+    val minSep = min(w, h) * 0.14
     val pairs = ArrayList<LinePair>()
     for (i in peaks.indices) {
       for (j in i + 1 until peaks.size) {
@@ -1068,7 +1068,7 @@ object LichAmDocScannerEngine {
         val ordered = orderCornersTLTRBRBL(rawPts)
         val area = quadArea(ordered)
         val ar = area / (w.toDouble() * h.toDouble())
-        if (ar < 0.14 || ar > 0.96) continue
+        if (ar < 0.065 || ar > 0.96) continue
 
         val normPts =
           ordered.map { p ->

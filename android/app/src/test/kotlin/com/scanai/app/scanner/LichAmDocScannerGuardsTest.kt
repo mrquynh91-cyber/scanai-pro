@@ -274,4 +274,24 @@ class LichAmDocScannerGuardsTest {
     assertTrue("BR.x=${corners[2].x} should be near 0.817", corners[2].x in 0.77f..0.86f)
     assertTrue("BR.y=${corners[2].y} should be near 0.734 (not dragged down to 0.97!)", corners[2].y in 0.69f..0.78f)
   }
+
+  @Test
+  fun autoCropAcceptsWideAngleSmallerA5EmsSlipAt8PercentArea() {
+    // Reproduces exact Page 1 screenshot ratio: 0.416W x 0.197H = 8.2% of wide 4:3 frame
+    val smallerA5Slip =
+      listOf(
+        NormPoint(0.32f, 0.37f),
+        NormPoint(0.74f, 0.37f),
+        NormPoint(0.74f, 0.57f),
+        NormPoint(0.32f, 0.57f),
+      )
+    assertTrue(
+      LichAmDocScannerEngine.isSafeAutoCropQuad(
+        corners = smallerA5Slip,
+        imgW = 1200,
+        imgH = 1600,
+        blobAreaRatio = 0.082f,
+      )
+    )
+  }
 }
