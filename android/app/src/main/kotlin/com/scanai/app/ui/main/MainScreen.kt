@@ -1001,6 +1001,7 @@ private fun PagePreviewCard(
     colors = CardDefaults.cardColors(containerColor = Color(0xFF141414)),
   ) {
     Column(modifier = Modifier.padding(12.dp)) {
+      // Row 1: Page navigator (< 15 / 16 >) + Compare + Prominent Red Delete button (never clips even at 99/99!)
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1015,43 +1016,13 @@ private fun PagePreviewCard(
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
             style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
           )
           IconButton(onClick = onNext, enabled = currentIndex < totalPages - 1, modifier = Modifier.size(34.dp)) {
             Icon(Icons.Default.ChevronRight, contentDescription = "Trang sau", tint = Color.White)
           }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-          OutlinedButton(
-            onClick = onAddMorePages,
-            enabled = !isExporting,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, Color(0xFF475569)),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-          ) {
-            Text(
-              text = "+ Tiếp tục",
-              color = Color.White,
-              style = MaterialTheme.typography.labelSmall,
-              fontWeight = FontWeight.SemiBold,
-            )
-          }
-          Button(
-            onClick = onQuickSavePdf,
-            enabled = !isProcessing && !isExporting,
-            shape = RoundedCornerShape(20.dp),
-            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
-            colors =
-              ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF2563EB),
-                contentColor = Color.White,
-              ),
-          ) {
-            Text(
-              text = if (isExporting) "Lưu..." else "Lưu PDF",
-              style = MaterialTheme.typography.labelSmall,
-              fontWeight = FontWeight.Bold,
-            )
-          }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           IconButton(onClick = onToggleCompare, modifier = Modifier.size(34.dp)) {
             Icon(
               Icons.Default.Compare,
@@ -1059,11 +1030,72 @@ private fun PagePreviewCard(
               tint = if (showingOriginal) Color(0xFF60A5FA) else Color.White,
             )
           }
-          IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-            Icon(Icons.Default.Delete, contentDescription = "Xóa trang", tint = Color(0xFFFF6B6B))
+          OutlinedButton(
+            onClick = onDelete,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.65f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF6B6B)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.height(32.dp),
+          ) {
+            Icon(Icons.Default.Delete, contentDescription = "Xóa trang", modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+              text = "Xóa",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+            )
           }
         }
       }
+
+      Spacer(Modifier.height(6.dp))
+
+      // Row 2: Spacious action buttons (+ Tiếp tục chụp & Lưu PDF)
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        OutlinedButton(
+          onClick = onAddMorePages,
+          enabled = !isExporting,
+          shape = RoundedCornerShape(18.dp),
+          border = BorderStroke(1.dp, Color(0xFF475569)),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          modifier = Modifier.weight(1f).height(36.dp),
+        ) {
+          Text(
+            text = "+ Tiếp tục chụp",
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+          )
+        }
+        Button(
+          onClick = onQuickSavePdf,
+          enabled = !isProcessing && !isExporting,
+          shape = RoundedCornerShape(18.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = Color(0xFF2563EB),
+              contentColor = Color.White,
+            ),
+          modifier = Modifier.weight(1f).height(36.dp),
+        ) {
+          Text(
+            text = if (isExporting) "Đang lưu..." else "Lưu PDF ($totalPages trang)",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+          )
+        }
+      }
+
+      Spacer(Modifier.height(8.dp))
 
       val glowTransition = rememberInfiniteTransition(label = "oppoGlow")
       val glowPhase by
