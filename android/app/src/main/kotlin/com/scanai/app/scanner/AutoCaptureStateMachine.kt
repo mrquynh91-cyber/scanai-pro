@@ -27,24 +27,27 @@ data class AutoCaptureDecision(
 /**
  * Pure-Kotlin real-time Auto-Capture state machine for multi-page continuous scanning.
  *
- * Anti-blank & Anti-duplicate guarantees:
- * 1. Requires REAL neutral white paper (whitePaperFraction >= 0.18, via YUV chroma check so blue/wood
- *    desks NEVER trigger) AND actual printed/handwritten ink contrast (textEdgeCount >= 14 so blank
- *    walls or glare spots NEVER trigger).
- * 2. Uses zero-mean normalized grids for motion & page comparison (immune to CameraX auto-exposure).
- * 3. After capturing Page k, enters WAITING_FOR_NEXT_PAGE until either the page leaves the frame OR
- *    >= 3 consecutive frames show a major structural swap (normDiff >= 25.0).
- * 4. Even after unlocking, checks Normalized Cross-Correlation (NCC) against the last captured page:
- *    if NCC >= 0.84 (still pointing at the same unchanged sheet!), blocks duplicate re-capture!
+ * Anti-blank, Anti-duplicate, and Unlimited Same-Template guarantees:
+ * 1. Requires REAL neutral white paper (whitePaperFraction >= 0.14 via YUV chroma neutrality so
+ *    blue/wood desks NEVER trigger) AND actual printed/handwritten ink contrast (textEdgeCount >= 14
+ *    so blank walls or ceiling-lamp glare spots NEVER trigger).
+ * 2. Uses zero-mean normalized grids for motion & swap detection (immune to CameraX auto-exposure).
+ * 3. After capturing Page k, stays locked in WAITING_FOR_NEXT_PAGE until a GENUINE physical page
+ *    removal (no paper for >= 2 consecutive frames) OR active physical page flip/swap
+ *    (normDiff >= 24.0 for >= 3 consecutive frames with motion) occurs after cooldown.
+ *    Small hand tremors, AE shifts, or a 1-frame shadow NEVER unlock WAITING_FOR_NEXT_PAGE!
+ * 4. Once a genuine physical swap is confirmed, clears lastCapturedNormGrid so consecutive pages
+ *    of the EXACT SAME form template (e.g. a stack of 10+ EMS receipts placed in the same spot on
+ *    the same blue desk) ALWAYS capture smoothly without coarse 16x16 NCC falsely blocking Page 5/6!
  */
 class AutoCaptureStateMachine(
-  private val holdDurationMs: Long = 900L,
-  private val postCaptureCooldownMs: Long = 1300L,
+  private val holdDurationMs: Long = 850L,
+  private val postCaptureCooldownMs: Long = 1100L,
   private val maxSteadyNormDiff: Float = 6.5f,
-  private val minSwapNormDiff: Float = 25.0f,
+  private val minSwapNormDiff: Float = 24.0f,
   private val requiredSwapFrames: Int = 3,
-  private val duplicateNccThreshold: Float = 0.84f,
-  private val minWhitePaperFraction: Float = 0.18f,
+  private val requiredNoPaperFrames: Int = 2,
+  private val minWhitePaperFraction: Float = 0.14f,
   private val minTextEdgeCount: Int = 14,
   private val minLumaStdDev: Float = 14f,
 ) {
@@ -54,8 +57,9 @@ class AutoCaptureStateMachine(
   private var steadyStartMs: Long = 0L
   private var lastCaptureMs: Long = 0L
   private var consecutiveSwapFrames: Int = 0
+  private var consecutiveNoPaperFrames: Int = 0
+  private var swapMotionObserved: Boolean = false
   private var pageSwapDetected: Boolean = false
-  private var leftFrameDetected: Boolean = false
 
   fun reset() {
     phase = AutoCapturePhase.SEARCHING
@@ -64,8 +68,9 @@ class AutoCaptureStateMachine(
     steadyStartMs = 0L
     lastCaptureMs = 0L
     consecutiveSwapFrames = 0
+    consecutiveNoPaperFrames = 0
+    swapMotionObserved = false
     pageSwapDetected = false
-    leftFrameDetected = false
   }
 
   fun notifyManualCapture(nowMs: Long, currentGrid: IntArray? = null) {
@@ -73,8 +78,9 @@ class AutoCaptureStateMachine(
     lastCapturedNormGrid = currentGrid?.let { zeroMeanGrid(it) } ?: prevNormGrid?.copyOf()
     steadyStartMs = 0L
     consecutiveSwapFrames = 0
+    consecutiveNoPaperFrames = 0
+    swapMotionObserved = false
     pageSwapDetected = false
-    leftFrameDetected = false
     phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
   }
 
@@ -108,22 +114,39 @@ class AutoCaptureStateMachine(
       val diffFromCaptured =
         if (capNorm != null && capNorm.size == currNorm.size) meanAbsDiffF(capNorm, currNorm) else 99f
 
-      if (!hasWhitePaper || metrics.whitePaperFraction < 0.12f) {
-        leftFrameDetected = true
+      if (!hasWhitePaper || metrics.whitePaperFraction < 0.10f) {
+        consecutiveNoPaperFrames++
         consecutiveSwapFrames++
+        if (frameDiff >= 8f) swapMotionObserved = true
       } else if (diffFromCaptured >= minSwapNormDiff) {
+        consecutiveNoPaperFrames = 0
         consecutiveSwapFrames++
+        if (frameDiff >= 8f) swapMotionObserved = true
       } else {
+        consecutiveNoPaperFrames = 0
         consecutiveSwapFrames = 0
+        swapMotionObserved = false
       }
 
-      if (leftFrameDetected || consecutiveSwapFrames >= requiredSwapFrames) {
+      val physicalSwapConfirmed =
+        consecutiveNoPaperFrames >= requiredNoPaperFrames ||
+          (consecutiveSwapFrames >= requiredSwapFrames && swapMotionObserved) ||
+          consecutiveSwapFrames >= requiredSwapFrames + 1
+
+      if (physicalSwapConfirmed) {
         pageSwapDetected = true
       }
 
       if (elapsedSinceShot >= postCaptureCooldownMs && pageSwapDetected) {
+        // Trust the confirmed physical removal/flip: clear previous coarse silhouette so consecutive
+        // sheets of the SAME template (e.g. EMS receipts in the same spot) always capture cleanly!
         phase = AutoCapturePhase.SEARCHING
+        lastCapturedNormGrid = null
         steadyStartMs = 0L
+        consecutiveSwapFrames = 0
+        consecutiveNoPaperFrames = 0
+        swapMotionObserved = false
+        pageSwapDetected = false
       } else {
         return AutoCaptureDecision(
           phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE,
@@ -148,25 +171,6 @@ class AutoCaptureStateMachine(
       )
     }
 
-    // Anti-duplicate guard: even if hand waved / shadow passed, do NOT re-shoot the exact same page!
-    val capNorm = lastCapturedNormGrid
-    if (capNorm != null && capNorm.size == currNorm.size) {
-      val ncc = normalizedCrossCorrelation(currNorm, capNorm)
-      if (ncc >= duplicateNccThreshold) {
-        phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
-        steadyStartMs = 0L
-        pageSwapDetected = false
-        leftFrameDetected = false
-        consecutiveSwapFrames = 0
-        return AutoCaptureDecision(
-          phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE,
-          holdProgress = 0f,
-          shouldCapture = false,
-          hintText = "Trang này đã chụp • Hãy lật/đổi sang trang mới",
-        )
-      }
-    }
-
     if (frameDiff <= maxSteadyNormDiff) {
       if (steadyStartMs == 0L) {
         steadyStartMs = nowMs
@@ -178,8 +182,9 @@ class AutoCaptureStateMachine(
         lastCapturedNormGrid = currNorm.copyOf()
         steadyStartMs = 0L
         consecutiveSwapFrames = 0
+        consecutiveNoPaperFrames = 0
+        swapMotionObserved = false
         pageSwapDetected = false
-        leftFrameDetected = false
         phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE
         return AutoCaptureDecision(
           phase = AutoCapturePhase.WAITING_FOR_NEXT_PAGE,

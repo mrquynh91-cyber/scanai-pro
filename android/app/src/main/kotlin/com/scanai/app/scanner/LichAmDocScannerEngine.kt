@@ -935,7 +935,8 @@ object LichAmDocScannerEngine {
 
     val sortedMags = mags.copyOf().apply { sort() }
     val p88 = sortedMags[clampI((sortedMags.size * 0.88).toInt(), 0, sortedMags.lastIndex)]
-    val thMag = max(28f, p88)
+    // Cap upper gradient threshold at 48 so noisy desk glare/hands never drown out real paper seams
+    val thMag = clampF(p88, 22f, 48f)
 
     // 3. Gradient-oriented Polar Hough voting: x*cos(a) + y*sin(a) = rho
     val diag = hypot(w.toDouble(), h.toDouble()).toInt() + 2
@@ -969,11 +970,11 @@ object LichAmDocScannerEngine {
       }
     }
 
-    // 4. Extract up to 20 distinct Hough lines via non-maximum suppression
+    // 4. Extract up to 28 distinct Hough lines via non-maximum suppression (handles hands + desk + adjacent sheets)
     data class HoughLine(val votes: Float, val angleDeg: Int, val rho: Double)
-    val peaks = ArrayList<HoughLine>(20)
+    val peaks = ArrayList<HoughLine>(28)
     val accWork = acc.copyOf()
-    repeat(20) {
+    repeat(28) {
       var bestIdx = -1
       var bestVal = 12f
       for (i in accWork.indices) {

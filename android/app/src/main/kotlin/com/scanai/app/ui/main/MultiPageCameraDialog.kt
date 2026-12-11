@@ -2,8 +2,10 @@ package com.scanai.app.ui.main
 
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Rational
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.View
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -13,6 +15,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -327,17 +330,30 @@ fun MultiPageCameraDialog(
                         }
                       }
 
-                  cameraProvider.unbindAll()
-                  previewView.post {
+                  fun bindCameraWithViewPort() {
                     try {
+                      cameraProvider.unbindAll()
+                      val currentRot = previewView.display?.rotation ?: Surface.ROTATION_0
+                      imageCapture.targetRotation = currentRot
+                      val vp =
+                        previewView.getViewPort(currentRot)
+                          ?: if (previewView.width > 0 && previewView.height > 0) {
+                            ViewPort.Builder(Rational(previewView.width, previewView.height), currentRot)
+                              .setScaleType(ViewPort.FILL_CENTER)
+                              .build()
+                          } else {
+                            null
+                          }
                       val groupBuilder =
                         UseCaseGroup.Builder()
                           .addUseCase(preview)
                           .addUseCase(imageCapture)
                           .addUseCase(imageAnalysis)
-                      // Attach PreviewView's ViewPort so ImageCapture saves the EXACT WYSIWYG framing
-                      // seen on screen (instead of an uncropped wider 4:3 frame where the receipt shrinks!)
-                      previewView.viewPort?.let { groupBuilder.setViewPort(it) }
+                      // Attach guaranteed non-null ViewPort so ImageCapture & ImageAnalysis match
+                      // the EXACT WYSIWYG framing visible on screen (never wider uncropped 4:3 FOV!)
+                      if (vp != null) {
+                        groupBuilder.setViewPort(vp)
+                      }
                       cameraRef =
                         cameraProvider.bindToLifecycle(
                           lifecycleOwner,
@@ -347,6 +363,31 @@ fun MultiPageCameraDialog(
                     } catch (e: Exception) {
                       cameraError = e.message ?: "Không thể khởi động CameraX trên thiết bị này."
                     }
+                  }
+
+                  if (previewView.width > 0 && previewView.height > 0) {
+                    bindCameraWithViewPort()
+                  } else {
+                    val layoutListener =
+                      object : View.OnLayoutChangeListener {
+                        override fun onLayoutChange(
+                          v: View,
+                          left: Int,
+                          top: Int,
+                          right: Int,
+                          bottom: Int,
+                          oldLeft: Int,
+                          oldTop: Int,
+                          oldRight: Int,
+                          oldBottom: Int,
+                        ) {
+                          if (v.width > 0 && v.height > 0) {
+                            v.removeOnLayoutChangeListener(this)
+                            bindCameraWithViewPort()
+                          }
+                        }
+                      }
+                    previewView.addOnLayoutChangeListener(layoutListener)
                   }
                 } catch (e: Exception) {
                   cameraError = e.message ?: "Không thể khởi động CameraX trên thiết bị này."
@@ -542,6 +583,9 @@ fun MultiPageCameraDialog(
               onClick = {
                 capturedUris.removeAt(capturedUris.lastIndex)
                 showLastPreviewMenu = false
+                stateMachine.reset()
+                holdProgress = 0f
+                autoPhase = AutoCapturePhase.SEARCHING
                 statusHint =
                   if (capturedUris.isEmpty()) "Đã xóa ảnh vừa chụp"
                   else "Còn ${capturedUris.size} trang • Tiếp tục chụp"
@@ -761,10 +805,18 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
   val h = imageProxy.height
   if (w <= 0 || h <= 0) return AutoCaptureFrameMetrics(out, 0f, 0)
 
-  val startX = (w * 0.14f).toInt()
-  val spanX = (w * 0.72f).toInt().coerceAtLeast(16)
-  val startY = (h * 0.14f).toInt()
-  val spanY = (h * 0.72f).toInt().coerceAtLeast(16)
+  // Respect CameraX ViewPort cropRect so metrics sample the EXACT visible screen viewfinder
+  // rather than unseen wide-angle 4:3 outer desk margins!
+  val crop = imageProxy.cropRect
+  val cropLeft = crop.left.coerceIn(0, (w - 1).coerceAtLeast(0))
+  val cropTop = crop.top.coerceIn(0, (h - 1).coerceAtLeast(0))
+  val cropW = crop.width().coerceIn(16, (w - cropLeft).coerceAtLeast(16))
+  val cropH = crop.height().coerceIn(16, (h - cropTop).coerceAtLeast(16))
+
+  val startX = cropLeft + (cropW * 0.12f).toInt()
+  val spanX = (cropW * 0.76f).toInt().coerceAtLeast(16)
+  val startY = cropTop + (cropH * 0.12f).toInt()
+  val spanY = (cropH * 0.76f).toInt().coerceAtLeast(16)
 
   fun sampleY(px: Int, py: Int): Int {
     val pos = py * yRowStride + px * yPixStride
