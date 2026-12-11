@@ -555,6 +555,12 @@ object LichAmDocScannerEngine {
     val labels = IntArray(pw * ph)
     val queue = IntArray(pw * ph)
 
+    // 5x5 dilated "paper or ink on paper" mask: dark text/barcodes/QR inside a white receipt are
+    // within <= 2px of bright neutral white paper (score >= 130), whereas enclosed blue/dark desk
+    // triangles inside a merged L-shape remain 0!
+    val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 130) 1 else 0 }
+    val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
+
     var bestCandScore = -1.0
     var bestFinalPadded: List<DoubleArray>? = null
     var bestCandArea = 0
@@ -753,7 +759,8 @@ object LichAmDocScannerEngine {
             }
           if (!isSafeAutoCropQuad(testNorm, w, h, clampF(areaRatio.toFloat(), 0f, 0.99f))) continue
 
-          var qInBright = 0
+          var qInPaperOrInk = 0
+          var qInRawBright = 0
           val qGridN = 8
           for (ui in 0 until qGridN) {
             val u = 0.08 + 0.84 * ui / (qGridN - 1)
@@ -771,11 +778,14 @@ object LichAmDocScannerEngine {
                   (1 - u) * v * (candidatePadded[3][1] - pad)
               val ix = clampI(qx.roundToInt(), 0, w - 1)
               val iy = clampI(qy.roundToInt(), 0, h - 1)
-              if (score[iy * w + ix] >= 125) qInBright++
+              val pIdx = iy * w + ix
+              if (paperOrInkMask[pIdx].toInt() == 1) qInPaperOrInk++
+              if (score[pIdx] >= 125) qInRawBright++
             }
           }
-          val quadPurity = qInBright.toDouble() / (qGridN * qGridN)
-          if (quadPurity < 0.72) continue
+          val quadPurity = qInPaperOrInk.toDouble() / (qGridN * qGridN)
+          val quadRawBright = qInRawBright.toDouble() / (qGridN * qGridN)
+          if (quadPurity < 0.78 || quadRawBright < 0.45) continue
 
           val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
           val borderTouches =
@@ -882,6 +892,11 @@ object LichAmDocScannerEngine {
   ): PaperDetectionResult? {
     if (w < 40 || h < 40 || score.size < w * h || lumaArr.size < w * h) return null
 
+    // 0. 5x5 dilated paper-or-ink mask so dense black text/barcodes/QR inside small receipts
+    //    always count as valid document interior while blue/dark desk triangles still fail!
+    val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 130) 1 else 0 }
+    val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
+
     // 1. Light 3x3 box blur on score & luma to suppress inner text strokes while keeping outer paper edges
     val sBlur = FloatArray(w * h)
     val lBlur = FloatArray(w * h)
@@ -970,11 +985,12 @@ object LichAmDocScannerEngine {
       }
     }
 
-    // 4. Extract up to 28 distinct Hough lines via non-maximum suppression (handles hands + desk + adjacent sheets)
+    // 4. Extract up to 36 distinct Hough lines with tight NMS (±4°, ±6px) so a strong tilted table
+    //    border or adjacent flipped-back sheet edge NEVER obliterates the nearby EMS receipt edge!
     data class HoughLine(val votes: Float, val angleDeg: Int, val rho: Double)
-    val peaks = ArrayList<HoughLine>(28)
+    val peaks = ArrayList<HoughLine>(36)
     val accWork = acc.copyOf()
-    repeat(28) {
+    repeat(36) {
       var bestIdx = -1
       var bestVal = 12f
       for (i in accWork.indices) {
@@ -989,13 +1005,13 @@ object LichAmDocScannerEngine {
       val rho = (ri * rhoStep - diag).toDouble()
       peaks.add(HoughLine(bestVal, ai, rho))
 
-      for (da in -8..8) {
+      for (da in -4..4) {
         val rawA = ai + da
         val a2 = (rawA + 180) % 180
         val rCenter =
           if (rawA < 0 || rawA >= 180) ((-rho + diag) / rhoStep).roundToInt() else ri
-        val rLo = max(0, rCenter - 7)
-        val rHi = min(numRho - 1, rCenter + 7)
+        val rLo = max(0, rCenter - 3)
+        val rHi = min(numRho - 1, rCenter + 3)
         val rowOff = a2 * numRho
         for (rIdx in rLo..rHi) accWork[rowOff + rIdx] = 0f
       }
@@ -1080,9 +1096,10 @@ object LichAmDocScannerEngine {
           }
         if (!isSafeAutoCropQuad(normPts, w, h, ar.toFloat())) continue
 
-        // Interior 10x10 bilinear grid uniformity + ink/text richness check
+        // Interior 10x10 bilinear grid paper-or-ink purity + ink/text richness check
         var inSum = 0.0
         var inBright = 0
+        var inPaperOrInk = 0
         var inLumaSum = 0.0
         var inLumaSqSum = 0.0
         val gridN = 10
@@ -1102,17 +1119,20 @@ object LichAmDocScannerEngine {
                 (1 - u) * v * ordered[3][1]
             val ix = clampI(px.roundToInt(), 0, w - 1)
             val iy = clampI(py.roundToInt(), 0, h - 1)
-            val sv = score[iy * w + ix]
-            val lv = lumaArr[iy * w + ix].toDouble()
+            val pIdx = iy * w + ix
+            val sv = score[pIdx]
+            val lv = lumaArr[pIdx].toDouble()
             inSum += sv
             inLumaSum += lv
             inLumaSqSum += lv * lv
-            if (sv >= 135) inBright++
+            if (sv >= 130) inBright++
+            if (paperOrInkMask[pIdx].toInt() == 1) inPaperOrInk++
           }
         }
         val totalGrid = gridN * gridN
-        val brightFrac = inBright.toDouble() / totalGrid
-        if (brightFrac < 0.72) continue
+        val rawBrightFrac = inBright.toDouble() / totalGrid
+        val brightFrac = inPaperOrInk.toDouble() / totalGrid
+        if (brightFrac < 0.78 || rawBrightFrac < 0.45) continue
         val meanInScore = inSum / totalGrid
         val meanInLuma = inLumaSum / totalGrid
         val inLumaStd = sqrt(max(0.0, inLumaSqSum / totalGrid - meanInLuma * meanInLuma))
@@ -1147,9 +1167,10 @@ object LichAmDocScannerEngine {
             val ey = a[1] + t * dy
             val ix1 = clampI((ex - nx * 4.0).roundToInt(), 0, w - 1)
             val iy1 = clampI((ey - ny * 4.0).roundToInt(), 0, h - 1)
-            val iv = score[iy1 * w + ix1]
+            val inIdx = iy1 * w + ix1
+            val iv = score[inIdx]
             inEdgeSum += iv
-            if (iv >= 120) inEdgeBright++
+            if (paperOrInkMask[inIdx].toInt() == 1 || iv >= 120) inEdgeBright++
             val ix2 = (ex + nx * 6.0).roundToInt()
             val iy2 = (ey + ny * 6.0).roundToInt()
             if (ix2 in 0 until w && iy2 in 0 until h) {

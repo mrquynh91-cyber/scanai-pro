@@ -294,4 +294,52 @@ class LichAmDocScannerGuardsTest {
       )
     )
   }
+
+  @Test
+  fun houghDetectorLocksExactReceiptDespiteNearbyTiltedTableBorderAndFlippedTopLeftSheet() {
+    // Reproduces exact 2/9, 5/9, 8/9, 9/9 failure mode:
+    // - Blue desk (score=15, luma=75)
+    // - Main EMS receipt with dense dark text/barcodes at x=58..180 (0.24..0.75), y=99..182 (0.31..0.57)
+    // - Large flipped-back white sheet at top-left x=0..84, y=6..124 overlapping receipt TL corner!
+    // - Bright tilted right table edge bar at x=190..215 (within ~12px of receipt right edge!)
+    // Tight Hough NMS (±4°, ±6px) + paperOrInkPurity must lock EXACTLY onto the EMS receipt!
+    val w = 240
+    val h = 320
+    val score = IntArray(w * h) { 15 }
+    val luma = FloatArray(w * h) { 75f }
+
+    // 1. Main EMS receipt (x=58..180, y=99..182) with dense black text/barcode rows
+    for (y in 99..182) {
+      for (x in 58..180) {
+        val isInkRow = (y in 104..114 && x in 105..160 && (x % 3 == 0)) || (y % 7 == 0 && x in 66..172)
+        score[y * w + x] = if (isInkRow) 55 else 210
+        luma[y * w + x] = if (isInkRow) 95f else 215f
+      }
+    }
+    // 2. Large flipped-back white sheet overlapping top-left (x=0..82, y=8..122, diagonal bottom-right)
+    for (y in 8..122) {
+      val maxX = if (y < 96) 82 else 82 - ((y - 96) * 26) / 26
+      for (x in 0..maxX) {
+        score[y * w + x] = 225
+        luma[y * w + x] = 228f
+      }
+    }
+    // 3. Strong tilted right table edge bar (full 320px height -> huge Hough votes right next to x=180!)
+    for (y in 0 until h) {
+      val edgeX = 186 + (y * 22) / h
+      for (x in edgeX until w) {
+        score[y * w + x] = 220
+        luma[y * w + x] = 225f
+      }
+    }
+
+    val result = LichAmDocScannerEngine.detectPaperCornersHough(score, luma, w, h)
+    assertTrue("Expected Hough detector to lock onto EMS receipt (not return null!)", result != null)
+    val c = result!!.corners
+    assertEquals(4, c.size)
+    assertTrue("TL.x=${c[0].x} should be near 0.24", c[0].x in 0.20f..0.28f)
+    assertTrue("TR.x=${c[1].x} should be near 0.75 (NOT dragged right to table edge 0.85!)", c[1].x in 0.70f..0.79f)
+    assertTrue("TL.y=${c[0].y} should be near 0.31", c[0].y in 0.27f..0.36f)
+    assertTrue("BR.y=${c[2].y} should be near 0.57", c[2].y in 0.53f..0.61f)
+  }
 }

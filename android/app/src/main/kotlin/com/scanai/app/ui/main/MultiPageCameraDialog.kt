@@ -1,5 +1,9 @@
 package com.scanai.app.ui.main
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Rational
@@ -91,12 +95,15 @@ import coil.compose.AsyncImage
 import com.scanai.app.scanner.AutoCaptureFrameMetrics
 import com.scanai.app.scanner.AutoCapturePhase
 import com.scanai.app.scanner.AutoCaptureStateMachine
-import kotlin.math.abs
-import kotlin.math.hypot
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 /**
@@ -135,10 +142,12 @@ fun MultiPageCameraDialog(
   val autoCaptureEnabledFlag = remember { AtomicBoolean(initialAutoCapture) }
   val stateMachine = remember { AutoCaptureStateMachine() }
   val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+  val cropExecutor = remember { Executors.newSingleThreadExecutor() }
 
   var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
   var cameraRef by remember { mutableStateOf<Camera?>(null) }
   var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+  var previewAspectRef by remember { mutableStateOf(0f) }
 
   LaunchedEffect(isAutoCapture) {
     autoCaptureEnabledFlag.set(isAutoCapture)
@@ -171,6 +180,7 @@ fun MultiPageCameraDialog(
     onDispose {
       runCatching { cameraProviderRef?.unbindAll() }
       runCatching { analysisExecutor.shutdown() }
+      runCatching { cropExecutor.shutdown() }
     }
   }
 
@@ -196,18 +206,25 @@ fun MultiPageCameraDialog(
       ContextCompat.getMainExecutor(context),
       object : ImageCapture.OnImageSavedCallback {
         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-          val uri =
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-          capturedUris.add(uri)
-          isCapturing = false
-          captureBusyFlag.set(false)
-          holdProgress = 0f
-          statusHint =
-            if (isAutoCapture) {
-              "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
-            } else {
-              "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
+          val targetAspect = previewAspectRef
+          val mainExec = ContextCompat.getMainExecutor(context)
+          cropExecutor.execute {
+            runCatching { cropSavedJpegToVisibleViewPort(outFile, targetAspect) }
+            mainExec.execute {
+              val uri =
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+              capturedUris.add(uri)
+              isCapturing = false
+              captureBusyFlag.set(false)
+              holdProgress = 0f
+              statusHint =
+                if (isAutoCapture) {
+                  "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
+                } else {
+                  "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
+                }
             }
+          }
         }
 
         override fun onError(exception: ImageCaptureException) {
@@ -335,6 +352,9 @@ fun MultiPageCameraDialog(
                       cameraProvider.unbindAll()
                       val currentRot = previewView.display?.rotation ?: Surface.ROTATION_0
                       imageCapture.targetRotation = currentRot
+                      if (previewView.width > 0 && previewView.height > 0) {
+                        previewAspectRef = previewView.width.toFloat() / previewView.height.toFloat()
+                      }
                       val vp =
                         previewView.getViewPort(currentRot)
                           ?: if (previewView.width > 0 && previewView.height > 0) {
@@ -894,4 +914,68 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
     whitePaperFraction = whiteFrac,
     textEdgeCount = textEdgeCount,
   )
+}
+
+/**
+ * Guarantees WYSIWYG horizontal framing even on OEM CameraX HALs (e.g. ColorOS/Oppo) where
+ * ImageCapture.takePicture(OutputFileOptions) saves an uncropped wide 3:4 sensor image instead of
+ * applying UseCaseGroup.ViewPort. Keeps +14% horizontal safety margin beyond the visible screen
+ * so nothing visible on screen is ever clipped while removing unseen off-screen table edges/hands.
+ */
+private fun cropSavedJpegToVisibleViewPort(file: File, previewAspect: Float) {
+  if (!file.exists() || previewAspect !in 0.30f..0.70f) return
+  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+  BitmapFactory.decodeFile(file.absolutePath, bounds)
+  val rawW = bounds.outWidth
+  val rawH = bounds.outHeight
+  if (rawW <= 0 || rawH <= 0) return
+
+  val orientation =
+    runCatching { ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+      .getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+  val rotDeg =
+    when (orientation) {
+      ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+      ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+      ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+      else -> 0f
+    }
+  val isQuarterTurn = rotDeg == 90f || rotDeg == 270f
+  val dispW = if (isQuarterTurn) rawH else rawW
+  val dispH = if (isQuarterTurn) rawW else rawH
+  if (dispH <= 0) return
+
+  val dispAspect = dispW.toFloat() / dispH.toFloat()
+  val targetAspect = (previewAspect * 1.14f).coerceIn(0.42f, 0.72f)
+  if (dispAspect <= targetAspect + 0.03f) return
+
+  var sample = 1
+  val maxSide = max(rawW, rawH)
+  while (maxSide / (sample * 2) >= 2400) sample *= 2
+  val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return
+  val upright =
+    if (rotDeg != 0f) {
+      val m = Matrix().apply { postRotate(rotDeg) }
+      Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+        if (it !== decoded) decoded.recycle()
+      }
+    } else {
+      decoded
+    }
+
+  val cropW = (upright.height * targetAspect).roundToInt().coerceIn(64, upright.width)
+  if (cropW >= upright.width - 16) {
+    upright.recycle()
+    return
+  }
+  val startX = ((upright.width - cropW) / 2).coerceIn(0, upright.width - cropW)
+  val cropped = Bitmap.createBitmap(upright, startX, 0, cropW, upright.height)
+  if (cropped !== upright) upright.recycle()
+  try {
+    FileOutputStream(file).use { fos ->
+      cropped.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+    }
+  } finally {
+    cropped.recycle()
+  }
 }
