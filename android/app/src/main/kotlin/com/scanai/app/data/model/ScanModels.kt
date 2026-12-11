@@ -59,6 +59,8 @@ data class ScannedPage(
   val duplicateOfPageNumber: Int? = null,
   val duplicateSimilarity: Float = 0f,
   val duplicateWarningDismissed: Boolean = false,
+  val orientationFixDegrees: Int = 0,
+  val orientationWarningDismissed: Boolean = false,
 )
 
 data class ImportedTextDocument(

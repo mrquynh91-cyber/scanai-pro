@@ -535,6 +535,12 @@ private fun ScanTabContent(
             uiState.pages[idx].duplicateOfPageNumber != null &&
             !uiState.pages[idx].duplicateWarningDismissed
         }
+      val otherOrientIdx =
+        uiState.pages.indices.firstOrNull { idx ->
+          idx != uiState.selectedPageIndex &&
+            uiState.pages[idx].orientationFixDegrees != 0 &&
+            !uiState.pages[idx].orientationWarningDismissed
+        }
 
       PagePreviewCard(
         imagePath = if (showOriginalPreview) currentPage.originalPath else currentPage.processedPath,
@@ -549,6 +555,10 @@ private fun ScanTabContent(
         duplicateSimilarity = currentPage.duplicateSimilarity,
         otherDuplicatePageIndex = otherDupIdx,
         otherDuplicateOfPageNumber = otherDupIdx?.let { uiState.pages[it].duplicateOfPageNumber },
+        orientationFixDegrees =
+          if (currentPage.orientationWarningDismissed) 0 else currentPage.orientationFixDegrees,
+        otherOrientationPageIndex = otherOrientIdx,
+        otherOrientationFixDegrees = otherOrientIdx?.let { uiState.pages[it].orientationFixDegrees } ?: 0,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
         onAddMorePages = onMlKitScanClick,
         onQuickSavePdf = { viewModel.exportDocument(ExportFormat.PDF) },
@@ -556,6 +566,8 @@ private fun ScanTabContent(
         onNext = { viewModel.selectPage(uiState.selectedPageIndex + 1) },
         onDelete = { viewModel.removeCurrentPage() },
         onDismissDuplicateWarning = { viewModel.dismissDuplicateWarningForCurrentPage() },
+        onFixOrientation = { viewModel.fixOrientationCurrentPage() },
+        onDismissOrientationWarning = { viewModel.dismissOrientationWarningForCurrentPage() },
         onJumpToPage = { viewModel.selectPage(it) },
       )
 
@@ -986,6 +998,9 @@ private fun PagePreviewCard(
   duplicateSimilarity: Float = 0f,
   otherDuplicatePageIndex: Int? = null,
   otherDuplicateOfPageNumber: Int? = null,
+  orientationFixDegrees: Int = 0,
+  otherOrientationPageIndex: Int? = null,
+  otherOrientationFixDegrees: Int = 0,
   onToggleCompare: () -> Unit,
   onAddMorePages: () -> Unit,
   onQuickSavePdf: () -> Unit,
@@ -993,6 +1008,8 @@ private fun PagePreviewCard(
   onNext: () -> Unit,
   onDelete: () -> Unit,
   onDismissDuplicateWarning: () -> Unit = {},
+  onFixOrientation: () -> Unit = {},
+  onDismissOrientationWarning: () -> Unit = {},
   onJumpToPage: (Int) -> Unit = {},
 ) {
   Card(
@@ -1238,6 +1255,81 @@ private fun PagePreviewCard(
             Text(
               text = "Xem ngay →",
               color = Color(0xFFFBBF24),
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
+      }
+      if (orientationFixDegrees != 0) {
+        val orientDesc =
+          if (orientationFixDegrees == 180) "đang bị ngược mặt giấy (180°)"
+          else "đang bị xoay ngang (${orientationFixDegrees}°)"
+        Spacer(Modifier.height(8.dp))
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(12.dp),
+          color = Color(0xFF0C2D48),
+          border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+        ) {
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+              text = "🔄 Cảnh báo: Trang ${currentIndex + 1} $orientDesc",
+              color = Color(0xFFBAE6FD),
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Button(
+                onClick = onFixOrientation,
+                enabled = !isProcessing,
+                shape = RoundedCornerShape(10.dp),
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF0284C7),
+                    contentColor = Color.White,
+                  ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("Xoay đúng chiều", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+              }
+              OutlinedButton(
+                onClick = onDismissOrientationWarning,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("Bỏ qua", color = Color(0xFFBAE6FD), style = MaterialTheme.typography.labelSmall)
+              }
+            }
+          }
+        }
+      } else if (otherOrientationPageIndex != null && otherOrientationFixDegrees != 0) {
+        val shortDesc = if (otherOrientationFixDegrees == 180) "bị ngược mặt giấy" else "bị xoay ngang"
+        Spacer(Modifier.height(8.dp))
+        Surface(
+          modifier = Modifier.fillMaxWidth().clickable { onJumpToPage(otherOrientationPageIndex) },
+          shape = RoundedCornerShape(10.dp),
+          color = Color(0xFF0C2D48),
+          border = BorderStroke(1.dp, Color(0xFF0284C7)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "🔄 Trang ${otherOrientationPageIndex + 1} $shortDesc",
+              color = Color(0xFFBAE6FD),
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+              text = "Xem & xoay →",
+              color = Color(0xFF38BDF8),
               style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.Bold,
             )

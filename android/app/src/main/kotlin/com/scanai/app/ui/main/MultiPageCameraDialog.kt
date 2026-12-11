@@ -119,6 +119,12 @@ private data class CameraDuplicateAlert(
   val similarityPct: Int,
 )
 
+private data class CameraOrientationAlert(
+  val pageNum: Int,
+  val fixDegrees: Int,
+  val fileUri: Uri,
+)
+
 /**
  * Full-screen in-app CameraX continuous multi-page scanner.
  *
@@ -143,6 +149,7 @@ fun MultiPageCameraDialog(
   val capturedUris = remember { mutableStateListOf<Uri>() }
   val capturedFingerprints = remember { mutableMapOf<Uri, PageContentFingerprint>() }
   var duplicateAlert by remember { mutableStateOf<CameraDuplicateAlert?>(null) }
+  var orientationAlert by remember { mutableStateOf<CameraOrientationAlert?>(null) }
   var isAutoCapture by remember { mutableStateOf(initialAutoCapture) }
   var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
   var isCapturing by remember { mutableStateOf(false) }
@@ -241,15 +248,17 @@ fun MultiPageCameraDialog(
                   "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
                 }
 
-              // Background offline OCR check: immediately warn user if this page duplicates an earlier page!
+              // Background offline OCR check: warn user immediately if duplicate OR upside-down!
               val earlierUrisSnapshot = capturedUris.take(newIndex)
               scope.launch {
-                val fp = DuplicatePageDetector.extractFingerprint(outFile.absolutePath)
+                val analysis = DuplicatePageDetector.analyzePageOcr(outFile.absolutePath)
+                val fp = analysis.fingerprint
                 capturedFingerprints[uri] = fp
+                if (!capturedUris.contains(uri)) return@launch
+                val currentNum = capturedUris.indexOf(uri) + 1
                 val earlierFps = earlierUrisSnapshot.map { capturedFingerprints[it] }
                 val dup = DuplicatePageDetector.findDuplicateOfEarlierPage(fp, earlierFps)
-                if (dup != null && capturedUris.contains(uri)) {
-                  val currentNum = capturedUris.indexOf(uri) + 1
+                if (dup != null) {
                   haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                   duplicateAlert =
                     CameraDuplicateAlert(
@@ -257,6 +266,14 @@ fun MultiPageCameraDialog(
                       duplicateOfPageNum = dup.first + 1,
                       newUri = uri,
                       similarityPct = (dup.second * 100f).roundToInt().coerceIn(70, 99),
+                    )
+                } else if (analysis.orientationFixDegrees != 0) {
+                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                  orientationAlert =
+                    CameraOrientationAlert(
+                      pageNum = currentNum,
+                      fixDegrees = analysis.orientationFixDegrees,
+                      fileUri = uri,
                     )
                 }
               }
@@ -661,6 +678,65 @@ fun MultiPageCameraDialog(
                   contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                   Text("Giữ lại", color = Color(0xFFFDE68A), style = MaterialTheme.typography.labelSmall)
+                }
+              }
+            }
+          }
+        }
+
+        // Live Upside-Down / Sideways Orientation Warning Card
+        if (duplicateAlert == null) {
+          orientationAlert?.let { oAlert ->
+            val desc =
+              if (oAlert.fixDegrees == 180) "đang bị ngược mặt giấy (180°)"
+              else "đang bị xoay ngang (${oAlert.fixDegrees}°)"
+            Surface(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+              shape = RoundedCornerShape(14.dp),
+              color = Color(0xEE0C2D48),
+              border = BorderStroke(1.5.dp, Color(0xFF38BDF8)),
+            ) {
+              Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "🔄 Cảnh báo: Trang ${oAlert.pageNum} $desc!",
+                  color = Color(0xFFBAE6FD),
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                  textAlign = TextAlign.Center,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Button(
+                    onClick = {
+                      capturedUris.remove(oAlert.fileUri)
+                      capturedFingerprints.remove(oAlert.fileUri)
+                      orientationAlert = null
+                      stateMachine.reset()
+                      holdProgress = 0f
+                      autoPhase = AutoCapturePhase.SEARCHING
+                      statusHint = "Đã xóa trang ngược • Xoay giấy và chụp lại"
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors =
+                      ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFDC2626),
+                        contentColor = Color.White,
+                      ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                  ) {
+                    Text("Xóa chụp lại", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                  }
+                  OutlinedButton(
+                    onClick = { orientationAlert = null },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                  ) {
+                    Text("Bỏ qua", color = Color(0xFFBAE6FD), style = MaterialTheme.typography.labelSmall)
+                  }
                 }
               }
             }

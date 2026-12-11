@@ -357,7 +357,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 sharpenTextEnabled = true,
                 skipAutoCrop = skipAutoCrop,
               )
-            val ocrFp = DuplicatePageDetector.extractFingerprint(res.processedPath)
+            val ocrAnalysis = DuplicatePageDetector.analyzePageOcr(res.processedPath)
             ScannedPage(
               id = UUID.randomUUID().toString(),
               originalPath = orig,
@@ -370,14 +370,15 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               removeShadowEnabled = true,
               sharpenTextEnabled = true,
               straightenSummary = res.straightenSummary,
-              ocrFingerprint = ocrFp,
+              ocrFingerprint = ocrAnalysis.fingerprint,
+              orientationFixDegrees = ocrAnalysis.orientationFixDegrees,
             )
           }
         val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
         _uiState.update { state ->
           val combined = recomputeDuplicateFlags(state.pages + newPages)
           val newStartIdx = state.pages.size
-          val newlyFlagged =
+          val newlyFlaggedDups =
             combined.mapIndexedNotNull { idx, page ->
               val dupOf = page.duplicateOfPageNumber
               if (idx >= newStartIdx && dupOf != null && !page.duplicateWarningDismissed) {
@@ -386,22 +387,35 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 null
               }
             }
-          val firstNewDupIdx =
+          val newlyFlaggedOrient =
+            combined.mapIndexedNotNull { idx, page ->
+              if (idx >= newStartIdx && page.orientationFixDegrees != 0 && !page.orientationWarningDismissed) {
+                if (page.orientationFixDegrees == 180) "Trang ${idx + 1} bị ngược đầu"
+                else "Trang ${idx + 1} bị xoay ngang"
+              } else {
+                null
+              }
+            }
+          val firstIssueIdx =
             combined.indices.firstOrNull { idx ->
               idx >= newStartIdx &&
-                combined[idx].duplicateOfPageNumber != null &&
-                !combined[idx].duplicateWarningDismissed
+                ((combined[idx].duplicateOfPageNumber != null && !combined[idx].duplicateWarningDismissed) ||
+                  (combined[idx].orientationFixDegrees != 0 && !combined[idx].orientationWarningDismissed))
             }
+          val alerts = buildList {
+            if (newlyFlaggedDups.isNotEmpty()) add("Trùng nội dung: ${newlyFlaggedDups.joinToString(", ")}")
+            if (newlyFlaggedOrient.isNotEmpty()) add("Ngược mặt giấy: ${newlyFlaggedOrient.joinToString(", ")}")
+          }
           val msg =
-            if (newlyFlagged.isNotEmpty()) {
-              "⚠️ Cảnh báo trùng nội dung: ${newlyFlagged.joinToString(", ")}!"
+            if (alerts.isNotEmpty()) {
+              "⚠️ Cảnh báo: ${alerts.joinToString(" • ")}!"
             } else {
               "Đã thêm ${newPages.size} trang scan (Tổng: ${combined.size} trang)."
             }
           state.copy(
             pages = combined,
             importedTextDoc = null,
-            selectedPageIndex = firstNewDupIdx ?: combined.lastIndex.coerceAtLeast(0),
+            selectedPageIndex = firstIssueIdx ?: combined.lastIndex.coerceAtLeast(0),
             isProcessingImage = remaining > 0,
             aiResult = null,
             vectorResult = null,
@@ -465,6 +479,31 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun dismissOrientationWarningForCurrentPage() {
+    _uiState.update { state ->
+      val idx = state.selectedPageIndex
+      if (idx !in state.pages.indices) return@update state
+      val updated =
+        state.pages.mapIndexed { i, p ->
+          if (i == idx) p.copy(orientationWarningDismissed = true) else p
+        }
+      state.copy(pages = updated)
+    }
+  }
+
+  fun fixOrientationCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    val fixDeg = page.orientationFixDegrees.takeIf { it != 0 } ?: 180
+    reprocessCurrentPage(
+      page.copy(
+        rotationDegrees = (page.rotationDegrees + fixDeg) % 360,
+        orientationFixDegrees = 0,
+        orientationWarningDismissed = true,
+      )
+    )
+  }
+
   private fun recomputeDuplicateFlags(pages: List<ScannedPage>): List<ScannedPage> {
     if (pages.size < 2) {
       return pages.map { it.copy(duplicateOfPageNumber = null, duplicateSimilarity = 0f) }
@@ -502,7 +541,13 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
   fun rotateCurrentPage() {
     val state = _uiState.value
     val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
-    reprocessCurrentPage(page.copy(rotationDegrees = (page.rotationDegrees + 90) % 360))
+    reprocessCurrentPage(
+      page.copy(
+        rotationDegrees = (page.rotationDegrees + 90) % 360,
+        orientationFixDegrees = 0,
+        orientationWarningDismissed = true,
+      )
+    )
   }
 
   fun toggleStrongDewarpCurrentPage() {
