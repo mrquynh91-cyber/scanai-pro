@@ -1013,11 +1013,10 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
   }
 
   fun isBrightDocumentPaper(px: Int, py: Int, yVal: Int): Boolean {
-    // Supports BOTH neutral white paper (Y >= 176, chroma <= 22) AND bright pastel colored
-    // invoice paper (light blue/cyan, pink, yellow carbonless sheets: Y >= 160, chroma <= 58).
-    // Silver/gray laptop keyboards (Y = 100..168, low chroma) & dark blue desks (Y = 75..135)
-    // still fail cleanly!
-    if (yVal < 160) return false
+    // Universal paper detector: neutral white paper (Y >= 176, chroma <= 20) OR any colored paper
+    // (blue, cyan, pink, yellow, green, kraft: Y >= 128, chroma <= 110).
+    // Silver/gray laptop keyboards (Y = 100..168, chroma <= 14) still fail cleanly!
+    if (yVal < 128) return false
     if (!hasUv || uPlane == null || vPlane == null || uBuf == null || vBuf == null) return yVal >= 184
     val uvX = (px / 2).coerceIn(0, (w / 2 - 1).coerceAtLeast(0))
     val uvY = (py / 2).coerceIn(0, (h / 2 - 1).coerceAtLeast(0))
@@ -1096,7 +1095,7 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
       val nD = fineY[i + fineN]
       val lo = min(min(nL, nR), min(nU, nD))
       val hi = max(max(nL, nR), max(nU, nD))
-      if (lo >= 154 && hi - lo <= 22) {
+      if (lo >= 122 && hi - lo <= 22) {
         smoothWhiteCount++
       }
     }

@@ -609,4 +609,55 @@ class LichAmDocScannerGuardsTest {
     assertTrue("TL.y=${c[0].y} should be near 0.16", c[0].y in 0.12f..0.21f)
     assertTrue("BR.y=${c[2].y} should be near 0.70", c[2].y in 0.65f..0.75f)
   }
+
+  @Test
+  fun universalColorPaperDetectorSupportsYellowPinkGreenAndKraftPaper() {
+    val w = 240
+    val h = 320
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    val paperColors =
+      listOf(
+        "deepYellow" to Triple(235, 210, 50),
+        "pinkReceipt" to Triple(228, 138, 152),
+        "greenForm" to Triple(132, 204, 148),
+        "kraftBrown" to Triple(182, 150, 108),
+        "dimCyan" to Triple(88, 165, 194),
+      )
+
+    for ((label, rgb) in paperColors) {
+      val (pr, pg, pb) = rgb
+      val px = IntArray(w * h)
+      val luma = FloatArray(w * h)
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val (r, g, b) =
+            if (x in 30..210 && y in 56..244) {
+              val isText = (y % 10 == 0 && x in 42..198)
+              if (isText) Triple(35, 35, 35) else Triple(pr, pg, pb)
+            } else {
+              Triple(48, 52, 58) // dark desk
+            }
+          px[y * w + x] = argb(r, g, b)
+          luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+        }
+      }
+      val score = LichAmDocScannerEngine.computeColorPaperScore(px, w, h, bgR = 48, bgG = 52, bgB = 58)
+      assertTrue("Expected color score for $label", score != null)
+      val res = LichAmDocScannerEngine.detectPaperCornersFromScore(score!!, luma, w, h, bgLuma = 52.0, bgSat = 10)
+      assertTrue("Expected 4-corner detection for $label paper", res != null)
+      val c = res!!.corners
+      assertTrue("$label TL.x=${c[0].x} near 0.125", c[0].x in 0.08f..0.18f)
+      assertTrue("$label TR.x=${c[1].x} near 0.875", c[1].x in 0.82f..0.92f)
+      assertTrue("$label TL.y=${c[0].y} near 0.175", c[0].y in 0.13f..0.23f)
+      assertTrue("$label BR.y=${c[2].y} near 0.763", c[2].y in 0.71f..0.81f)
+    }
+
+    // Also verify YUV auto-capture accepts deep yellow/dim cyan/kraft while rejecting gray keyboard & dark desk
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 144, chromaDist = 52.0)) // dim cyan
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 198, chromaDist = 85.0)) // deep yellow
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 152, chromaDist = 28.0)) // kraft brown
+    assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 155, chromaDist = 10.0)) // silver keyboard
+    assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 110, chromaDist = 48.0)) // dark blue desk
+  }
 }
