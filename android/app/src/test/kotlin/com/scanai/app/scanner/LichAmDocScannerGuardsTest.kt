@@ -723,4 +723,51 @@ class LichAmDocScannerGuardsTest {
     assertTrue("CCCD TL.y=${c[0].y} near 0.388", c[0].y in 0.34f..0.43f)
     assertTrue("CCCD BR.y=${c[2].y} near 0.563", c[2].y in 0.52f..0.61f)
   }
+
+  @Test
+  fun rgbHoughCardDetectorIsolatesExactCccdFromRealMeasuredHandAndBrighterTileFloor() {
+    // Uses EXACT RGB values sampled from the user's real CCCD photo:
+    // - TileTop (y=0..108): (169,174,178) — BRIGHTER than the CCCD itself!
+    // - Hand/palm (y=109..216): (129,84,63) / (110,62,40)
+    // - Jeans (y=217..319): (81,90,107)
+    // - CCCD card at x=44..184 (0.183..0.767), y=124..180 (0.388..0.563):
+    //   - CardLeftCyan (65,154,168), CardCenter (158,141,125), CardRightCyan (113,160,176)
+    //   - Plus portrait, Quoc Huy, and black text rows inside
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    val luma = FloatArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            x in 44..184 && y in 124..180 -> {
+              when {
+                x in 50..68 && y in 144..172 -> Triple(75, 70, 72)
+                x in 54..66 && y in 128..140 -> Triple(190, 45, 40)
+                y % 8 == 0 && x in 78..164 -> Triple(30, 35, 38)
+                x <= 72 -> Triple(65, 154, 168)
+                x >= 156 -> Triple(113, 160, 176)
+                else -> Triple(158, 141, 125)
+              }
+            }
+            y < 108 -> Triple(169, 174, 178) // brighter white tile floor
+            y < 216 -> if (y < 160) Triple(129, 84, 63) else Triple(110, 62, 40) // real hand
+            else -> Triple(81, 90, 107) // dark jeans
+          }
+        px[y * w + x] = argb(r, g, b)
+        luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectCardCornersRgbHough(px, luma, w, h)
+    assertTrue("Expected RGB-Hough card detector to isolate exact CCCD despite brighter tile floor & hand", res != null)
+    val c = res!!.corners
+    assertTrue("CCCD TL.x=${c[0].x} near 0.183", c[0].x in 0.14f..0.23f)
+    assertTrue("CCCD TR.x=${c[1].x} near 0.767", c[1].x in 0.72f..0.81f)
+    assertTrue("CCCD TL.y=${c[0].y} near 0.388", c[0].y in 0.34f..0.43f)
+    assertTrue("CCCD BR.y=${c[2].y} near 0.563", c[2].y in 0.52f..0.61f)
+  }
 }

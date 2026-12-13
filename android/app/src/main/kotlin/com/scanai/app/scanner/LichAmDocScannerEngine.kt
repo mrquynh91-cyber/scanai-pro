@@ -561,6 +561,7 @@ object LichAmDocScannerEngine {
     val centerColoredFrac = if (centerTotal > 0) centerColored.toDouble() / centerTotal else 0.0
     val neutralResult = detectPaperCornersFromScore(score, lumaArr, w, h, bgLuma, bgSat)
 
+    var bestResult: PaperDetectionResult? = neutralResult
     if (neutralResult == null || centerColoredFrac >= 0.25) {
       val colorScore = computeColorPaperScore(px, w, h, bgR, bgG, bgB)
       if (colorScore != null) {
@@ -582,12 +583,399 @@ object LichAmDocScannerEngine {
                   (colorResult.areaRatio >= neutralResult.areaRatio * 0.90f &&
                     colorResult.confidence >= neutralResult.confidence - 0.05f)))
           if (preferColor) {
-            return colorResult
+            bestResult = colorResult
           }
         }
       }
     }
-    return neutralResult
+
+    // Stage-3: 3D RGB-Gradient Polar-Hough Card Detector for multi-color ID cards (CCCD, GPLX,
+    // BHYT, Passport, Business Cards) held in hand or placed over bright tile floors where
+    // brightness/single-color segmentation merges the hand or floor into the card!
+    val curBest = bestResult
+    val curBorderTouches =
+      curBest?.corners?.count { p ->
+        p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
+      } ?: 4
+    val curSkinFrac = if (curBest != null) estimateQuadSkinFraction(px, w, h, curBest.corners) else 1.0
+    if (curBest == null || curBorderTouches >= 2 || curSkinFrac > 0.20 || centerColoredFrac >= 0.25) {
+      val rgbCard = detectCardCornersRgbHough(px, lumaArr, w, h)
+      if (rgbCard != null) {
+        val rgbBeatsCurrent =
+          curBest == null ||
+            curSkinFrac > 0.20 ||
+            curBorderTouches >= 2 ||
+            (centerColoredFrac >= 0.25 && rgbCard.confidence >= curBest.confidence + 0.03f)
+        if (rgbBeatsCurrent) {
+          return rgbCard
+        }
+      }
+    }
+    return bestResult
+  }
+
+  private fun isWarmSkinRgb(r: Int, g: Int, b: Int): Boolean =
+    r > g && g > b && (r - b) >= 42 && (r - g) >= 16 && r >= 80 && r <= 230
+
+  private fun estimateQuadSkinFraction(
+    px: IntArray,
+    w: Int,
+    h: Int,
+    corners: List<NormPoint>,
+  ): Double {
+    if (corners.size != 4) return 0.0
+    var skinCnt = 0
+    val gridN = 8
+    for (ui in 0 until gridN) {
+      val u = 0.08 + 0.84 * ui / (gridN - 1)
+      for (vi in 0 until gridN) {
+        val v = 0.08 + 0.84 * vi / (gridN - 1)
+        val qx =
+          (1 - u) * (1 - v) * corners[0].x +
+            u * (1 - v) * corners[1].x +
+            u * v * corners[2].x +
+            (1 - u) * v * corners[3].x
+        val qy =
+          (1 - u) * (1 - v) * corners[0].y +
+            u * (1 - v) * corners[1].y +
+            u * v * corners[2].y +
+            (1 - u) * v * corners[3].y
+        val ix = clampI((qx * w).roundToInt(), 0, w - 1)
+        val iy = clampI((qy * h).roundToInt(), 0, h - 1)
+        val c = px[iy * w + ix]
+        if (isWarmSkinRgb((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) skinCnt++
+      }
+    }
+    return skinCnt.toDouble() / (gridN * gridN)
+  }
+
+  /**
+   * 3D RGB-Gradient Polar-Hough Card Detector:
+   * Finds multi-color rectangular cards (CCCD, CMND, GPLX, BHYT, Passport, Business Card)
+   * directly from their 4 straight RGB color-contrast edges — immune to bright white tile floors
+   * AND human hands holding the card!
+   */
+  internal fun detectCardCornersRgbHough(
+    px: IntArray,
+    lumaArr: FloatArray,
+    w: Int,
+    h: Int,
+  ): PaperDetectionResult? {
+    if (w < 48 || h < 48 || px.size < w * h || lumaArr.size < w * h) return null
+
+    // 1. 3x3 box-blurred R, G, B planes to suppress fine texture while preserving crisp card edges
+    val rB = FloatArray(w * h)
+    val gB = FloatArray(w * h)
+    val bB = FloatArray(w * h)
+    for (y in 0 until h) {
+      val ym = max(0, y - 1) * w
+      val y0 = y * w
+      val yp = min(h - 1, y + 1) * w
+      for (x in 0 until w) {
+        val xm = max(0, x - 1)
+        val xp = min(w - 1, x + 1)
+        var sr = 0
+        var sg = 0
+        var sb = 0
+        val idxs = intArrayOf(ym + xm, ym + x, ym + xp, y0 + xm, y0 + x, y0 + xp, yp + xm, yp + x, yp + xp)
+        for (i in idxs) {
+          val c = px[i]
+          sr += (c shr 16) and 0xFF
+          sg += (c shr 8) and 0xFF
+          sb += c and 0xFF
+        }
+        val outI = y0 + x
+        rB[outI] = sr / 9f
+        gB[outI] = sg / 9f
+        bB[outI] = sb / 9f
+      }
+    }
+
+    // 2. 3D RGB gradient magnitude & dominant-channel orientation
+    val innerW = w - 2
+    val innerH = h - 2
+    val mags = FloatArray(innerW * innerH)
+    val gxs = FloatArray(innerW * innerH)
+    val gys = FloatArray(innerW * innerH)
+    for (y in 1 until h - 1) {
+      val row = y * w
+      val outRow = (y - 1) * innerW
+      for (x in 1 until w - 1) {
+        val gxR = rB[row + x + 1] - rB[row + x - 1]
+        val gyR = rB[(y + 1) * w + x] - rB[(y - 1) * w + x]
+        val gxG = gB[row + x + 1] - gB[row + x - 1]
+        val gyG = gB[(y + 1) * w + x] - gB[(y - 1) * w + x]
+        val gxB = bB[row + x + 1] - bB[row + x - 1]
+        val gyB = bB[(y + 1) * w + x] - bB[(y - 1) * w + x]
+        val mR = gxR * gxR + gyR * gyR
+        val mG = gxG * gxG + gyG * gyG
+        val mB = gxB * gxB + gyB * gyB
+        val mag = sqrt((mR + mG + mB).toDouble()).toFloat()
+        val idx = outRow + (x - 1)
+        mags[idx] = mag
+        when {
+          mB >= mR && mB >= mG -> {
+            gxs[idx] = gxB
+            gys[idx] = gyB
+          }
+          mG >= mR -> {
+            gxs[idx] = gxG
+            gys[idx] = gyG
+          }
+          else -> {
+            gxs[idx] = gxR
+            gys[idx] = gyR
+          }
+        }
+      }
+    }
+
+    val sortedMags = mags.copyOf().apply { sort() }
+    val p88 = sortedMags[clampI((sortedMags.size * 0.88).toInt(), 0, sortedMags.lastIndex)]
+    val thMag = clampF(p88, 26f, 65f)
+
+    // 3. Gradient-oriented Polar Hough voting
+    val diag = hypot(w.toDouble(), h.toDouble()).toInt() + 2
+    val rhoStep = 2
+    val numRho = (2 * diag) / rhoStep + 1
+    val acc = FloatArray(180 * numRho)
+    val cosT = DoubleArray(180) { a -> cos(Math.toRadians(a.toDouble())) }
+    val sinT = DoubleArray(180) { a -> sin(Math.toRadians(a.toDouble())) }
+
+    for (iy in 0 until innerH) {
+      val y = iy + 1
+      val row = iy * innerW
+      for (ix in 0 until innerW) {
+        val idx = row + ix
+        val m = mags[idx]
+        if (m < thMag) continue
+        val x = ix + 1
+        var deg = Math.toDegrees(atan2(gys[idx].toDouble(), gxs[idx].toDouble())) % 180.0
+        if (deg < 0.0) deg += 180.0
+        val ai0 = deg.roundToInt() % 180
+        val wgt = min(m, 160f) / 160f
+        for (da in -2..2) {
+          val ai = (ai0 + da + 180) % 180
+          val rho = x * cosT[ai] + y * sinT[ai]
+          val ri = ((rho + diag) / rhoStep).roundToInt()
+          if (ri in 0 until numRho) {
+            val kW = if (da == 0) 1.0f else if (abs(da) == 1) 0.7f else 0.4f
+            acc[ai * numRho + ri] += wgt * kW
+          }
+        }
+      }
+    }
+
+    data class RgbHoughLine(val votes: Float, val angleDeg: Int, val rho: Double)
+    val peaks = ArrayList<RgbHoughLine>(36)
+    val accWork = acc.copyOf()
+    repeat(36) {
+      var bestIdx = -1
+      var bestVal = 12f
+      for (i in accWork.indices) {
+        if (accWork[i] > bestVal) {
+          bestVal = accWork[i]
+          bestIdx = i
+        }
+      }
+      if (bestIdx < 0) return@repeat
+      val ai = bestIdx / numRho
+      val ri = bestIdx - ai * numRho
+      val rho = (ri * rhoStep - diag).toDouble()
+      peaks.add(RgbHoughLine(bestVal, ai, rho))
+      for (da in -4..4) {
+        val rawA = ai + da
+        val a2 = (rawA + 180) % 180
+        val rCenter =
+          if (rawA < 0 || rawA >= 180) ((-rho + diag) / rhoStep).roundToInt() else ri
+        val rLo = max(0, rCenter - 3)
+        val rHi = min(numRho - 1, rCenter + 3)
+        val rowOff = a2 * numRho
+        for (rIdx in rLo..rHi) accWork[rowOff + rIdx] = 0f
+      }
+    }
+    if (peaks.size < 4) return null
+
+    fun angDiff(a1: Int, a2: Int): Int {
+      val d = abs(a1 - a2) % 180
+      return min(d, 180 - d)
+    }
+
+    fun intersectPolar(l1: RgbHoughLine, l2: RgbHoughLine): DoubleArray? {
+      val c1 = cosT[l1.angleDeg]
+      val s1 = sinT[l1.angleDeg]
+      val c2 = cosT[l2.angleDeg]
+      val s2 = sinT[l2.angleDeg]
+      val det = c1 * s2 - c2 * s1
+      if (abs(det) < 0.25) return null
+      val x = (l1.rho * s2 - l2.rho * s1) / det
+      val y = (c1 * l2.rho - c2 * l1.rho) / det
+      return doubleArrayOf(x, y)
+    }
+
+    data class LinePair(val i: Int, val j: Int, val angleDeg: Int)
+    val minSep = min(w, h) * 0.12
+    val pairs = ArrayList<LinePair>()
+    for (i in peaks.indices) {
+      for (j in i + 1 until peaks.size) {
+        val l1 = peaks[i]
+        val l2 = peaks[j]
+        if (angDiff(l1.angleDeg, l2.angleDeg) <= 12) {
+          val dot = cosT[l1.angleDeg] * cosT[l2.angleDeg] + sinT[l1.angleDeg] * sinT[l2.angleDeg]
+          val r2Eff = if (dot < 0.0) -l2.rho else l2.rho
+          if (abs(l1.rho - r2Eff) >= minSep) {
+            pairs.add(LinePair(i, j, if (l1.votes >= l2.votes) l1.angleDeg else l2.angleDeg))
+          }
+        }
+      }
+    }
+    if (pairs.size < 2) return null
+
+    var bestScore = -1e9
+    var bestCorners: List<NormPoint>? = null
+    var bestAreaRatio = 0f
+    var bestConfidence = 0f
+    val cxImg = w * 0.5
+    val cyImg = h * 0.5
+
+    for (p1 in pairs.indices) {
+      for (p2 in p1 + 1 until pairs.size) {
+        val pair1 = pairs[p1]
+        val pair2 = pairs[p2]
+        if (abs(angDiff(pair1.angleDeg, pair2.angleDeg) - 90) > 16) continue
+
+        val c0 = intersectPolar(peaks[pair1.i], peaks[pair2.i]) ?: continue
+        val c1 = intersectPolar(peaks[pair1.i], peaks[pair2.j]) ?: continue
+        val c2 = intersectPolar(peaks[pair1.j], peaks[pair2.j]) ?: continue
+        val c3 = intersectPolar(peaks[pair1.j], peaks[pair2.i]) ?: continue
+        val rawPts = listOf(c0, c1, c2, c3)
+        if (rawPts.any { !it[0].isFinite() || !it[1].isFinite() || it[0] < 2.0 || it[0] > w - 3.0 || it[1] < 2.0 || it[1] > h - 3.0 }) {
+          continue
+        }
+
+        val ordered = orderCornersTLTRBRBL(rawPts)
+        val area = quadArea(ordered)
+        val ar = area / (w.toDouble() * h.toDouble())
+        if (ar < 0.065 || ar > 0.78) continue
+
+        val normPts =
+          ordered.map { p ->
+            NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
+          }
+        if (!isSafeAutoCropQuad(normPts, w, h, ar.toFloat())) continue
+
+        // Require all 4 edges to have strong RGB color step & crisp boundary gradient
+        val mx = ordered.sumOf { it[0] } * 0.25
+        val my = ordered.sumOf { it[1] } * 0.25
+        var minEdgeRgbDiff = Double.POSITIVE_INFINITY
+        var sumEdgeRgbDiff = 0.0
+        var minEdgeGrad = Double.POSITIVE_INFINITY
+        for (k in 0 until 4) {
+          val a = ordered[k]
+          val b = ordered[(k + 1) % 4]
+          val dx = b[0] - a[0]
+          val dy = b[1] - a[1]
+          val elen = max(1.0, hypot(dx, dy))
+          var nx = dy / elen
+          var ny = -dx / elen
+          if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+            nx = -nx
+            ny = -ny
+          }
+          var rgbDiffSum = 0.0
+          var gradSum = 0.0
+          val samples = 12
+          for (si in 0 until samples) {
+            val t = 0.12 + 0.76 * si / (samples - 1)
+            val ex = a[0] + t * dx
+            val ey = a[1] + t * dy
+            val ix1 = clampI((ex - nx * 4.0).roundToInt(), 0, w - 1)
+            val iy1 = clampI((ey - ny * 4.0).roundToInt(), 0, h - 1)
+            val ix2 = clampI((ex + nx * 6.0).roundToInt(), 0, w - 1)
+            val iy2 = clampI((ey + ny * 6.0).roundToInt(), 0, h - 1)
+            val i1 = iy1 * w + ix1
+            val i2 = iy2 * w + ix2
+            rgbDiffSum +=
+              hypot(
+                (rB[i1] - rB[i2]).toDouble(),
+                hypot((gB[i1] - gB[i2]).toDouble(), (bB[i1] - bB[i2]).toDouble()),
+              )
+            val gxPos = clampI(ex.roundToInt() - 1, 0, innerW - 1)
+            val gyPos = clampI(ey.roundToInt() - 1, 0, innerH - 1)
+            gradSum += mags[gyPos * innerW + gxPos]
+          }
+          val avgRgbDiff = rgbDiffSum / samples
+          val avgGrad = gradSum / samples
+          sumEdgeRgbDiff += avgRgbDiff
+          if (avgRgbDiff < minEdgeRgbDiff) minEdgeRgbDiff = avgRgbDiff
+          if (avgGrad < minEdgeGrad) minEdgeGrad = avgGrad
+        }
+        if (minEdgeRgbDiff < 36.0 || minEdgeGrad < 26.0) continue
+
+        // Interior content check: must have real document/card detail (rejects blank tile floor!)
+        // and low warm-skin fraction (rejects hand-merged boxes!)
+        var inLumaSum = 0.0
+        var inLumaSq = 0.0
+        var inSkinCnt = 0
+        val gridN = 8
+        for (ui in 0 until gridN) {
+          val u = 0.08 + 0.84 * ui / (gridN - 1)
+          for (vi in 0 until gridN) {
+            val v = 0.08 + 0.84 * vi / (gridN - 1)
+            val qx =
+              (1 - u) * (1 - v) * ordered[0][0] +
+                u * (1 - v) * ordered[1][0] +
+                u * v * ordered[2][0] +
+                (1 - u) * v * ordered[3][0]
+            val qy =
+              (1 - u) * (1 - v) * ordered[0][1] +
+                u * (1 - v) * ordered[1][1] +
+                u * v * ordered[2][1] +
+                (1 - u) * v * ordered[3][1]
+            val ix = clampI(qx.roundToInt(), 0, w - 1)
+            val iy = clampI(qy.roundToInt(), 0, h - 1)
+            val idx = iy * w + ix
+            val lv = lumaArr[idx].toDouble()
+            inLumaSum += lv
+            inLumaSq += lv * lv
+            val c = px[idx]
+            if (isWarmSkinRgb((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) inSkinCnt++
+          }
+        }
+        val nGrid = gridN * gridN
+        val meanL = inLumaSum / nGrid
+        val stdL = sqrt(max(0.0, inLumaSq / nGrid - meanL * meanL))
+        val skinFrac = inSkinCnt.toDouble() / nGrid
+        if (meanL < 95.0 || stdL < 16.0 || skinFrac > 0.25) continue
+
+        val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
+        if (centerDist > 0.32) continue
+
+        val qScore =
+          (sumEdgeRgbDiff / (4.0 * 140.0)) * 2.6 +
+            (minEdgeRgbDiff / 120.0) * 1.8 +
+            min(1.0, minEdgeGrad / 75.0) * 1.2 +
+            min(1.0, stdL / 32.0) * 0.9 +
+            min(ar, 0.55) * 1.2 -
+            skinFrac * 2.5 -
+            centerDist * 1.6
+
+        if (qScore > bestScore) {
+          bestScore = qScore
+          bestCorners = normPts
+          bestAreaRatio = clampF(ar.toFloat(), 0f, 0.99f)
+          bestConfidence =
+            clampF(
+              (0.76 + min(0.20, (minEdgeRgbDiff - 36.0) / 280.0)).toFloat(),
+              0.76f,
+              0.96f,
+            )
+        }
+      }
+    }
+
+    val chosen = bestCorners ?: return null
+    return PaperDetectionResult(corners = chosen, confidence = bestConfidence, areaRatio = bestAreaRatio)
   }
 
   /**
