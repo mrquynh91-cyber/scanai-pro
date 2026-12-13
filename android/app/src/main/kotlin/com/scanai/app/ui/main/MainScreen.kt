@@ -532,6 +532,7 @@ private fun ScanTabContent(
       var showOriginalPreview by remember(currentPage.id) { mutableStateOf(false) }
       var showCornerDialog by remember { mutableStateOf(false) }
       var showStraightenDialog by remember { mutableStateOf(false) }
+      var showPdfSaveDialog by remember { mutableStateOf(false) }
 
       val otherDupIdx =
         uiState.pages.indices.firstOrNull { idx ->
@@ -565,7 +566,13 @@ private fun ScanTabContent(
         otherOrientationFixDegrees = otherOrientIdx?.let { uiState.pages[it].orientationFixDegrees } ?: 0,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
         onAddMorePages = onMlKitScanClick,
-        onQuickSavePdf = { viewModel.exportDocument(ExportFormat.PDF) },
+        onQuickSavePdf = {
+          if (uiState.pages.size <= 1) {
+            viewModel.exportDocument(ExportFormat.PDF)
+          } else {
+            showPdfSaveDialog = true
+          }
+        },
         onPrev = { viewModel.selectPage(uiState.selectedPageIndex - 1) },
         onNext = { viewModel.selectPage(uiState.selectedPageIndex + 1) },
         onDelete = { viewModel.removeCurrentPage() },
@@ -610,6 +617,18 @@ private fun ScanTabContent(
           onApply = { deg, arch, tilt ->
             viewModel.updateManualStraighten(deg, arch, tilt)
             showStraightenDialog = false
+          },
+        )
+      }
+
+      if (showPdfSaveDialog) {
+        PdfSaveOptionsDialog(
+          totalPages = uiState.pages.size,
+          currentPageIndex = uiState.selectedPageIndex,
+          onDismiss = { showPdfSaveDialog = false },
+          onConfirmSave = { selectedIndices, customFileName ->
+            showPdfSaveDialog = false
+            viewModel.exportSelectedPagesPdf(selectedIndices, customFileName)
           },
         )
       }
@@ -1886,6 +1905,157 @@ private fun BilingualSegmentCard(segment: BilingualSegment) {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PdfSaveOptionsDialog(
+  totalPages: Int,
+  currentPageIndex: Int,
+  onDismiss: () -> Unit,
+  onConfirmSave: (selectedIndices: List<Int>, customFileName: String?) -> Unit,
+) {
+  var selectedSet by remember(totalPages) { mutableStateOf((0 until totalPages).toSet()) }
+  var rangeInput by remember(totalPages) { mutableStateOf("1-$totalPages") }
+  var customName by remember { mutableStateOf("") }
+
+  fun syncSelection(newSet: Set<Int>) {
+    val clean = newSet.filter { it in 0 until totalPages }.toSortedSet()
+    selectedSet = clean
+    rangeInput = com.scanai.app.export.DocumentExporter.formatPageSelectionSummary(clean.toList())
+  }
+
+  val sortedSelected = selectedSet.toList().sorted()
+  val summaryText =
+    if (sortedSelected.isEmpty()) "Chưa chọn trang nào"
+    else com.scanai.app.export.DocumentExporter.formatPageSelectionSummary(sortedSelected)
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("Tùy chọn lưu PDF", fontWeight = FontWeight.Bold)
+        Text(
+          text = "Đã chọn ${sortedSelected.size} / $totalPages trang ($summaryText)",
+          style = MaterialTheme.typography.bodySmall,
+          color = Color(0xFF64748B),
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        // Quick 1-tap presets
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          FilterChip(
+            selected = sortedSelected.size == totalPages,
+            onClick = { syncSelection((0 until totalPages).toSet()) },
+            label = { Text("Tất cả ($totalPages)", style = MaterialTheme.typography.labelSmall) },
+          )
+          FilterChip(
+            selected = sortedSelected.size == 1 && sortedSelected[0] == currentPageIndex,
+            onClick = { syncSelection(setOf(currentPageIndex.coerceIn(0, totalPages - 1))) },
+            label = {
+              Text(
+                "Trang hiện tại (${currentPageIndex + 1})",
+                style = MaterialTheme.typography.labelSmall,
+              )
+            },
+          )
+          FilterChip(
+            selected = sortedSelected.isEmpty(),
+            onClick = { syncSelection(emptySet()) },
+            label = { Text("Bỏ chọn", style = MaterialTheme.typography.labelSmall) },
+          )
+        }
+
+        // Visual tappable page number chips
+        Text(
+          text = "Chạm số trang để bật/tắt:",
+          style = MaterialTheme.typography.labelMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          for (i in 0 until totalPages) {
+            val isSelected = i in selectedSet
+            Surface(
+              modifier =
+                Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                  val next = if (isSelected) selectedSet - i else selectedSet + i
+                  syncSelection(next)
+                },
+              shape = RoundedCornerShape(10.dp),
+              color = if (isSelected) Color(0xFF2563EB) else Color(0xFF1E293B),
+              border =
+                BorderStroke(
+                  1.dp,
+                  if (isSelected) Color(0xFF60A5FA) else Color(0xFF475569),
+                ),
+            ) {
+              Text(
+                text = "Trang ${i + 1}",
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSelected) Color.White else Color(0xFFCBD5E1),
+              )
+            }
+          }
+        }
+
+        // Range text field (supports 1-2, 1_2, 1, 3-4)
+        OutlinedTextField(
+          value = rangeInput,
+          onValueChange = { text ->
+            rangeInput = text
+            val parsed =
+              com.scanai.app.export.DocumentExporter.parsePageSelectionSpec(text, totalPages)
+            selectedSet = parsed.toSet()
+          },
+          label = { Text("Chọn nhanh theo khoảng (VD: 1-2, 1_2, 1,3-4)") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        // Optional custom PDF file name
+        OutlinedTextField(
+          value = customName,
+          onValueChange = { customName = it },
+          label = { Text("Tên file PDF (tùy chọn)") },
+          placeholder = {
+            Text(
+              if (sortedSelected.size < totalPages && sortedSelected.isNotEmpty()) {
+                "ScanAI_p${summaryText.replace(", ", "_")}"
+              } else {
+                "ScanAI_..."
+              }
+            )
+          },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirmSave(sortedSelected, customName.trim().ifBlank { null }) },
+        enabled = sortedSelected.isNotEmpty(),
+      ) {
+        Text("Lưu PDF (${sortedSelected.size} trang)")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("Hủy") }
+    },
+  )
+}
+
 @Composable
 private fun BackendSettingsDialog(
   currentModel: String,

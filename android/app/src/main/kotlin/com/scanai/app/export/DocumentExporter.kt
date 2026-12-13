@@ -46,6 +46,68 @@ object DocumentExporter {
     return "${prefix}_$stamp.$ext"
   }
 
+  /**
+   * Parses flexible Vietnamese/user page selection strings like "1-2", "1_2", "1, 3-5", "2 4"
+   * into sorted, distinct 0-based page indices within [0, totalPages - 1].
+   */
+  fun parsePageSelectionSpec(spec: String, totalPages: Int): List<Int> {
+    if (totalPages <= 0 || spec.isBlank()) return emptyList()
+    val result = sortedSetOf<Int>()
+    val tokens = spec.trim().split(Regex("[,;\\s]+")).filter { it.isNotBlank() }
+    for (token in tokens) {
+      val rangeParts = token.split(Regex("[-_–—]+")).filter { it.isNotBlank() }
+      when (rangeParts.size) {
+        1 -> {
+          val p = rangeParts[0].toIntOrNull()
+          if (p != null && p in 1..totalPages) result.add(p - 1)
+        }
+        2 -> {
+          val a = rangeParts[0].toIntOrNull()
+          val b = rangeParts[1].toIntOrNull()
+          if (a != null && b != null) {
+            val lo = min(a, b).coerceIn(1, totalPages)
+            val hi = max(a, b).coerceIn(1, totalPages)
+            for (p in lo..hi) result.add(p - 1)
+          }
+        }
+      }
+    }
+    return result.toList()
+  }
+
+  /** Formats 0-based sorted indices into a compact 1-based range string (e.g. [0,1,3] -> "1-2, 4"). */
+  fun formatPageSelectionSummary(indices: List<Int>): String {
+    if (indices.isEmpty()) return ""
+    val sorted = indices.distinct().sorted().map { it + 1 }
+    val parts = mutableListOf<String>()
+    var start = sorted[0]
+    var prev = sorted[0]
+    for (i in 1 until sorted.size) {
+      val cur = sorted[i]
+      if (cur == prev + 1) {
+        prev = cur
+      } else {
+        parts.add(if (start == prev) "$start" else "$start-$prev")
+        start = cur
+        prev = cur
+      }
+    }
+    parts.add(if (start == prev) "$start" else "$start-$prev")
+    return parts.joinToString(", ")
+  }
+
+  private fun sanitizeCustomPdfName(raw: String?): String? {
+    val cleaned =
+      raw
+        ?.trim()
+        ?.replace(Regex("[\\\\/:*?\"<>|]+"), "_")
+        ?.replace(Regex("\\s+"), "_")
+        ?.trim('_', '.')
+        .orEmpty()
+    if (cleaned.isBlank()) return null
+    return if (cleaned.endsWith(".pdf", ignoreCase = true)) cleaned else "$cleaned.pdf"
+  }
+
   suspend fun export(
     context: Context,
     format: ExportFormat,
@@ -55,18 +117,20 @@ object DocumentExporter {
     contractResult: ContractReviewResult?,
     translationResult: BilingualTranslationResult?,
     useCorrectedText: Boolean,
+    customPdfFileName: String? = null,
+    pdfFilePrefix: String = "ScanAI",
   ): File =
     withContext(Dispatchers.IO) {
       when (format) {
         ExportFormat.PDF -> {
           if (pages.isNotEmpty() && mode == AiWorkspaceMode.AUDIT) {
-            exportImagePdf(context, pages)
+            exportImagePdf(context, pages, customPdfFileName, pdfFilePrefix)
           } else if (mode == AiWorkspaceMode.CONTRACT && contractResult != null) {
             exportTextPdf(context, "SoiHopDong", buildContractPlainReport(contractResult))
           } else if (mode == AiWorkspaceMode.TRANSLATE && translationResult != null) {
             exportTextPdf(context, "DichSongNgu", buildTranslationPlainReport(translationResult))
           } else if (pages.isNotEmpty()) {
-            exportImagePdf(context, pages)
+            exportImagePdf(context, pages, customPdfFileName, pdfFilePrefix)
           } else {
             val fallbackText = aiResult?.correctedText?.ifBlank { aiResult.extractedText }.orEmpty()
             exportTextPdf(context, "ScanAI", fallbackText.ifBlank { "Không có nội dung" })
@@ -210,8 +274,14 @@ object DocumentExporter {
   }
 
   // -------------------- 1. PDF --------------------
-  private fun exportImagePdf(context: Context, pages: List<ScannedPage>): File {
-    val outFile = File(exportDir(context), timestampName("ScanAI", "pdf"))
+  private fun exportImagePdf(
+    context: Context,
+    pages: List<ScannedPage>,
+    customFileName: String? = null,
+    filePrefix: String = "ScanAI",
+  ): File {
+    val fileName = sanitizeCustomPdfName(customFileName) ?: timestampName(filePrefix, "pdf")
+    val outFile = File(exportDir(context), fileName)
     val pdf = PdfDocument()
     val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 

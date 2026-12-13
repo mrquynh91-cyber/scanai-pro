@@ -238,4 +238,16 @@ class DocumentExporterOoxmlTest {
       requiredEntries = listOf("[Content_Types].xml", "ppt/presentation.xml", "ppt/slides/slide1.xml", "ppt/slides/slide2.xml", "ppt/slides/slide3.xml"),
     )
   }
+
+  @Test
+  fun parsePageSelectionSpecSupportsRangesUnderscoresAndLists() {
+    assertEquals(listOf(0, 1), DocumentExporter.parsePageSelectionSpec("1-2", 4))
+    assertEquals(listOf(0, 1), DocumentExporter.parsePageSelectionSpec("1_2", 4))
+    assertEquals(listOf(0, 2, 3), DocumentExporter.parsePageSelectionSpec("1, 3-4", 4))
+    assertEquals(listOf(0, 1, 2), DocumentExporter.parsePageSelectionSpec("3-1", 4))
+    assertEquals(listOf(1, 3), DocumentExporter.parsePageSelectionSpec("2 4", 4))
+    assertEquals(listOf(2, 3), DocumentExporter.parsePageSelectionSpec("3-9", 4))
+    assertEquals("1-2", DocumentExporter.formatPageSelectionSummary(listOf(0, 1)))
+    assertEquals("1, 3-4", DocumentExporter.formatPageSelectionSummary(listOf(0, 2, 3)))
+  }
 }

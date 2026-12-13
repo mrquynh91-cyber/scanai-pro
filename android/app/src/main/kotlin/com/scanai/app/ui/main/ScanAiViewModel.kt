@@ -908,6 +908,61 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun exportSelectedPagesPdf(
+    selectedPageIndices: List<Int>,
+    customFileName: String? = null,
+  ) {
+    val state = _uiState.value
+    val validIndices =
+      selectedPageIndices.distinct().filter { it in state.pages.indices }.sorted()
+    if (validIndices.isEmpty()) {
+      _uiState.update { it.copy(errorMessage = "Hãy chọn ít nhất 1 trang để lưu PDF.") }
+      return
+    }
+    val selectedPages = validIndices.map { state.pages[it] }
+    val summary = DocumentExporter.formatPageSelectionSummary(validIndices)
+    val isSubset = validIndices.size < state.pages.size
+    val autoPrefix =
+      if (isSubset) {
+        val compact = summary.replace(", ", "_").replace(" ", "")
+        "ScanAI_p$compact"
+      } else {
+        "ScanAI"
+      }
+
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+      try {
+        val file =
+          DocumentExporter.export(
+            context = ctx,
+            format = ExportFormat.PDF,
+            mode = AiWorkspaceMode.AUDIT,
+            pages = selectedPages,
+            aiResult = null,
+            contractResult = null,
+            translationResult = null,
+            useCorrectedText = state.useCorrectedText,
+            customPdfFileName = customFileName,
+            pdfFilePrefix = autoPrefix,
+          )
+        _uiState.update {
+          it.copy(
+            isExporting = false,
+            lastExportedFile = file,
+            statusMessage = "Đã lưu PDF (${selectedPages.size} trang: $summary): ${file.name}",
+          )
+        }
+        DocumentExporter.shareOrOpenFile(ctx, file, ExportFormat.PDF.mimeType)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isExporting = false, errorMessage = "Lỗi xuất PDF: ${e.message}")
+        }
+      }
+    }
+  }
+
   // ==================== TAB 2: MEETING RECORDER & MIND MAP ====================
   fun startMeetingRecording() {
     try {
