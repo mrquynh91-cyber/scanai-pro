@@ -521,24 +521,110 @@ object LichAmDocScannerEngine {
     //    White paper is BOTH bright (high luma) AND low-saturation.
     //    Strictly gating by brightness kills dark/gray non-paper objects (e.g. black laptop keyboards
     //    or dark desk mats on blue tables!) so they NEVER merge with the white document!
+    //    Also measure whether the center 40%x40% contains bright pastel colored invoice paper
+    //    (light blue/cyan, pink, yellow carbonless receipts) so we automatically run a pastel pass!
     val lumaArr = FloatArray(w * h)
     val score = IntArray(w * h)
+    val cx0 = (w * 0.30f).roundToInt()
+    val cx1 = (w * 0.70f).roundToInt()
+    val cy0 = (h * 0.30f).roundToInt()
+    val cy1 = (h * 0.70f).roundToInt()
+    var centerTotal = 0
+    var centerPastel = 0
+    for (y in 0 until h) {
+      val row = y * w
+      val inCy = y in cy0 until cy1
+      for (x in 0 until w) {
+        val p = row + x
+        val c = px[p]
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        val luma = 0.299 * r + 0.587 * g + 0.114 * b
+        lumaArr[p] = luma.toFloat()
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val sat = maxC - minC
+        val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
+        val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
+        val v = (luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt()
+        score[p] = clampI(v, 0, 255)
+        if (inCy && x in cx0 until cx1) {
+          centerTotal++
+          val hsvSat = if (maxC > 0) sat.toDouble() / maxC.toDouble() else 0.0
+          if (luma >= 140.0 && minC >= 88 && hsvSat in 0.16..0.58) {
+            centerPastel++
+          }
+        }
+      }
+    }
+
+    val centerPastelFrac = if (centerTotal > 0) centerPastel.toDouble() / centerTotal else 0.0
+    val neutralResult = detectPaperCornersFromScore(score, lumaArr, w, h, bgLuma, bgSat)
+
+    if (neutralResult == null || centerPastelFrac >= 0.28) {
+      val pastelScore = computePastelPapernessScore(px, w, h, bgR, bgG, bgB)
+      val pastelResult = detectPaperCornersFromScore(pastelScore, lumaArr, w, h, bgLuma, bgSat)
+      if (pastelResult != null) {
+        val preferPastel =
+          neutralResult == null ||
+            (centerPastelFrac >= 0.28 &&
+              (pastelResult.areaRatio > neutralResult.areaRatio * 1.25f ||
+                (pastelResult.areaRatio >= neutralResult.areaRatio * 0.90f &&
+                  pastelResult.confidence >= neutralResult.confidence - 0.05f)))
+        if (preferPastel) {
+          return pastelResult
+        }
+      }
+    }
+    return neutralResult
+  }
+
+  /**
+   * Computes a pastel-friendly paperness map (0..255) for colored invoice paper (light blue/cyan,
+   * pink, yellow carbonless sheets) placed on dark desks, wooden floors, or laptops.
+   * Requires high brightness (luma >= 115), high minimum RGB channel (minC >= 70 — pastel tint),
+   * moderate HSV saturation (<= 0.52), and clear RGB separation from the desk background.
+   */
+  internal fun computePastelPapernessScore(
+    px: IntArray,
+    w: Int,
+    h: Int,
+    bgR: Int,
+    bgG: Int,
+    bgB: Int,
+  ): IntArray {
+    val out = IntArray(w * h)
     for (p in 0 until w * h) {
       val c = px[p]
       val r = (c shr 16) and 0xFF
       val g = (c shr 8) and 0xFF
       val b = c and 0xFF
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
-      lumaArr[p] = luma.toFloat()
-      val sat = max(r, max(g, b)) - min(r, min(g, b))
-      val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
-      val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
-      val v = (luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt()
-      score[p] = clampI(v, 0, 255)
+      val maxC = max(r, max(g, b))
+      val minC = min(r, min(g, b))
+      val hsvSat = if (maxC > 0) (maxC - minC).toDouble() / maxC.toDouble() else 0.0
+      val brightGate = clampD((luma - 115.0) / 48.0, 0.0, 1.0)
+      val minChannelGate = clampD((minC - 70.0) / 45.0, 0.0, 1.0)
+      val satPenalty = clampD(1.0 - max(0.0, hsvSat - 0.52) / 0.30, 0.0, 1.0)
+      val bgDist = hypot((r - bgR).toDouble(), hypot((g - bgG).toDouble(), (b - bgB).toDouble()))
+      val bgGate = clampD((bgDist - 22.0) / 38.0, 0.0, 1.0)
+      val v = (luma * brightGate * minChannelGate * (0.25 + 0.75 * satPenalty) * (0.15 + 0.85 * bgGate)).toInt()
+      out[p] = clampI(v, 0, 255)
     }
+    return out
+  }
 
+  internal fun detectPaperCornersFromScore(
+    score: IntArray,
+    lumaArr: FloatArray,
+    w: Int,
+    h: Int,
+    bgLuma: Double,
+    bgSat: Int,
+  ): PaperDetectionResult? {
     // 3. Multi-Threshold 20px-Padded Paper Segmentation (handles dark desks, blue tables,
-    //    bright silver metallic laptops, AND 45°-rotated A5 receipts!):
+    //    bright silver metallic laptops, pastel colored receipts, AND 45°-rotated A5 receipts!):
     //    Single Otsu can split between black bezel & silver laptop; testing [Otsu, p55, p70, p80]
     //    and ranking candidate quads by rectangularity + bright-paper uniformity + exterior-ring contrast
     //    guarantees locking onto the TRUE white document on every surface!
@@ -1430,10 +1516,13 @@ object LichAmDocScannerEngine {
       val g = (c shr 8) and 0xFF
       val b = c and 0xFF
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
-      val sat = max(r, max(g, b)) - min(r, min(g, b))
+      val maxC = max(r, max(g, b))
+      val minC = min(r, min(g, b))
+      val hsvSat = if (maxC > 0) (maxC - minC).toDouble() / maxC.toDouble() else 0.0
       val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
-      val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
-      score[p] = clampI((luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt(), 0, 255)
+      val minChannelGate = clampD((minC - 70.0) / 45.0, 0.0, 1.0)
+      val satPenalty = clampD(1.0 - max(0.0, hsvSat - 0.52) / 0.30, 0.0, 1.0)
+      score[p] = clampI((luma * brightGate * minChannelGate * (0.25 + 0.75 * satPenalty)).toInt(), 0, 255)
     }
     val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 125) 1 else 0 }
     val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)

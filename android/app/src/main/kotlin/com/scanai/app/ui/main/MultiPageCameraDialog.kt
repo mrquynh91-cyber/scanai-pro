@@ -1012,10 +1012,12 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
     return if (pos in 0 until yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
   }
 
-  fun isNeutralWhitePaper(px: Int, py: Int, yVal: Int): Boolean {
-    // True white paper under office/daylight AE has Y >= 176 and very low UV chroma (<= 20).
-    // Silver/gray laptop keyboards & palm rests sit at Y = 100..168 and fail cleanly!
-    if (yVal < 176) return false
+  fun isBrightDocumentPaper(px: Int, py: Int, yVal: Int): Boolean {
+    // Supports BOTH neutral white paper (Y >= 176, chroma <= 22) AND bright pastel colored
+    // invoice paper (light blue/cyan, pink, yellow carbonless sheets: Y >= 160, chroma <= 58).
+    // Silver/gray laptop keyboards (Y = 100..168, low chroma) & dark blue desks (Y = 75..135)
+    // still fail cleanly!
+    if (yVal < 160) return false
     if (!hasUv || uPlane == null || vPlane == null || uBuf == null || vBuf == null) return yVal >= 184
     val uvX = (px / 2).coerceIn(0, (w / 2 - 1).coerceAtLeast(0))
     val uvY = (py / 2).coerceIn(0, (h / 2 - 1).coerceAtLeast(0))
@@ -1025,10 +1027,10 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
     val du = (uBuf.get(uPos).toInt() and 0xFF) - 128
     val dv = (vBuf.get(vPos).toInt() and 0xFF) - 128
     val chromaDist = hypot(du.toDouble(), dv.toDouble())
-    return chromaDist <= 20.0
+    return AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal, chromaDist)
   }
 
-  // 1. 16x16 luma grid + white-paper neutrality fraction
+  // 1. 16x16 luma grid + bright paper fraction (white + pastel colored receipts)
   var idx = 0
   var whiteCount = 0
   for (gy in 0 until 16) {
@@ -1037,13 +1039,13 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
       val px = (startX + (gx * spanX) / 16).coerceIn(0, w - 1)
       val yv = sampleY(px, py)
       out[idx++] = yv
-      if (isNeutralWhitePaper(px, py, yv)) whiteCount++
+      if (isBrightDocumentPaper(px, py, yv)) whiteCount++
     }
   }
   val whiteFrac = whiteCount / 256f
 
-  // 2. 36x36 micro-edge scan for dark ink / table lines on true bright white paper
-  //    + smooth-white paper background ratio (distinguishes flat paper from 3D keyboard keys!)
+  // 2. 36x36 micro-edge scan for dark ink / table lines on bright document paper
+  //    + smooth paper background ratio (distinguishes flat paper from 3D keyboard keys!)
   val fineN = 36
   val fineY = IntArray(fineN * fineN)
   val finePaper = BooleanArray(fineN * fineN)
@@ -1054,7 +1056,7 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
       val px = (startX + (gx * spanX) / fineN).coerceIn(0, w - 1)
       val yv = sampleY(px, py)
       fineY[rowOff + gx] = yv
-      finePaper[rowOff + gx] = isNeutralWhitePaper(px, py, yv)
+      finePaper[rowOff + gx] = isBrightDocumentPaper(px, py, yv)
     }
   }
 
@@ -1094,7 +1096,7 @@ private fun extractFrameMetrics(imageProxy: ImageProxy): AutoCaptureFrameMetrics
       val nD = fineY[i + fineN]
       val lo = min(min(nL, nR), min(nU, nD))
       val hi = max(max(nL, nR), max(nU, nD))
-      if (lo >= 170 && hi - lo <= 22) {
+      if (lo >= 154 && hi - lo <= 22) {
         smoothWhiteCount++
       }
     }

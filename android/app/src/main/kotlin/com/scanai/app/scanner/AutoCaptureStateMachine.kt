@@ -169,7 +169,7 @@ class AutoCaptureStateMachine(
       phase = AutoCapturePhase.SEARCHING
       steadyStartMs = 0L
       val hint =
-        if (!hasWhitePaper) "Chưa thấy trang giấy trắng trong khung"
+        if (!hasWhitePaper) "Chưa thấy trang giấy trong khung"
         else "Đưa mặt có chữ của tài liệu vào giữa khung"
       return AutoCaptureDecision(
         phase = AutoCapturePhase.SEARCHING,
@@ -221,6 +221,20 @@ class AutoCaptureStateMachine(
   }
 
   companion object {
+    /**
+     * Classifies whether a YUV camera pixel belongs to bright document paper:
+     * - Neutral white paper: Y >= 176 and low UV chroma (<= 22) — strictly rejects silver/gray
+     *   laptop keyboards & aluminum palm rests (Y = 100..168, chroma <= 14).
+     * - Bright pastel colored paper (light blue/cyan, pink, yellow carbonless invoices):
+     *   Y >= 160 and moderate pastel chroma (22 < chroma <= 58) — rejects dark blue/wood desks
+     *   (Y = 75..135) while smoothly accepting colored Vietnamese receipts!
+     */
+    fun isBrightDocumentPaperYuv(yVal: Int, chromaDist: Double): Boolean {
+      if (chromaDist <= 22.0) return yVal >= 176
+      if (chromaDist <= 58.0) return yVal >= 160
+      return false
+    }
+
     fun zeroMeanGrid(grid: IntArray): FloatArray {
       if (grid.isEmpty()) return FloatArray(0)
       var sum = 0.0

@@ -557,4 +557,56 @@ class LichAmDocScannerGuardsTest {
     assertEquals(30f, finalL[250 * w + 20], 0.01f)
     assertEquals(30f, finalL[250 * w + 100], 0.01f)
   }
+
+  @Test
+  fun autoCaptureYuvAcceptsWhiteAndPastelBlueReceiptsWhileRejectingKeyboardAndDarkDesk() {
+    // 1. Neutral white paper -> accepted
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 205, chromaDist = 8.0))
+    // 2. Pastel light-blue/cyan invoice receipt (Y ~ 186, chroma ~ 41) -> accepted!
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 186, chromaDist = 41.0))
+    // 3. Pastel light-pink/yellow receipt under mild shade (Y ~ 166, chroma ~ 35) -> accepted!
+    assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 166, chromaDist = 35.0))
+    // 4. Silver/gray laptop keyboard (Y = 148, low chroma = 9) -> strictly rejected!
+    assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 148, chromaDist = 9.0))
+    // 5. Dark blue desk (Y = 115, chroma = 45) -> strictly rejected!
+    assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 115, chromaDist = 45.0))
+  }
+
+  @Test
+  fun pastelPaperDetectorLocksOntoLightBlueCyanReceiptOverKeyboardAndFloor() {
+    // Reproduces exact user screenshots: 240x320 dark laptop keyboard + wood floor (RGB 55,58,62),
+    // with a light-blue/cyan A4 warranty receipt (RGB 135,205,222) at x=24..216, y=52..224
+    // AND a small white laptop screen corner at top-left (x=0..85, y=0..38).
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    val luma = FloatArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            x in 24..216 && y in 52..224 -> {
+              val isText = (y % 9 == 0 && x in 36..196)
+              if (isText) Triple(45, 70, 82) else Triple(135, 205, 222)
+            }
+            x < 85 - y && y < 38 -> Triple(225, 232, 240) // white laptop screen corner
+            else -> Triple(55, 58, 62) // dark keyboard / floor
+          }
+        px[y * w + x] = argb(r, g, b)
+        luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      }
+    }
+
+    val pastelScore = LichAmDocScannerEngine.computePastelPapernessScore(px, w, h, bgR = 55, bgG = 58, bgB = 62)
+    val result = LichAmDocScannerEngine.detectPaperCornersFromScore(pastelScore, luma, w, h, bgLuma = 58.0, bgSat = 7)
+    assertTrue("Expected pastel detector to lock onto light-blue receipt", result != null)
+    val c = result!!.corners
+    assertEquals(4, c.size)
+    assertTrue("TL.x=${c[0].x} should be near 0.10", c[0].x in 0.06f..0.15f)
+    assertTrue("TR.x=${c[1].x} should be near 0.90", c[1].x in 0.85f..0.94f)
+    assertTrue("TL.y=${c[0].y} should be near 0.16", c[0].y in 0.12f..0.21f)
+    assertTrue("BR.y=${c[2].y} should be near 0.70", c[2].y in 0.65f..0.75f)
+  }
 }
