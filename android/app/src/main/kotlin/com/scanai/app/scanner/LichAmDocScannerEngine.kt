@@ -1737,13 +1737,15 @@ object LichAmDocScannerEngine {
         }
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
+        // Moire-proof B&W curve: snaps gray LCD moire waves & light paper shadows (lGamma >= 208)
+        // cleanly to pure snow-white #FFFFFF while keeping printed text, dotted lines & diagrams jet-black!
         when {
-          lGamma >= 232f -> 255f
-          lGamma <= 118f -> 12f
+          lGamma >= 208f -> 255f
+          lGamma <= 122f -> 10f
           else -> {
-            val t = (lGamma - 118f) / 114f
+            val t = (lGamma - 122f) / 86f
             val smooth = t * t * (3f - 2f * t)
-            12f + smooth * 243f
+            10f + smooth * 245f
           }
         }
       }
@@ -1859,19 +1861,39 @@ object LichAmDocScannerEngine {
       for (gx in 0 until gw) {
         val x0 = gx * step
         val x1 = min(w, x0 + step)
-        var maxL = 0f
+        // Brighter-half mean (mean of pixels >= cell mean): ignores dark text ink strokes
+        // while smoothing out LCD screen moire bright spikes so moire never creates dark bands!
+        var sumAll = 0f
+        var cntAll = 0
         var y = y0
         while (y < y1) {
           val row = y * w
           var x = x0
           while (x < x1) {
-            val lv = labL[row + x]
-            if (lv > maxL) maxL = lv
+            sumAll += labL[row + x]
+            cntAll++
             x += 1
           }
           y += 1
         }
-        bgL[gy * gw + gx] = maxL
+        val cellMean = if (cntAll > 0) sumAll / cntAll else 0f
+        var sumHi = 0f
+        var cntHi = 0
+        y = y0
+        while (y < y1) {
+          val row = y * w
+          var x = x0
+          while (x < x1) {
+            val lv = labL[row + x]
+            if (lv >= cellMean) {
+              sumHi += lv
+              cntHi++
+            }
+            x += 1
+          }
+          y += 1
+        }
+        bgL[gy * gw + gx] = if (cntHi > 0) sumHi / cntHi else cellMean
       }
     }
 
@@ -2226,6 +2248,8 @@ object LichAmDocScannerEngine {
             for (x in 1 until outW - 1) {
               val p = row + x
               val center = labL[p]
+              // Never sharpen bright paper background (prevents amplifying LCD moire ripples or paper grain!)
+              if (center >= 218f) continue
               val avg =
                 (labL[p - outW - 1] +
                   labL[p - outW] +

@@ -660,4 +660,17 @@ class LichAmDocScannerGuardsTest {
     assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 155, chromaDist = 10.0)) // silver keyboard
     assertFalse(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 110, chromaDist = 48.0)) // dark blue desk
   }
+
+  @Test
+  fun blackAndWhiteCurveEliminatesLcdMoireGrayBandsWhileKeepingTextJetBlack() {
+    // Gray LCD moire ripple (lNorm = 224 -> lGamma = 210 >= 208) snaps cleanly to pure white 255!
+    val moireBand =
+      LichAmDocScannerEngine.enhanceLabLightness(224f, com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE)
+    assertEquals(255f, moireBand, 0.01f)
+
+    // Real printed text ink (lNorm = 115 -> lGamma = 77 <= 122) stays jet-black 10!
+    val inkText =
+      LichAmDocScannerEngine.enhanceLabLightness(115f, com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE)
+    assertEquals(10f, inkText, 0.01f)
+  }
 }
