@@ -1020,6 +1020,57 @@ $sheetTags
   }
 
   // -------------------- 3. WORD (.docx) --------------------
+  internal data class DocxEmbeddedImage(
+    val rId: String,
+    val mediaName: String,
+    val pngBytes: ByteArray,
+    val widthPx: Int,
+    val heightPx: Int,
+  )
+
+  private fun cropPageRegionToPng(
+    pages: List<ScannedPage>,
+    pageIndex: Int,
+    bbox: List<Int>,
+  ): Triple<ByteArray, Int, Int>? {
+    if (pages.isEmpty() || bbox.size != 4) return null
+    val page = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return null
+    val path = page.processedPath.ifBlank { page.originalPath }
+    val bmp = runCatching { BitmapFactory.decodeFile(path) }.getOrNull() ?: return null
+    try {
+      val bw = bmp.width
+      val bh = bmp.height
+      if (bw < 32 || bh < 32) return null
+      val yMinNorm = min(bbox[0], bbox[2]).coerceIn(0, 1000)
+      val xMinNorm = min(bbox[1], bbox[3]).coerceIn(0, 1000)
+      val yMaxNorm = max(bbox[0], bbox[2]).coerceIn(0, 1000)
+      val xMaxNorm = max(bbox[1], bbox[3]).coerceIn(0, 1000)
+      if (yMaxNorm - yMinNorm < 12 || xMaxNorm - xMinNorm < 12) return null
+
+      // Add subtle ~0.8% white safety margin so thin diagram strokes at the edge never clip
+      val padX = (bw * 0.008f).roundToInt()
+      val padY = (bh * 0.008f).roundToInt()
+      val x0 = ((xMinNorm / 1000f) * bw - padX).roundToInt().coerceIn(0, bw - 2)
+      val y0 = ((yMinNorm / 1000f) * bh - padY).roundToInt().coerceIn(0, bh - 2)
+      val x1 = ((xMaxNorm / 1000f) * bw + padX).roundToInt().coerceIn(x0 + 1, bw)
+      val y1 = ((yMaxNorm / 1000f) * bh + padY).roundToInt().coerceIn(y0 + 1, bh)
+      val cropW = x1 - x0
+      val cropH = y1 - y0
+      if (cropW < 16 || cropH < 16) return null
+
+      val cropped = android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      try {
+        val baos = java.io.ByteArrayOutputStream()
+        cropped.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
+        return Triple(baos.toByteArray(), cropW, cropH)
+      } finally {
+        if (cropped !== bmp) cropped.recycle()
+      }
+    } finally {
+      bmp.recycle()
+    }
+  }
+
   private fun exportAuditDocx(
     context: Context,
     aiResult: AiAnalysisResult?,
@@ -1031,9 +1082,18 @@ $sheetTags
     val isLandscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true)
     val contentWidthDxa = if (isLandscape) 14570 else 9355
     val fontFamily = layout.fontFamily
+    val embeddedImages = mutableListOf<DocxEmbeddedImage>()
 
     val bodyXml = buildString {
-      append(renderLayoutBlocksToWordXml(layout.blocks, fontFamily, contentWidthDxa))
+      append(
+        renderLayoutBlocksToWordXml(
+          blocks = layout.blocks,
+          fontFamily = fontFamily,
+          contentWidthDxa = contentWidthDxa,
+          imageResolver = { block -> cropPageRegionToPng(pages, block.pageIndex, block.bbox) },
+          embeddedImages = embeddedImages,
+        )
+      )
 
       // Keep Pages 1..N 100% pure replica of original document; only append AI Audit on a clean
       // separate appendix page if math checks or spelling/punctuation findings exist.
@@ -1077,13 +1137,22 @@ $sheetTags
         }
       }
     }
-    return writeDocx(context, "ScanAI", bodyXml, landscape = isLandscape, fontFamily = fontFamily)
+    return writeDocx(
+      context = context,
+      prefix = "ScanAI",
+      paragraphsXml = bodyXml,
+      landscape = isLandscape,
+      fontFamily = fontFamily,
+      embeddedImages = embeddedImages,
+    )
   }
 
   internal fun renderLayoutBlocksToWordXml(
     blocks: List<DocumentBlock>,
     fontFamily: String = "Times New Roman",
     contentWidthDxa: Int = 9355,
+    imageResolver: ((DocumentBlock) -> Triple<ByteArray, Int, Int>?)? = null,
+    embeddedImages: MutableList<DocxEmbeddedImage>? = null,
   ): String {
     if (blocks.isEmpty()) {
       return docxParagraph("Không có nội dung", bold = false, sizeHalfPt = 22, fontFamily = fontFamily)
@@ -1212,6 +1281,59 @@ $sheetTags
               )
             }
           }
+          "IMAGE" -> {
+            val resolved = imageResolver?.invoke(block)
+            if (resolved != null && embeddedImages != null) {
+              val (pngBytes, cropW, cropH) = resolved
+              val imgIdx = embeddedImages.size + 1
+              val rId = "rIdImg$imgIdx"
+              val mediaName = "image$imgIdx.png"
+              embeddedImages.add(DocxEmbeddedImage(rId, mediaName, pngBytes, cropW, cropH))
+
+              val contentWidthEmu = contentWidthDxa.toLong() * 635L
+              val bboxWidthPct =
+                if (block.bbox.size == 4) {
+                  ((max(block.bbox[1], block.bbox[3]) - min(block.bbox[1], block.bbox[3])) / 10).coerceIn(22, 95)
+                } else {
+                  60
+                }
+              val effectivePct =
+                if (block.widthPercent in 15..98) block.widthPercent else bboxWidthPct
+              var widthEmu = (contentWidthEmu * effectivePct) / 100L
+              var heightEmu =
+                (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
+              val maxHeightEmu = 7_200_000L // ~7.9 inches max so an image never overflows an A4 page
+              if (heightEmu > maxHeightEmu) {
+                val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
+                heightEmu = maxHeightEmu
+                widthEmu = (widthEmu.toDouble() * ratio).toLong().coerceAtLeast(360_000L)
+              }
+              append(
+                docxImageParagraph(
+                  rId = rId,
+                  docPrId = imgIdx,
+                  name = mediaName,
+                  widthEmu = widthEmu,
+                  heightEmu = heightEmu,
+                  align = block.align.ifBlank { "CENTER" },
+                )
+              )
+              if (block.caption.isNotBlank()) {
+                append(
+                  docxParagraph(
+                    text = block.caption,
+                    bold = false,
+                    sizeHalfPt = 20,
+                    align = block.align.ifBlank { "CENTER" },
+                    italic = true,
+                    fontFamily = fontFamily,
+                    spaceBefore = 20,
+                    spaceAfter = 80,
+                  )
+                )
+              }
+            }
+          }
           "DIVIDER" -> {
             append("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"94A3B8\"/></w:pBdr><w:spacing w:before=\"60\" w:after=\"80\"/></w:pPr></w:p>\n")
           }
@@ -1301,10 +1423,11 @@ $sheetTags
     paragraphsXml: String,
     landscape: Boolean = false,
     fontFamily: String = "Times New Roman",
+    embeddedImages: List<DocxEmbeddedImage> = emptyList(),
   ): File {
     val outFile = File(exportDir(context), timestampName(prefix, "docx"))
     FileOutputStream(outFile).use { fos ->
-      writeDocxToStream(fos, paragraphsXml, landscape = landscape, fontFamily = fontFamily)
+      writeDocxToStream(fos, paragraphsXml, landscape = landscape, fontFamily = fontFamily, embeddedImages = embeddedImages)
     }
     return outFile
   }
@@ -1313,13 +1436,14 @@ $sheetTags
    * Builds a 100% standards-compliant Office Open XML (.docx) archive verified against
    * Microsoft Word Desktop (Word 2016 / 2019 / 2021 / Microsoft 365), Google Docs & WPS Office:
    * - Preserves original orientation (Portrait/Landscape A4), font family (Arial/Times New Roman/Calibri),
-   *   two-column headers/signatures, alignments, bold/italic/underline, and proportional native tables.
+   *   two-column headers/signatures, alignments, bold/italic/underline, proportional native tables, and inline figures.
    */
   internal fun writeDocxToStream(
     out: java.io.OutputStream,
     bodyContentXml: String,
     landscape: Boolean = false,
     fontFamily: String = "Times New Roman",
+    embeddedImages: List<DocxEmbeddedImage> = emptyList(),
   ) {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -1327,12 +1451,14 @@ $sheetTags
     }.format(Date())
 
     ZipOutputStream(out).use { zip ->
+      val pngContentType =
+        if (embeddedImages.isNotEmpty()) "\n  <Default Extension=\"png\" ContentType=\"image/png\"/>" else ""
       zip.putXml(
         "[Content_Types].xml",
         """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>$pngContentType
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
   <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
@@ -1372,13 +1498,18 @@ $sheetTags
 </Properties>""",
       )
 
+      val imageRelsXml = buildString {
+        embeddedImages.forEach { img ->
+          append("\n  <Relationship Id=\"${img.rId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/${img.mediaName}\"/>")
+        }
+      }
       zip.putXml(
         "word/_rels/document.xml.rels",
         """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
-  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>$imageRelsXml
 </Relationships>""",
       )
 
@@ -1452,14 +1583,33 @@ $sheetTags
       val documentXml = buildString {
         append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
         append("\n")
-        append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+        append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">""")
         append("\n<w:body>\n")
         append(bodyContentXml)
         append("\n$sectPr\n")
         append("</w:body>\n</w:document>")
       }
       zip.putXml("word/document.xml", documentXml)
+
+      embeddedImages.forEach { img ->
+        zip.putNextEntry(ZipEntry("word/media/${img.mediaName}"))
+        zip.write(img.pngBytes)
+        zip.closeEntry()
+      }
     }
+  }
+
+  private fun docxImageParagraph(
+    rId: String,
+    docPrId: Int,
+    name: String,
+    widthEmu: Long,
+    heightEmu: Long,
+    align: String = "CENTER",
+  ): String {
+    val jc = wordAlignVal(align)
+    val safeName = escapeXml(name)
+    return """<w:p><w:pPr><w:jc w:val="$jc"/><w:spacing w:before="80" w:after="80"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$widthEmu" cy="$heightEmu"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="$docPrId" name="$safeName"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$docPrId" name="$safeName"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="$rId"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$widthEmu" cy="$heightEmu"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>""" + "\n"
   }
 
   private fun wordAlignVal(align: String): String =

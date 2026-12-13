@@ -88,6 +88,7 @@ data class DocumentBlock(
    * - "TWO_COLUMN": side-by-side 2-column block (e.g. Quốc hiệu/Tiêu ngữ, Người gửi/Người nhận, Chữ ký 2 bên)
    * - "KEY_VALUE": labeled metadata row (e.g. "Tổng tiền hàng:" + "21,100,000 VNĐ")
    * - "TABLE": native table placed at its EXACT original position in the document
+   * - "IMAGE": cropped visual figure/diagram/chart/logo/stamp/grid from the scanned page embedded inline
    * - "DIVIDER": horizontal separator rule
    * - "PAGE_BREAK": explicit page break between scanned pages
    */
@@ -109,6 +110,10 @@ data class DocumentBlock(
   val rows: List<List<String>> = emptyList(),
   val columnWidthsPct: List<Int> = emptyList(),
   val columnAligns: List<String> = emptyList(),
+  val pageIndex: Int = 0,
+  val bbox: List<Int> = emptyList(), // [ymin, xmin, ymax, xmax] normalized 0..1000
+  val caption: String = "",
+  val widthPercent: Int = 60,
 )
 
 @Serializable

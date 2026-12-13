@@ -250,4 +250,45 @@ class DocumentExporterOoxmlTest {
     assertEquals("1-2", DocumentExporter.formatPageSelectionSummary(listOf(0, 1)))
     assertEquals("1, 3-4", DocumentExporter.formatPageSelectionSummary(listOf(0, 2, 3)))
   }
+
+  @Test
+  fun docxEmbedsInlineImageBlocksWithValidOoxmlDrawingAndMediaParts() {
+    val blocks =
+      listOf(
+        DocumentBlock(
+          type = "IMAGE",
+          pageIndex = 0,
+          bbox = listOf(15, 340, 145, 660),
+          align = "CENTER",
+          widthPercent = 45,
+          caption = "Hình vẽ đề bài",
+        ),
+        DocumentBlock(
+          type = "PARAGRAPH",
+          text = "A. 3 hình   B. 6 hình   C. 5 hình   D. 4 hình",
+          align = "LEFT",
+          bold = true,
+        ),
+      )
+    val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    val embedded = mutableListOf<DocumentExporter.DocxEmbeddedImage>()
+    val bodyXml =
+      DocumentExporter.renderLayoutBlocksToWordXml(
+        blocks = blocks,
+        fontFamily = "Times New Roman",
+        contentWidthDxa = 9355,
+        imageResolver = { Triple(fakePng, 320, 140) },
+        embeddedImages = embedded,
+      )
+    assertEquals(1, embedded.size)
+    assertTrue("Expected <w:drawing> in body XML", bodyXml.contains("<w:drawing>") && bodyXml.contains("r:embed=\"rIdImg1\""))
+
+    val docxOut = ByteArrayOutputStream()
+    DocumentExporter.writeDocxToStream(docxOut, bodyXml, landscape = false, fontFamily = "Times New Roman", embeddedImages = embedded)
+    val bytes = docxOut.toByteArray()
+    validateOoxmlArchive(
+      bytes,
+      requiredEntries = listOf("[Content_Types].xml", "word/_rels/document.xml.rels", "word/document.xml", "word/media/image1.png"),
+    )
+  }
 }

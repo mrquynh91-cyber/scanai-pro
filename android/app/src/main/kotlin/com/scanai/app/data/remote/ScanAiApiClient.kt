@@ -492,6 +492,7 @@ object ScanAiApiClient {
               {"type": "KEY_VALUE", "label": "Tổng tiền hàng:", "value": "21,100,000 VNĐ", "bold": true, "align": "LEFT", "fontSizePt": 11},
               {"type": "HEADING", "text": "1. Tên mục hoặc tiêu đề bảng", "align": "LEFT", "bold": true, "fontSizePt": 12},
               {"type": "TABLE", "tableTitle": "", "headers": ["Cột 1", "Cột 2", "Số tiền"], "rows": [["gt1", "gt2", "1,000,000"]], "columnWidthsPct": [15, 60, 25], "columnAligns": ["CENTER", "LEFT", "RIGHT"]},
+              {"type": "IMAGE", "pageIndex": 0, "bbox": [15, 340, 145, 660], "align": "CENTER", "widthPercent": 45, "caption": ""},
               {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên căn lề, đậm/nghiêng/gạch chân như bản gốc", "align": "JUSTIFY", "bold": false, "italic": false, "underline": false, "fontSizePt": 11},
               {"type": "BULLET", "text": "Ý gạch đầu dòng", "align": "LEFT", "bold": false, "fontSizePt": 11},
               {"type": "PAGE_BREAK"}
@@ -515,7 +516,8 @@ object ScanAiApiClient {
         2. Dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ, Thông tin người gửi/người nhận, Thông tin bên A/bên B, và phần Ký tên 2 bên cuối trang.
         3. Dùng `TABLE` tại ĐÚNG VỊ TRÍ bảng xuất hiện trên giấy; giữ đủ số cột, tỷ lệ `columnWidthsPct` (tổng ~100), và `columnAligns` (số/tiền tệ dùng `RIGHT`, STT dùng `CENTER`, văn bản dùng `LEFT`).
         4. Giữ đúng căn lề (`CENTER` cho tiêu đề/ngày tháng giữa, `RIGHT` cho ngày tháng góc phải hoặc tổng tiền căn phải, `JUSTIFY` cho đoạn văn dài), giữ đúng `bold`, `italic`, `underline`, `fontSizePt`. Nếu có nhiều trang ảnh, chèn `{"type": "PAGE_BREAK"}` giữa các trang.
-        5. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
+        5. BẮT BUỘC GIỮ NGUYÊN MỌI HÌNH VẼ / SƠ ĐỒ / BIỂU ĐỒ / LOGO / CON DẤU / KHUNG Ô LY: Nếu trang tài liệu có hình vẽ hình học (tam giác, hình thang, tứ giác, hình tròn, đồ thị...), sơ đồ, biểu đồ, ảnh minh họa, logo, mã vạch/QR, con dấu hoặc khung kẻ ô ly làm bài, PHẢI chèn khối `{"type": "IMAGE", "pageIndex": 0, "bbox": [ymin, xmin, ymax, xmax], "align": "CENTER", "widthPercent": 45, "caption": ""}` tại ĐÚNG VỊ TRÍ hình đó xuất hiện theo thứ tự đọc (tọa độ `ymin, xmin, ymax, xmax` là số nguyên `0..1000` ôm sát hình vẽ kèm lề trắng nhỏ ~10 đơn vị; `pageIndex` bắt đầu từ 0; `widthPercent` ước lượng tỷ lệ % chiều rộng hình trên trang, vd: hình học nhỏ 35–55, khung ô ly ngang trang 85–95; để `caption` rỗng nếu bản gốc không có chú thích). TUYỆT ĐỐI KHÔNG bỏ sót hình vẽ và KHÔNG tự vẽ lại bằng ký tự ASCII!
+        6. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
         """.trimIndent()
 
       val contents = buildJsonArray {
@@ -526,7 +528,7 @@ object ScanAiApiClient {
             buildDocumentParts(
               imagePaths,
               documentText,
-              "Hãy scan toàn bộ nội dung tài liệu, tái tạo chính xác 100% bố cục gốc vào layout.blocks (để xuất Word, Excel, PowerPoint giữ nguyên định dạng bảng, 2 cột, căn lề, đậm/nghiêng như bản gốc) và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
+              "Hãy scan toàn bộ nội dung tài liệu, tái tạo chính xác 100% bố cục gốc vào layout.blocks (bao gồm đầy đủ văn bản, bảng, 2 cột, căn lề, đậm/nghiêng VÀ tất cả hình vẽ hình học/sơ đồ/biểu đồ/logo/khung ô ly bằng khối IMAGE có tọa độ bbox [ymin, xmin, ymax, xmax] 0..1000) và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
             ),
           )
         }
