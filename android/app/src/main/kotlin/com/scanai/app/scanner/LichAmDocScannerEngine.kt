@@ -391,7 +391,7 @@ object LichAmDocScannerEngine {
     blobAreaRatio: Float,
   ): Boolean {
     if (corners.size != 4 || imgW <= 0 || imgH <= 0) return false
-    // Landscape A5 receipts / small bills shot from slightly higher up can cover ~7-35% of the frame!
+    // Landscape A5 receipts / small bills / ID cards (CCCD) shot in portrait mode can cover ~6.5-35% of the frame!
     if (blobAreaRatio < 0.065f || blobAreaRatio > 0.99f) return false
 
     val pxPts = corners.map { doubleArrayOf(it.x.toDouble() * imgW, it.y.toDouble() * imgH) }
@@ -412,7 +412,7 @@ object LichAmDocScannerEngine {
     val leftH = hypot(pxPts[3][0] - pxPts[0][0], pxPts[3][1] - pxPts[0][1])
     val rightH = hypot(pxPts[2][0] - pxPts[1][0], pxPts[2][1] - pxPts[1][1])
 
-    if (min(topW, botW) < imgW * 0.18 || min(leftH, rightH) < imgH * 0.14) return false
+    if (min(topW, botW) < imgW * 0.18 || min(leftH, rightH) < imgH * 0.10) return false
 
     // Reject extreme trapezoid distortion (prevents warped cuts from partial shadows/creases)
     val widthSymmetry = min(topW, botW) / max(1.0, max(topW, botW))
@@ -566,10 +566,19 @@ object LichAmDocScannerEngine {
       if (colorScore != null) {
         val colorResult = detectPaperCornersFromScore(colorScore, lumaArr, w, h, bgLuma, bgSat)
         if (colorResult != null) {
+          val neutralBorderTouches =
+            neutralResult?.corners?.count { p ->
+              p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
+            } ?: 0
+          val colorBorderTouches =
+            colorResult.corners.count { p ->
+              p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
+            }
           val preferColor =
             neutralResult == null ||
               (centerColoredFrac >= 0.25 &&
-                (colorResult.areaRatio > neutralResult.areaRatio * 1.20f ||
+                ((neutralBorderTouches >= 2 && colorBorderTouches == 0 && colorResult.confidence >= 0.72f) ||
+                  colorResult.areaRatio > neutralResult.areaRatio * 1.20f ||
                   (colorResult.areaRatio >= neutralResult.areaRatio * 0.90f &&
                     colorResult.confidence >= neutralResult.confidence - 0.05f)))
           if (preferColor) {
@@ -582,13 +591,14 @@ object LichAmDocScannerEngine {
   }
 
   /**
-   * Universal color-agnostic paper scorer supporting ALL paper colors (light/deep blue, cyan,
-   * yellow, pink, green, orange, kraft brown, old yellowed paper) on any contrasting desk/floor.
+   * Universal color-agnostic paper & multi-color ID card scorer supporting ALL paper/card colors
+   * (CCCD cyan + yellow-green + portrait, driver's license, blue/yellow/pink/green/kraft receipts)
+   * on any contrasting hand, desk, or floor.
    *
-   * Auto-learns the dominant bright paper RGB `(docR, docG, docB)` from the center 36%x36% of
-   * the frame (using the brighter half to ignore black printed ink), then scores every pixel by
-   * its RGB similarity to the sheet color vs its RGB separation from the outer desk `(bgR, bgG, bgB)`.
-   * Even ignores off-center white laptop screens when scanning a colored receipt!
+   * Auto-learns up to 3 bright color anchors across the center left/mid/right zones (rejecting
+   * background/hand outliers > 95 RGB distance from the center anchor) so multi-color cards like
+   * Vietnamese CCCD keep BOTH their cyan outer borders AND yellow-green center intact while
+   * fillInteriorHoles preserves the portrait photo and red Quốc Huy!
    */
   internal fun computeColorPaperScore(
     px: IntArray,
@@ -598,52 +608,66 @@ object LichAmDocScannerEngine {
     bgG: Int,
     bgB: Int,
   ): IntArray? {
-    val cx0 = (w * 0.32f).roundToInt()
-    val cx1 = (w * 0.68f).roundToInt()
-    val cy0 = (h * 0.32f).roundToInt()
-    val cy1 = (h * 0.68f).roundToInt()
-    val cLumas = ArrayList<Int>((cx1 - cx0) * (cy1 - cy0))
-    val cR = ArrayList<Int>()
-    val cG = ArrayList<Int>()
-    val cB = ArrayList<Int>()
-    for (y in cy0 until cy1) {
-      val row = y * w
-      for (x in cx0 until cx1) {
-        val c = px[row + x]
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        cLumas.add((0.299 * r + 0.587 * g + 0.114 * b).roundToInt())
-      }
-    }
-    if (cLumas.isEmpty()) return null
-    val sortedL = cLumas.sorted()
-    val lumaCut = sortedL[clampI((sortedL.size * 0.45).toInt(), 0, sortedL.lastIndex)]
-    for (y in cy0 until cy1) {
-      val row = y * w
-      for (x in cx0 until cx1) {
-        val c = px[row + x]
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        val lv = (0.299 * r + 0.587 * g + 0.114 * b).roundToInt()
-        if (lv >= lumaCut) {
-          cR.add(r)
-          cG.add(g)
-          cB.add(b)
+    fun sampleBrightMedianRgb(x0Frac: Float, x1Frac: Float, y0Frac: Float, y1Frac: Float): Triple<Int, Int, Int>? {
+      val x0 = (w * x0Frac).roundToInt().coerceIn(0, w - 1)
+      val x1 = (w * x1Frac).roundToInt().coerceIn(x0 + 1, w)
+      val y0 = (h * y0Frac).roundToInt().coerceIn(0, h - 1)
+      val y1 = (h * y1Frac).roundToInt().coerceIn(y0 + 1, h)
+      val lumas = ArrayList<Int>((x1 - x0) * (y1 - y0))
+      for (y in y0 until y1) {
+        val row = y * w
+        for (x in x0 until x1) {
+          val c = px[row + x]
+          val r = (c shr 16) and 0xFF
+          val g = (c shr 8) and 0xFF
+          val b = c and 0xFF
+          lumas.add((0.299 * r + 0.587 * g + 0.114 * b).roundToInt())
         }
       }
+      if (lumas.isEmpty()) return null
+      val sortedL = lumas.sorted()
+      val lumaCut = sortedL[clampI((sortedL.size * 0.45).toInt(), 0, sortedL.lastIndex)]
+      val rs = ArrayList<Int>()
+      val gs = ArrayList<Int>()
+      val bs = ArrayList<Int>()
+      for (y in y0 until y1) {
+        val row = y * w
+        for (x in x0 until x1) {
+          val c = px[row + x]
+          val r = (c shr 16) and 0xFF
+          val g = (c shr 8) and 0xFF
+          val b = c and 0xFF
+          if ((0.299 * r + 0.587 * g + 0.114 * b).roundToInt() >= lumaCut) {
+            rs.add(r)
+            gs.add(g)
+            bs.add(b)
+          }
+        }
+      }
+      if (rs.isEmpty()) return null
+      rs.sort()
+      gs.sort()
+      bs.sort()
+      return Triple(rs[rs.size ushr 1], gs[gs.size ushr 1], bs[bs.size ushr 1])
     }
-    if (cR.isEmpty()) return null
-    cR.sort()
-    cG.sort()
-    cB.sort()
-    val docR = cR[cR.size ushr 1]
-    val docG = cG[cG.size ushr 1]
-    val docB = cB[cB.size ushr 1]
+
+    val centerAnchor = sampleBrightMedianRgb(0.36f, 0.64f, 0.36f, 0.64f) ?: return null
+    val (docR, docG, docB) = centerAnchor
     val docLuma = 0.299 * docR + 0.587 * docG + 0.114 * docB
     val docBgDist = hypot((docR - bgR).toDouble(), hypot((docG - bgG).toDouble(), (docB - bgB).toDouble()))
     if (docLuma < 100.0 || docBgDist < 34.0) return null
+
+    val anchors = mutableListOf(centerAnchor)
+    for (zone in listOf(0.20f to 0.36f, 0.64f to 0.80f)) {
+      val cand = sampleBrightMedianRgb(zone.first, zone.second, 0.40f, 0.60f) ?: continue
+      val (cr, cg, cb) = cand
+      val cLuma = 0.299 * cr + 0.587 * cg + 0.114 * cb
+      val dCenter = hypot((cr - docR).toDouble(), hypot((cg - docG).toDouble(), (cb - docB).toDouble()))
+      val dBg = hypot((cr - bgR).toDouble(), hypot((cg - bgG).toDouble(), (cb - bgB).toDouble()))
+      if (cLuma >= 110.0 && dCenter <= 95.0 && dBg >= 34.0) {
+        anchors.add(cand)
+      }
+    }
 
     val out = IntArray(w * h)
     for (p in 0 until w * h) {
@@ -652,10 +676,14 @@ object LichAmDocScannerEngine {
       val g = (c shr 8) and 0xFF
       val b = c and 0xFF
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
-      val dDoc = hypot((r - docR).toDouble(), hypot((g - docG).toDouble(), (b - docB).toDouble()))
+      var dDoc = Double.POSITIVE_INFINITY
+      for (a in anchors) {
+        val d = hypot((r - a.first).toDouble(), hypot((g - a.second).toDouble(), (b - a.third).toDouble()))
+        if (d < dDoc) dDoc = d
+      }
       val dBg = hypot((r - bgR).toDouble(), hypot((g - bgG).toDouble(), (b - bgB).toDouble()))
-      // Close to center sheet color (even with mild folds/wet stains dDoc <= 65) AND distinct from desk
-      val docSim = clampD(1.0 - max(0.0, dDoc - 32.0) / 58.0, 0.0, 1.0)
+      // Close to any learned card/sheet color anchor AND distinct from outer background
+      val docSim = clampD(1.0 - max(0.0, dDoc - 36.0) / 62.0, 0.0, 1.0)
       val bgSep = clampD((dBg - 22.0) / 36.0, 0.0, 1.0)
       val brightGate = clampD((luma - 72.0) / 48.0, 0.0, 1.0)
       val v = (240.0 * docSim * bgSep * brightGate).toInt()

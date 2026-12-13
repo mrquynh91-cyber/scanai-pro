@@ -673,4 +673,54 @@ class LichAmDocScannerGuardsTest {
       LichAmDocScannerEngine.enhanceLabLightness(115f, com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE)
     assertEquals(10f, inkText, 0.01f)
   }
+
+  @Test
+  fun multiColorCccdIdCardHeldInHandLocksFullFourCornersIncludingPortraitPhoto() {
+    // Reproduces exact Vietnamese CCCD held in user's hand over white tile floor & jeans:
+    // - 240x320 frame:
+    //   - Top tile floor (y=0..95): light gray (186, 188, 192)
+    //   - Hand/palm (x=0..225, y=96..235): warm skin (172, 114, 82)
+    //   - Bottom jeans/chair (y=236..319): dark (88, 96, 112)
+    //   - Full CCCD card at x=44..184 (0.183..0.767), y=124..180 (0.388..0.563):
+    //     - Cyan left/right borders (x=44..72 and x=156..184): (118, 194, 202)
+    //     - Yellow-green center (x=73..155): (186, 200, 166)
+    //     - Dark portrait photo + red emblem inside left region (x=50..68, y=144..172)
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    val luma = FloatArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            x in 44..184 && y in 124..180 -> {
+              when {
+                x in 50..68 && y in 144..172 -> Triple(90, 82, 85) // portrait face/hair inside card
+                x in 54..66 && y in 128..140 -> Triple(195, 55, 45) // red Quoc Huy
+                x <= 72 || x >= 156 -> Triple(118, 194, 202) // cyan CCCD left/right borders
+                else -> Triple(186, 200, 166) // yellow-green CCCD center
+              }
+            }
+            y < 96 -> Triple(186, 188, 192) // bright tile floor at top
+            y < 236 && x < 225 -> Triple(172, 114, 82) // warm skin-tone hand behind card
+            else -> Triple(88, 96, 112) // dark jeans/chair at bottom
+          }
+        px[y * w + x] = argb(r, g, b)
+        luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      }
+    }
+
+    val score = LichAmDocScannerEngine.computeColorPaperScore(px, w, h, bgR = 88, bgG = 96, bgB = 112)
+    assertTrue("Expected multi-anchor color score for CCCD", score != null)
+    val res = LichAmDocScannerEngine.detectPaperCornersFromScore(score!!, luma, w, h, bgLuma = 96.0, bgSat = 24)
+    assertTrue("Expected 4-corner detection for full CCCD held in hand", res != null)
+    val c = res!!.corners
+    // Must lock onto FULL card including cyan left edge & portrait photo (~0.183), NOT sliced at 0.30!
+    assertTrue("CCCD TL.x=${c[0].x} must keep left portrait side (<= 0.22)", c[0].x in 0.14f..0.22f)
+    assertTrue("CCCD TR.x=${c[1].x} must keep right QR side (>= 0.72)", c[1].x in 0.72f..0.81f)
+    assertTrue("CCCD TL.y=${c[0].y} near 0.388", c[0].y in 0.34f..0.43f)
+    assertTrue("CCCD BR.y=${c[2].y} near 0.563", c[2].y in 0.52f..0.61f)
+  }
 }
