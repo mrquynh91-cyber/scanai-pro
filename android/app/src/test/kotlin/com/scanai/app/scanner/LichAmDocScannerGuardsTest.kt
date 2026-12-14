@@ -791,4 +791,28 @@ class LichAmDocScannerGuardsTest {
     assertEquals("CCCD back background should snap to pure white", 255f, bgOut, 0.01f)
     assertEquals("MRZ black text should stay jet-black", 10f, inkOut, 0.01f)
   }
+
+  @Test
+  fun blackAndWhitePreservesRedTitleAndStampOnLaminatedVehicleRegistration() {
+    // Red printed title/stamp on laminated cyan vehicle registration card (RGB 210,80,78 on bgL 205)
+    val redTitle = (0xFF shl 24) or (210 shl 16) or (80 shl 8) or 78
+    val outRed =
+      LichAmDocScannerEngine.applyLabTonePixel(
+        redTitle,
+        205f,
+        com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE,
+      )
+    val outLuma = outRed and 0xFF
+    assertTrue("Red title/stamp must stay crisp dark ink in B&W (< 80), got $outLuma", outLuma < 80)
+
+    // Laminated cyan background (RGB 155,210,215 on bgL 205) snaps cleanly to pure white 255
+    val cyanBg = (0xFF shl 24) or (155 shl 16) or (210 shl 8) or 215
+    val outBg =
+      LichAmDocScannerEngine.applyLabTonePixel(
+        cyanBg,
+        205f,
+        com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE,
+      )
+    assertEquals("Laminated cyan card background should snap to pure white", 255, outBg and 0xFF)
+  }
 }

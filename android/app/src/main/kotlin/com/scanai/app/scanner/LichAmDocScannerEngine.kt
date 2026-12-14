@@ -2173,13 +2173,13 @@ object LichAmDocScannerEngine {
         }
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
-        // Moire-proof B&W curve: snaps gray LCD moire waves & light paper shadows (lGamma >= 208)
-        // cleanly to pure snow-white #FFFFFF while keeping printed text, dotted lines & diagrams jet-black!
+        // Crisp photocopy-grade B&W curve: cleanly wipes cyan/green security watermarks &
+        // lamination glare (lGamma >= 202 -> 255) while snapping real ink (<= 132 -> 10) jet-black!
         when {
-          lGamma >= 208f -> 255f
-          lGamma <= 122f -> 10f
+          lGamma >= 202f -> 255f
+          lGamma <= 132f -> 10f
           else -> {
-            val t = (lGamma - 122f) / 86f
+            val t = (lGamma - 132f) / 70f
             val smooth = t * t * (3f - 2f * t)
             10f + smooth * 245f
           }
@@ -2227,7 +2227,15 @@ object LichAmDocScannerEngine {
     val aLab = 500f * (fx - fy)
     val bLab = 200f * (fy - fz)
 
-    val lNorm = if (bgL > 1f) clampF(l255 / max(36f, bgL) * 255f, 0f, 255f) else l255
+    val lNormBase = if (bgL > 1f) clampF(l255 / max(36f, bgL) * 255f, 0f, 255f) else l255
+    // In B&W mode, darken red titles/official stamps (high positive aLab) so red text on
+    // laminated cards (Đăng ký xe, CCCD, Hóa đơn đỏ) prints razor-sharp black instead of washing out!
+    val lNorm =
+      if (mode == ScanFilterMode.BLACK_AND_WHITE && aLab > 16f) {
+        clampF(lNormBase - (aLab - 16f) * 1.15f, 0f, 255f)
+      } else {
+        lNormBase
+      }
     val lOut = enhanceLabLightness(lNorm, mode)
 
     return labToArgb(lOut, aLab, bLab, mode)
@@ -2416,8 +2424,9 @@ object LichAmDocScannerEngine {
       return dst
     }
 
-    // Morphological Closing (rad=4 on ~360px grid ≈ 20px at 1800px) + gentle 2px smoothing
-    val closed = blur1D(erode1D(dilate1D(bgL, 4), 4), 2)
+    // Morphological Closing (rad=3 on ~360px grid ≈ 15px at 1800px) + gentle 2px smoothing:
+    // Tighter closing tracks plastic lamination glare on vehicle registration/CCCD cards accurately!
+    val closed = blur1D(erode1D(dilate1D(bgL, 3), 3), 2)
     return LumaBackgroundMap(gw, gh, closed)
   }
 
@@ -2694,7 +2703,12 @@ object LichAmDocScannerEngine {
           }
           val bwGain = computeAdaptiveBwGain(medBin.toFloat())
           for (idx in 0 until totalPx) {
-            val lifted = clampF(lNormBuf[idx] * bwGain, 0f, 255f)
+            var lifted = clampF(lNormBuf[idx] * bwGain, 0f, 255f)
+            // Preserve red titles, official seals & red signatures (aLab > 16) crisply in B&W mode!
+            val aVal = labA[idx]
+            if (aVal > 16f) {
+              lifted = clampF(lifted - (aVal - 16f) * 1.15f, 0f, 255f)
+            }
             labL[idx] = enhanceLabLightness(lifted, ScanFilterMode.BLACK_AND_WHITE)
           }
         }
