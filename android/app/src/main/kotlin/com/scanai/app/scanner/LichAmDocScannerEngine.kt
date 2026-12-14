@@ -832,7 +832,7 @@ object LichAmDocScannerEngine {
     if (pairs.size < 2) return null
 
     var bestScore = -1e9
-    var bestCorners: List<NormPoint>? = null
+    var bestOrderedPx: List<DoubleArray>? = null
     var bestAreaRatio = 0f
     var bestConfidence = 0f
     val cxImg = w * 0.5
@@ -951,6 +951,29 @@ object LichAmDocScannerEngine {
         val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
         if (centerDist > 0.32) continue
 
+        // Penalize parallelogram shear & asymmetric trapezoid distortion (prevents mixing wavy clear
+        // plastic lamination pouch edges with the crisp factory-cut inner card border!)
+        val topW = hypot(ordered[1][0] - ordered[0][0], ordered[1][1] - ordered[0][1])
+        val botW = hypot(ordered[2][0] - ordered[3][0], ordered[2][1] - ordered[3][1])
+        val leftH = hypot(ordered[3][0] - ordered[0][0], ordered[3][1] - ordered[0][1])
+        val rightH = hypot(ordered[2][0] - ordered[1][0], ordered[2][1] - ordered[1][1])
+        val minSym = min(min(topW, botW) / max(1.0, max(topW, botW)), min(leftH, rightH) / max(1.0, max(leftH, rightH)))
+        var maxAngleErrDeg = 0.0
+        for (k in 0 until 4) {
+          val prev = ordered[(k + 3) % 4]
+          val curr = ordered[k]
+          val next = ordered[(k + 1) % 4]
+          val v1x = prev[0] - curr[0]
+          val v1y = prev[1] - curr[1]
+          val v2x = next[0] - curr[0]
+          val v2y = next[1] - curr[1]
+          val l1 = max(1.0, hypot(v1x, v1y))
+          val l2 = max(1.0, hypot(v2x, v2y))
+          val cosA = clampD((v1x * v2x + v1y * v2y) / (l1 * l2), -1.0, 1.0)
+          val err = abs(kotlin.math.acos(cosA) * 180.0 / PI - 90.0)
+          if (err > maxAngleErrDeg) maxAngleErrDeg = err
+        }
+
         val qScore =
           (sumEdgeRgbDiff / (4.0 * 140.0)) * 2.6 +
             (minEdgeRgbDiff / 120.0) * 1.8 +
@@ -958,21 +981,13 @@ object LichAmDocScannerEngine {
             min(1.0, stdL / 32.0) * 0.9 +
             min(ar, 0.55) * 1.2 -
             skinFrac * 2.5 -
-            centerDist * 1.6
+            centerDist * 1.6 -
+            (maxAngleErrDeg / 10.0) * 1.15 -
+            (1.0 - minSym) * 1.6
 
         if (qScore > bestScore) {
           bestScore = qScore
-          // Gentle +1.6% outward margin around centroid so rounded card corners (CCCD/GPLX/Passport)
-          // and bottom-edge text lines never get clipped inward!
-          val cxN = normPts.sumOf { it.x.toDouble() }.toFloat() / 4f
-          val cyN = normPts.sumOf { it.y.toDouble() }.toFloat() / 4f
-          bestCorners =
-            normPts.map { p ->
-              NormPoint(
-                clampF(p.x + (p.x - cxN) * 0.016f, 0f, 1f),
-                clampF(p.y + (p.y - cyN) * 0.016f, 0f, 1f),
-              )
-            }
+          bestOrderedPx = ordered
           bestAreaRatio = clampF(ar.toFloat(), 0f, 0.99f)
           bestConfidence =
             clampF(
@@ -984,8 +999,122 @@ object LichAmDocScannerEngine {
       }
     }
 
-    val chosen = bestCorners ?: return null
+    val rawWinner = bestOrderedPx ?: return null
+    // Sub-pixel Huber-IRLS refinement along the 4 edges using peak 3D RGB gradient locations:
+    // Eliminates Polar-Hough's ±1° / ±2px quantization skew so warped cards are razor-straight!
+    val refinedPx = refineQuadEdgesByGradient(rawWinner, mags, innerW, innerH, w, h)
+    val refinedNorm =
+      refinedPx.map { p ->
+        NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
+      }
+    val cxN = refinedNorm.sumOf { it.x.toDouble() }.toFloat() / 4f
+    val cyN = refinedNorm.sumOf { it.y.toDouble() }.toFloat() / 4f
+    // Subtle +0.8% outward breathing room keeps rounded card corners & edge text unclipped
+    val chosen =
+      refinedNorm.map { p ->
+        NormPoint(
+          clampF(p.x + (p.x - cxN) * 0.008f, 0f, 1f),
+          clampF(p.y + (p.y - cyN) * 0.008f, 0f, 1f),
+        )
+      }
+    if (!isSafeAutoCropQuad(chosen, w, h, bestAreaRatio)) {
+      val fallbackNorm =
+        rawWinner.map { p ->
+          NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
+        }
+      return PaperDetectionResult(corners = fallbackNorm, confidence = bestConfidence, areaRatio = bestAreaRatio)
+    }
     return PaperDetectionResult(corners = chosen, confidence = bestConfidence, areaRatio = bestAreaRatio)
+  }
+
+  /**
+   * Refines 4 Hough quad edges to sub-pixel precision by searching ±4px along each edge normal
+   * for the exact local gradient peak, fitting 4 Huber-IRLS lines, and intersecting them.
+   */
+  private fun refineQuadEdgesByGradient(
+    quad: List<DoubleArray>,
+    mags: FloatArray,
+    innerW: Int,
+    innerH: Int,
+    w: Int,
+    h: Int,
+  ): List<DoubleArray> {
+    val mx = quad.sumOf { it[0] } * 0.25
+    val my = quad.sumOf { it[1] } * 0.25
+    val lines = Array(4) { DoubleArray(3) }
+    val samples = 28
+    for (k in 0 until 4) {
+      val a = quad[k]
+      val b = quad[(k + 1) % 4]
+      val dx = b[0] - a[0]
+      val dy = b[1] - a[1]
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+      val peakPts = ArrayList<DoubleArray>(samples)
+      for (si in 0 until samples) {
+        val t = 0.10 + 0.80 * si / (samples - 1)
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        var bestD = 0
+        var bestM = -1f
+        for (d in -4..4) {
+          val gx = (ex + nx * d).roundToInt() - 1
+          val gy = (ey + ny * d).roundToInt() - 1
+          if (gx in 0 until innerW && gy in 0 until innerH) {
+            val m = mags[gy * innerW + gx]
+            if (m > bestM) {
+              bestM = m
+              bestD = d
+            }
+          }
+        }
+        if (bestM >= 18f) {
+          // Parabolic sub-pixel interpolation around peak bestD
+          var subD = bestD.toDouble()
+          if (bestD in -3..3) {
+            val gxL = (ex + nx * (bestD - 1)).roundToInt() - 1
+            val gyL = (ey + ny * (bestD - 1)).roundToInt() - 1
+            val gxR = (ex + nx * (bestD + 1)).roundToInt() - 1
+            val gyR = (ey + ny * (bestD + 1)).roundToInt() - 1
+            if (gxL in 0 until innerW && gyL in 0 until innerH && gxR in 0 until innerW && gyR in 0 until innerH) {
+              val mL = mags[gyL * innerW + gxL].toDouble()
+              val mC = bestM.toDouble()
+              val mR = mags[gyR * innerW + gxR].toDouble()
+              val denom = (mL - 2.0 * mC + mR)
+              if (abs(denom) > 1e-3) {
+                subD += clampD(0.5 * (mL - mR) / denom, -0.5, 0.5)
+              }
+            }
+          }
+          peakPts.add(doubleArrayOf(ex + nx * subD, ey + ny * subD))
+        }
+      }
+      lines[k] = fitRobustLine(peakPts, a, b)
+    }
+
+    val refined =
+      listOf(
+        intersectLines(lines[3], lines[0]),
+        intersectLines(lines[0], lines[1]),
+        intersectLines(lines[1], lines[2]),
+        intersectLines(lines[2], lines[3]),
+      )
+    if (
+      refined.any { p ->
+        p == null || !p[0].isFinite() || !p[1].isFinite() || p[0] < -4.0 || p[0] > w + 4.0 || p[1] < -4.0 || p[1] > h + 4.0
+      }
+    ) {
+      return quad
+    }
+    val nonNull = orderCornersTLTRBRBL(refined.map { it!! })
+    val origArea = quadArea(quad)
+    val refArea = quadArea(nonNull)
+    return if (refArea in (origArea * 0.85)..(origArea * 1.18)) nonNull else quad
   }
 
   /**

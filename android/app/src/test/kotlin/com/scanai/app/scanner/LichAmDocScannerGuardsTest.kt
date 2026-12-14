@@ -815,4 +815,47 @@ class LichAmDocScannerGuardsTest {
       )
     assertEquals("Laminated cyan card background should snap to pure white", 255, outBg and 0xFF)
   }
+
+  @Test
+  fun rgbHoughSubpixelRefinementLocksSquarelyOntoLaminatedVehicleCardWithoutSkew() {
+    // 240x320 dark desk with a slightly tilted/skewed outer clear plastic lamination rim
+    // surrounding a crisp cyan-green rectangular vehicle registration card at x=36..204, y=102..204
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    val luma = FloatArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            x in 36..204 && y in 102..204 -> {
+              val isText = (y % 9 == 0 && x in 48..190) || (x in 110..150 && y in 140..176 && ((x + y) % 4 == 0))
+              if (isText) Triple(40, 45, 50) else Triple(148, 206, 212)
+            }
+            // Slightly crooked outer clear plastic rim (glare gray-blue)
+            x in (30 + (y - 96) / 18)..210 && y in 95..209 -> Triple(130, 145, 162)
+            else -> Triple(42, 48, 56) // dark desk
+          }
+        px[y * w + x] = argb(r, g, b)
+        luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectCardCornersRgbHough(px, luma, w, h)
+    assertTrue("Expected sub-pixel RGB-Hough to detect laminated vehicle card", res != null)
+    val c = res!!.corners
+    // Check all 4 sides are straight & symmetric (not skewed parallelogram!)
+    val topW = kotlin.math.hypot((c[1].x - c[0].x) * w, (c[1].y - c[0].y) * h)
+    val botW = kotlin.math.hypot((c[2].x - c[3].x) * w, (c[2].y - c[3].y) * h)
+    val leftH = kotlin.math.hypot((c[3].x - c[0].x) * w, (c[3].y - c[0].y) * h)
+    val rightH = kotlin.math.hypot((c[2].x - c[1].x) * w, (c[2].y - c[1].y) * h)
+    val wSym = kotlin.math.min(topW, botW) / kotlin.math.max(topW, botW)
+    val hSym = kotlin.math.min(leftH, rightH) / kotlin.math.max(leftH, rightH)
+    assertTrue("Width symmetry should be >= 0.94 (square, no skew), got $wSym", wSym >= 0.94)
+    assertTrue("Height symmetry should be >= 0.94 (square, no skew), got $hSym", hSym >= 0.94)
+    assertTrue("TL.x=${c[0].x} near 0.15", c[0].x in 0.11f..0.18f)
+    assertTrue("TR.x=${c[1].x} near 0.85", c[1].x in 0.82f..0.89f)
+  }
 }
