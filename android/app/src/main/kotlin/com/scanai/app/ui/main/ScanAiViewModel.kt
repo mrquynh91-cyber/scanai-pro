@@ -156,6 +156,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
   private val otaUpdater = OtaUpdater(application)
   private var recordingTimerJob: Job? = null
   private var otaDownloadJob: Job? = null
+  private var sessionFilterMode: ScanFilterMode = ScanFilterMode.BLACK_AND_WHITE
   private val activeImageTasks = java.util.concurrent.atomic.AtomicInteger(0)
 
   private val _uiState =
@@ -335,11 +336,16 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun addScannedUris(
     uris: List<Uri>,
-    defaultFilter: ScanFilterMode = ScanFilterMode.BLACK_AND_WHITE,
+    defaultFilter: ScanFilterMode? = null,
     skipAutoCrop: Boolean = false,
   ) {
     if (uris.isEmpty()) return
     val ctx = getApplication<Application>()
+    val effectiveFilter =
+      defaultFilter
+        ?: if (_uiState.value.pages.isNotEmpty()) sessionFilterMode
+        else ScanFilterMode.BLACK_AND_WHITE
+    sessionFilterMode = effectiveFilter
     viewModelScope.launch {
       activeImageTasks.incrementAndGet()
       _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
@@ -349,11 +355,11 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
           ImageProcessor.autoDetectAndProcessBatch(
             context = ctx,
             originalPaths = origPaths,
-            filterMode = defaultFilter,
-            dewarpEnabled = true,
+            filterMode = effectiveFilter,
+            dewarpEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
             strongDewarpEnabled = false,
-            removeShadowEnabled = true,
-            sharpenTextEnabled = true,
+            removeShadowEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
+            sharpenTextEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
             skipAutoCrop = skipAutoCrop,
           )
         val newPages =
@@ -364,12 +370,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               originalPath = orig,
               processedPath = res.processedPath,
               corners = res.detectedCorners,
-              filterMode = defaultFilter,
+              filterMode = effectiveFilter,
               rotationDegrees = 0,
-              dewarpEnabled = true,
+              dewarpEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
               strongDewarpEnabled = false,
-              removeShadowEnabled = true,
-              sharpenTextEnabled = true,
+              removeShadowEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
+              sharpenTextEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
               straightenSummary = res.straightenSummary,
               ocrFingerprint = ocrAnalysis.fingerprint,
               orientationFixDegrees = ocrAnalysis.orientationFixDegrees,
@@ -530,13 +536,76 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun applyFilterToCurrentPage(mode: ScanFilterMode) {
     val state = _uiState.value
-    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
-    reprocessCurrentPage(
-      page.copy(
-        filterMode = mode,
-        removeShadowEnabled = if (mode == ScanFilterMode.ORIGINAL) false else page.removeShadowEnabled,
-      )
-    )
+    if (state.pages.isEmpty()) return
+    sessionFilterMode = mode
+    val currentIdx = state.selectedPageIndex.coerceIn(0, state.pages.lastIndex)
+    val snapshotPages = state.pages
+    val ctx = getApplication<Application>()
+
+    viewModelScope.launch {
+      activeImageTasks.incrementAndGet()
+      _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
+      try {
+        // Process currently visible page first for instant UI feedback, then apply to all other pages!
+        val order = buildList {
+          add(currentIdx)
+          for (i in snapshotPages.indices) if (i != currentIdx) add(i)
+        }
+        for (idx in order) {
+          val page = _uiState.value.pages.getOrNull(idx) ?: continue
+          val removeShadow = if (mode == ScanFilterMode.ORIGINAL) false else true
+          val sharpen = if (mode == ScanFilterMode.ORIGINAL) false else page.sharpenTextEnabled
+          val res =
+            ImageProcessor.processPage(
+              context = ctx,
+              originalPath = page.originalPath,
+              corners = page.corners,
+              filterMode = mode,
+              rotationDegrees = page.rotationDegrees,
+              dewarpEnabled = page.dewarpEnabled,
+              strongDewarpEnabled = page.strongDewarpEnabled,
+              removeShadowEnabled = removeShadow,
+              sharpenTextEnabled = sharpen,
+              manualDeg = page.manualDeg,
+              manualArch = page.manualArch,
+              manualTiltTop = page.manualTiltTop,
+            )
+          val updatedPage =
+            page.copy(
+              processedPath = res.processedPath,
+              filterMode = mode,
+              removeShadowEnabled = removeShadow,
+              sharpenTextEnabled = sharpen,
+              straightenSummary = res.straightenSummary,
+            )
+          _uiState.update { s ->
+            val mutable = s.pages.toMutableList()
+            if (idx in mutable.indices && mutable[idx].id == page.id) {
+              mutable[idx] = updatedPage
+            }
+            s.copy(pages = mutable)
+          }
+        }
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
+        val total = _uiState.value.pages.size
+        _uiState.update {
+          it.copy(
+            isProcessingImage = remaining > 0,
+            statusMessage =
+              if (total > 1) "Đã áp dụng '${mode.labelVi}' cho tất cả $total trang."
+              else "Đã áp dụng '${mode.labelVi}'.",
+          )
+        }
+      } catch (e: Exception) {
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
+        _uiState.update {
+          it.copy(
+            isProcessingImage = remaining > 0,
+            errorMessage = "Lỗi đổi bộ lọc: ${e.message}",
+          )
+        }
+      }
+    }
   }
 
   fun rotateCurrentPage() {
@@ -856,8 +925,18 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun exportDocument(format: ExportFormat) {
     val state = _uiState.value
-    if (format == ExportFormat.PDF && !state.hasAnyDocument) {
-      _uiState.update { it.copy(errorMessage = "Chưa có tài liệu nào để xuất PDF.") }
+    if ((format == ExportFormat.PDF || format == ExportFormat.WORD) && !state.hasAnyDocument) {
+      _uiState.update { it.copy(errorMessage = "Chưa có tài liệu nào để xuất ${format.label}.") }
+      return
+    }
+    // Allow direct Image-to-Word (.docx) export whenever scanned pages exist and either AI hasn't
+    // run yet OR pages are in ORIGINAL mode (e.g. CCCD, Driver's License, Passport -> direct Word!).
+    val directImageWord =
+      format == ExportFormat.WORD &&
+        state.pages.isNotEmpty() &&
+        (!state.hasResultForActiveMode || state.pages.all { it.filterMode == ScanFilterMode.ORIGINAL })
+    if (directImageWord) {
+      exportSelectedPagesWord(state.pages.indices.toList())
       return
     }
     if (format != ExportFormat.PDF && !state.hasResultForActiveMode) {
@@ -958,6 +1037,55 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       } catch (e: Exception) {
         _uiState.update {
           it.copy(isExporting = false, errorMessage = "Lỗi xuất PDF: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun exportSelectedPagesWord(
+    selectedPageIndices: List<Int>,
+    customFileName: String? = null,
+  ) {
+    val state = _uiState.value
+    val validIndices =
+      selectedPageIndices.distinct().filter { it in state.pages.indices }.sorted()
+    if (validIndices.isEmpty()) {
+      _uiState.update { it.copy(errorMessage = "Hãy chọn ít nhất 1 trang để lưu Word.") }
+      return
+    }
+    val selectedPages = validIndices.map { state.pages[it] }
+    val summary = DocumentExporter.formatPageSelectionSummary(validIndices)
+    val isSubset = validIndices.size < state.pages.size
+    val autoPrefix =
+      if (isSubset) {
+        val compact = summary.replace(", ", "_").replace(" ", "")
+        "ScanAI_p$compact"
+      } else {
+        "ScanAI"
+      }
+
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+      try {
+        val file =
+          DocumentExporter.exportImageDocx(
+            context = ctx,
+            pages = selectedPages,
+            customFileName = customFileName,
+            filePrefix = autoPrefix,
+          )
+        _uiState.update {
+          it.copy(
+            isExporting = false,
+            lastExportedFile = file,
+            statusMessage = "Đã lưu Word (${selectedPages.size} trang: $summary): ${file.name}",
+          )
+        }
+        DocumentExporter.shareOrOpenFile(ctx, file, ExportFormat.WORD.mimeType)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(isExporting = false, errorMessage = "Lỗi xuất Word: ${e.message}")
         }
       }
     }

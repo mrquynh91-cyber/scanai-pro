@@ -96,7 +96,7 @@ object DocumentExporter {
     return parts.joinToString(", ")
   }
 
-  private fun sanitizeCustomPdfName(raw: String?): String? {
+  private fun sanitizeCustomFileName(raw: String?, ext: String): String? {
     val cleaned =
       raw
         ?.trim()
@@ -105,8 +105,11 @@ object DocumentExporter {
         ?.trim('_', '.')
         .orEmpty()
     if (cleaned.isBlank()) return null
-    return if (cleaned.endsWith(".pdf", ignoreCase = true)) cleaned else "$cleaned.pdf"
+    val suffix = ".$ext"
+    return if (cleaned.endsWith(suffix, ignoreCase = true)) cleaned else "$cleaned$suffix"
   }
+
+  private fun sanitizeCustomPdfName(raw: String?): String? = sanitizeCustomFileName(raw, "pdf")
 
   suspend fun export(
     context: Context,
@@ -1070,6 +1073,96 @@ $sheetTags
       bmp.recycle()
     }
   }
+
+  /**
+   * Direct Image-to-Word (.docx) export without requiring Gemini AI OCR!
+   * Ideal for personal ID cards (CCCD, Driver's License, Passport) or Original-mode scans:
+   * - If exporting 2 landscape cards (e.g. front + back of CCCD), neatly places BOTH cards
+   *   centered on 1 single A4 Word page (~66% width each) ready for printing or sharing!
+   * - Otherwise places each scanned page cleanly at 94% printable width with page breaks.
+   */
+  suspend fun exportImageDocx(
+    context: Context,
+    pages: List<ScannedPage>,
+    customFileName: String? = null,
+    filePrefix: String = "ScanAI",
+  ): File =
+    withContext(Dispatchers.IO) {
+      val contentWidthDxa = 9355
+      val contentWidthEmu = contentWidthDxa.toLong() * 635L
+      val embeddedImages = mutableListOf<DocxEmbeddedImage>()
+      val decodedList =
+        pages.mapNotNull { page ->
+          val path = page.processedPath.ifBlank { page.originalPath }
+          val bmp = runCatching { BitmapFactory.decodeFile(path) }.getOrNull() ?: return@mapNotNull null
+          try {
+            val w = bmp.width
+            val h = bmp.height
+            val baos = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
+            Triple(baos.toByteArray(), w, h)
+          } finally {
+            bmp.recycle()
+          }
+        }
+
+      val isTwoSidedIdCard =
+        decodedList.size == 2 && decodedList.all { (_, w, h) -> w > h * 1.25 }
+
+      val bodyXml = buildString {
+        if (decodedList.isEmpty()) {
+          append(docxParagraph("Không có ảnh scan để xuất Word.", bold = false, sizeHalfPt = 22))
+        } else {
+          decodedList.forEachIndexed { idx, (pngBytes, imgW, imgH) ->
+            val imgNum = idx + 1
+            val rId = "rIdImg$imgNum"
+            val mediaName = "image$imgNum.png"
+            embeddedImages.add(DocxEmbeddedImage(rId, mediaName, pngBytes, imgW, imgH))
+
+            val widthPct = if (isTwoSidedIdCard) 68 else 94
+            var widthEmu = (contentWidthEmu * widthPct) / 100L
+            var heightEmu =
+              (widthEmu.toDouble() * imgH.toDouble() / max(1, imgW).toDouble()).toLong().coerceAtLeast(180_000L)
+            val maxHeightEmu = if (isTwoSidedIdCard) 3_800_000L else 8_600_000L
+            if (heightEmu > maxHeightEmu) {
+              val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
+              heightEmu = maxHeightEmu
+              widthEmu = (widthEmu.toDouble() * ratio).toLong().coerceAtLeast(360_000L)
+            }
+            append(
+              docxImageParagraph(
+                rId = rId,
+                docPrId = imgNum,
+                name = mediaName,
+                widthEmu = widthEmu,
+                heightEmu = heightEmu,
+                align = "CENTER",
+              )
+            )
+            if (idx < decodedList.lastIndex) {
+              if (isTwoSidedIdCard) {
+                append(docxParagraph("", bold = false, sizeHalfPt = 16, spaceAfter = 180))
+              } else {
+                append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+              }
+            }
+          }
+        }
+      }
+
+      val fileName = sanitizeCustomFileName(customFileName, "docx") ?: timestampName(filePrefix, "docx")
+      val outFile = File(exportDir(context), fileName)
+      FileOutputStream(outFile).use { fos ->
+        writeDocxToStream(
+          out = fos,
+          bodyContentXml = bodyXml,
+          landscape = false,
+          fontFamily = "Times New Roman",
+          embeddedImages = embeddedImages,
+        )
+      }
+      outFile
+    }
 
   private fun exportAuditDocx(
     context: Context,

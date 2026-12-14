@@ -962,7 +962,17 @@ object LichAmDocScannerEngine {
 
         if (qScore > bestScore) {
           bestScore = qScore
-          bestCorners = normPts
+          // Gentle +1.6% outward margin around centroid so rounded card corners (CCCD/GPLX/Passport)
+          // and bottom-edge text lines never get clipped inward!
+          val cxN = normPts.sumOf { it.x.toDouble() }.toFloat() / 4f
+          val cyN = normPts.sumOf { it.y.toDouble() }.toFloat() / 4f
+          bestCorners =
+            normPts.map { p ->
+              NormPoint(
+                clampF(p.x + (p.x - cxN) * 0.016f, 0f, 1f),
+                clampF(p.y + (p.y - cyN) * 0.016f, 0f, 1f),
+              )
+            }
           bestAreaRatio = clampF(ar.toFloat(), 0f, 0.99f)
           bestConfidence =
             clampF(
@@ -2130,6 +2140,16 @@ object LichAmDocScannerEngine {
   }
 
   /**
+   * Computes an adaptive brightness lift for BLACK_AND_WHITE mode when a card or shaded document
+   * (e.g. metallic back of Vietnamese CCCD) has a darker normalized median luminance (< 215).
+   * Prevents dark/shaded cards from collapsing into solid black while leaving white paper untouched (1.0f).
+   */
+  internal fun computeAdaptiveBwGain(medianLNorm: Float): Float {
+    if (medianLNorm >= 215f) return 1.0f
+    return clampF(232f / max(85f, medianLNorm), 1.0f, 1.85f)
+  }
+
+  /**
    * LAB L-channel Gamma (1.42) + Gentle High White Floor (>= 242 -> 255) with smooth curve.
    * Darkens faint/glared-out small text instead of blowing it out to white!
    */
@@ -2621,6 +2641,7 @@ object LichAmDocScannerEngine {
         val sxScale = (gw - 1).toFloat() / max(1, outW - 1)
         val syScale = (gh - 1).toFloat() / max(1, outH - 1)
 
+        val lNormBuf = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) FloatArray(totalPx) else null
         for (y in 0 until outH) {
           val fyFull = y * syScale
           val gy0 = fyFull.toInt()
@@ -2645,7 +2666,36 @@ object LichAmDocScannerEngine {
               )
             val idx = rowOff + x
             val lNorm = clampF(labL[idx] / bg * 255f, 0f, 255f)
-            labL[idx] = enhanceLabLightness(lNorm, opts.filterMode)
+            if (lNormBuf != null) {
+              lNormBuf[idx] = lNorm
+            } else {
+              labL[idx] = enhanceLabLightness(lNorm, opts.filterMode)
+            }
+          }
+        }
+        if (lNormBuf != null) {
+          val hist = IntArray(256)
+          var sampleCnt = 0
+          var p = 0
+          while (p < totalPx) {
+            hist[clampI(lNormBuf[p].toInt(), 0, 255)]++
+            sampleCnt++
+            p += 4
+          }
+          var acc = 0
+          var medBin = 235
+          val half = sampleCnt ushr 1
+          for (b in 0..255) {
+            acc += hist[b]
+            if (acc >= half) {
+              medBin = b
+              break
+            }
+          }
+          val bwGain = computeAdaptiveBwGain(medBin.toFloat())
+          for (idx in 0 until totalPx) {
+            val lifted = clampF(lNormBuf[idx] * bwGain, 0f, 255f)
+            labL[idx] = enhanceLabLightness(lifted, ScanFilterMode.BLACK_AND_WHITE)
           }
         }
       } else {

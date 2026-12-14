@@ -191,7 +191,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       val uriStr = pendingDirectCameraUriStr
       pendingDirectCameraUriStr = null
       if (success && !uriStr.isNullOrBlank()) {
-        viewModel.addScannedUris(listOf(android.net.Uri.parse(uriStr)), ScanFilterMode.BLACK_AND_WHITE)
+        viewModel.addScannedUris(listOf(android.net.Uri.parse(uriStr)))
         if (isBatchCaptureActive) {
           batchCapturedCount += 1
           viewModel.showInfoMessage("Đã chụp trang $batchCapturedCount • Tiếp tục chụp trang ${batchCapturedCount + 1}...")
@@ -251,7 +251,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
   val galleryLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(30)) { uris ->
       if (uris.isNotEmpty()) {
-        viewModel.addScannedUris(uris, ScanFilterMode.BLACK_AND_WHITE)
+        viewModel.addScannedUris(uris)
       }
     }
 
@@ -475,7 +475,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       onDone = { uris ->
         showMultiPageCamera = false
         if (uris.isNotEmpty()) {
-          viewModel.addScannedUris(uris, ScanFilterMode.BLACK_AND_WHITE)
+          viewModel.addScannedUris(uris)
         }
       },
       onDismiss = { showMultiPageCamera = false },
@@ -532,7 +532,7 @@ private fun ScanTabContent(
       var showOriginalPreview by remember(currentPage.id) { mutableStateOf(false) }
       var showCornerDialog by remember { mutableStateOf(false) }
       var showStraightenDialog by remember { mutableStateOf(false) }
-      var showPdfSaveDialog by remember { mutableStateOf(false) }
+      var saveDialogFormat by remember { mutableStateOf<ExportFormat?>(null) }
 
       val otherDupIdx =
         uiState.pages.indices.firstOrNull { idx ->
@@ -570,7 +570,14 @@ private fun ScanTabContent(
           if (uiState.pages.size <= 1) {
             viewModel.exportDocument(ExportFormat.PDF)
           } else {
-            showPdfSaveDialog = true
+            saveDialogFormat = ExportFormat.PDF
+          }
+        },
+        onQuickSaveWord = {
+          if (uiState.pages.size <= 1) {
+            viewModel.exportDocument(ExportFormat.WORD)
+          } else {
+            saveDialogFormat = ExportFormat.WORD
           }
         },
         onPrev = { viewModel.selectPage(uiState.selectedPageIndex - 1) },
@@ -621,14 +628,19 @@ private fun ScanTabContent(
         )
       }
 
-      if (showPdfSaveDialog) {
+      saveDialogFormat?.let { fmt ->
         PdfSaveOptionsDialog(
+          format = fmt,
           totalPages = uiState.pages.size,
           currentPageIndex = uiState.selectedPageIndex,
-          onDismiss = { showPdfSaveDialog = false },
+          onDismiss = { saveDialogFormat = null },
           onConfirmSave = { selectedIndices, customFileName ->
-            showPdfSaveDialog = false
-            viewModel.exportSelectedPagesPdf(selectedIndices, customFileName)
+            saveDialogFormat = null
+            if (fmt == ExportFormat.WORD) {
+              viewModel.exportSelectedPagesWord(selectedIndices, customFileName)
+            } else {
+              viewModel.exportSelectedPagesPdf(selectedIndices, customFileName)
+            }
           },
         )
       }
@@ -1027,6 +1039,7 @@ private fun PagePreviewCard(
   onToggleCompare: () -> Unit,
   onAddMorePages: () -> Unit,
   onQuickSavePdf: () -> Unit,
+  onQuickSaveWord: () -> Unit = {},
   onPrev: () -> Unit,
   onNext: () -> Unit,
   onDelete: () -> Unit,
@@ -1092,10 +1105,10 @@ private fun PagePreviewCard(
 
       Spacer(Modifier.height(6.dp))
 
-      // Row 2: Spacious action buttons (+ Tiếp tục chụp & Lưu PDF)
+      // Row 2: Direct action buttons (+ Chụp, Lưu PDF, Lưu Word — no AI needed!)
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         OutlinedButton(
@@ -1103,13 +1116,13 @@ private fun PagePreviewCard(
           enabled = !isExporting,
           shape = RoundedCornerShape(18.dp),
           border = BorderStroke(1.dp, Color(0xFF475569)),
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-          modifier = Modifier.weight(1f).height(36.dp),
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+          modifier = Modifier.weight(0.95f).height(36.dp),
         ) {
           Text(
-            text = "+ Tiếp tục chụp",
+            text = "+ Chụp thêm",
             color = Color.White,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
           )
@@ -1118,17 +1131,36 @@ private fun PagePreviewCard(
           onClick = onQuickSavePdf,
           enabled = !isProcessing && !isExporting,
           shape = RoundedCornerShape(18.dp),
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
           colors =
             ButtonDefaults.buttonColors(
               containerColor = Color(0xFF2563EB),
               contentColor = Color.White,
             ),
-          modifier = Modifier.weight(1f).height(36.dp),
+          modifier = Modifier.weight(1.05f).height(36.dp),
         ) {
           Text(
-            text = if (isExporting) "Đang lưu..." else "Lưu PDF ($totalPages trang)",
-            style = MaterialTheme.typography.labelMedium,
+            text = if (isExporting) "Đang lưu..." else "Lưu PDF ($totalPages)",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+          )
+        }
+        Button(
+          onClick = onQuickSaveWord,
+          enabled = !isProcessing && !isExporting,
+          shape = RoundedCornerShape(18.dp),
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = Color(0xFF0F766E),
+              contentColor = Color.White,
+            ),
+          modifier = Modifier.weight(1.05f).height(36.dp),
+        ) {
+          Text(
+            text = if (isExporting) "..." else "Lưu Word ($totalPages)",
+            style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
           )
@@ -1501,7 +1533,7 @@ private fun ExportFormatsSection(
           modifier = Modifier.weight(1f),
           icon = Icons.Default.Description,
           label = "Word",
-          enabled = !isExporting && hasAiResult,
+          enabled = !isExporting,
           onClick = { onExport(ExportFormat.WORD) },
         )
         ExportChipButton(
@@ -1514,7 +1546,7 @@ private fun ExportFormatsSection(
       }
       if (!hasAiResult) {
         Text(
-          "Bấm nút Gemini AI ở trên để mở khóa xuất báo cáo sang Word, Excel, PowerPoint.",
+          "Có thể xuất thẳng PDF & Word từ ảnh scan ngay; bấm Gemini AI để mở khóa Excel, PowerPoint & kiểm lỗi.",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1907,11 +1939,13 @@ private fun BilingualSegmentCard(segment: BilingualSegment) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PdfSaveOptionsDialog(
+  format: ExportFormat = ExportFormat.PDF,
   totalPages: Int,
   currentPageIndex: Int,
   onDismiss: () -> Unit,
   onConfirmSave: (selectedIndices: List<Int>, customFileName: String?) -> Unit,
 ) {
+  val formatLabel = if (format == ExportFormat.WORD) "Word (.docx)" else "PDF"
   var selectedSet by remember(totalPages) { mutableStateOf((0 until totalPages).toSet()) }
   var rangeInput by remember(totalPages) { mutableStateOf("1-$totalPages") }
   var customName by remember { mutableStateOf("") }
@@ -1931,7 +1965,7 @@ private fun PdfSaveOptionsDialog(
     onDismissRequest = onDismiss,
     title = {
       Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("Tùy chọn lưu PDF", fontWeight = FontWeight.Bold)
+        Text("Tùy chọn lưu $formatLabel", fontWeight = FontWeight.Bold)
         Text(
           text = "Đã chọn ${sortedSelected.size} / $totalPages trang ($summaryText)",
           style = MaterialTheme.typography.bodySmall,
@@ -2023,11 +2057,11 @@ private fun PdfSaveOptionsDialog(
           modifier = Modifier.fillMaxWidth(),
         )
 
-        // Optional custom PDF file name
+        // Optional custom file name
         OutlinedTextField(
           value = customName,
           onValueChange = { customName = it },
-          label = { Text("Tên file PDF (tùy chọn)") },
+          label = { Text("Tên file $formatLabel (tùy chọn)") },
           placeholder = {
             Text(
               if (sortedSelected.size < totalPages && sortedSelected.isNotEmpty()) {
@@ -2047,7 +2081,7 @@ private fun PdfSaveOptionsDialog(
         onClick = { onConfirmSave(sortedSelected, customName.trim().ifBlank { null }) },
         enabled = sortedSelected.isNotEmpty(),
       ) {
-        Text("Lưu PDF (${sortedSelected.size} trang)")
+        Text("Lưu ${if (format == ExportFormat.WORD) "Word" else "PDF"} (${sortedSelected.size} trang)")
       }
     },
     dismissButton = {

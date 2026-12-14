@@ -770,4 +770,25 @@ class LichAmDocScannerGuardsTest {
     assertTrue("CCCD TL.y=${c[0].y} near 0.388", c[0].y in 0.34f..0.43f)
     assertTrue("CCCD BR.y=${c[2].y} near 0.563", c[2].y in 0.52f..0.61f)
   }
+
+  @Test
+  fun adaptiveBwGainPreventsDarkMetallicCccdBackFromTurningSolidBlack() {
+    // Normal white document (median lNorm = 238) -> untouched gain = 1.0
+    assertEquals(1.0f, LichAmDocScannerEngine.computeAdaptiveBwGain(238f), 0.001f)
+    // Shaded/metallic CCCD back (median lNorm = 148) -> lifted cleanly (~1.57x) so background turns white
+    val gain = LichAmDocScannerEngine.computeAdaptiveBwGain(148f)
+    assertTrue("Expected adaptive gain ~1.57x for dark CCCD back, got $gain", gain in 1.45f..1.65f)
+    val bgOut =
+      LichAmDocScannerEngine.enhanceLabLightness(
+        (148f * gain).coerceAtMost(255f),
+        com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE,
+      )
+    val inkOut =
+      LichAmDocScannerEngine.enhanceLabLightness(
+        (55f * gain).coerceAtMost(255f),
+        com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE,
+      )
+    assertEquals("CCCD back background should snap to pure white", 255f, bgOut, 0.01f)
+    assertEquals("MRZ black text should stay jet-black", 10f, inkOut, 0.01f)
+  }
 }
