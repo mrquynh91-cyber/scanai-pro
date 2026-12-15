@@ -848,6 +848,68 @@ private fun ScanTabContent(
         }
       }
     }
+
+    if (uiState.processingLogs.isNotEmpty()) {
+      ProcessingLogCard(
+        logs = uiState.processingLogs,
+        isBusy = uiState.isAnalyzingAi || uiState.isExporting || uiState.isProcessingImage,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ProcessingLogCard(
+  logs: List<String>,
+  isBusy: Boolean,
+) {
+  Card(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(14.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        if (isBusy) {
+          CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+        } else {
+          Icon(
+            Icons.Default.CheckCircle,
+            contentDescription = null,
+            tint = Color(0xFF16A34A),
+            modifier = Modifier.size(16.dp),
+          )
+        }
+        Text(
+          text = if (isBusy) "Tiến trình đang xử lý..." else "Nhật ký tiến trình xử lý (giữ đến khi mở file mới)",
+          style = MaterialTheme.typography.labelMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+      }
+      logs.forEachIndexed { idx, line ->
+        val isLatest = idx == logs.lastIndex
+        Text(
+          text = line,
+          style = MaterialTheme.typography.bodySmall,
+          fontWeight = if (isLatest) FontWeight.SemiBold else FontWeight.Normal,
+          color =
+            when {
+              line.contains("❌") -> Color(0xFFDC2626)
+              line.contains("✅") -> Color(0xFF16A34A)
+              isLatest -> MaterialTheme.colorScheme.onSurface
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+      }
+    }
   }
 }
 

@@ -76,6 +76,7 @@ data class ScanAiUiState(
   val useCorrectedText: Boolean = true,
   val editableText: String = "",
   val editableTranslationText: String = "",
+  val processingLogs: List<String> = emptyList(),
 
   // Tab 2: Gemini AI Chat (like Hiểu Đơn)
   val chatMessages: List<ChatMessage> = emptyList(),
@@ -258,6 +259,18 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update { it.copy(translationDirection = direction) }
   }
 
+  private fun appendProcessingLog(message: String) {
+    val clean = message.trim()
+    if (clean.isEmpty()) return
+    val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+    val entry = "$ts • $clean"
+    _uiState.update { state ->
+      val lastMsg = state.processingLogs.lastOrNull()?.substringAfter(" • ")
+      if (lastMsg == clean) state
+      else state.copy(processingLogs = (state.processingLogs + entry).takeLast(30))
+    }
+  }
+
   fun clearImportedTextDocument() {
     _uiState.update {
       it.copy(
@@ -267,6 +280,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         vectorErrorMessage = null,
         contractResult = null,
         translationResult = null,
+        processingLogs = emptyList(),
       )
     }
   }
@@ -306,10 +320,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 contractResult = null,
                 translationResult = null,
                 statusMessage = note,
+                processingLogs = listOf("${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} • $note"),
               )
             }
           }
           is ImportedDocument.WordText -> {
+            val wordNote = "Đã mở file ${imported.fileName} (${imported.extractedText.length} ký tự)."
             _uiState.update { state ->
               state.copy(
                 pages = emptyList(),
@@ -321,7 +337,8 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 vectorErrorMessage = null,
                 contractResult = null,
                 translationResult = null,
-                statusMessage = "Đã mở file ${imported.fileName} (${imported.extractedText.length} ký tự).",
+                statusMessage = wordNote,
+                processingLogs = listOf("${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} • $wordNote"),
               )
             }
           }
@@ -419,6 +436,10 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             } else {
               "Đã thêm ${newPages.size} trang scan (Tổng: ${combined.size} trang)."
             }
+          val tsNow = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+          val nextLogs =
+            if (state.pages.isEmpty()) listOf("$tsNow • $msg")
+            else (state.processingLogs + "$tsNow • $msg").takeLast(30)
           state.copy(
             pages = combined,
             importedTextDoc = null,
@@ -430,6 +451,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             contractResult = null,
             translationResult = null,
             statusMessage = msg,
+            processingLogs = nextLogs,
           )
         }
       } catch (e: Exception) {
@@ -470,6 +492,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         vectorErrorMessage = null,
         contractResult = null,
         translationResult = null,
+        processingLogs = if (recomputed.isEmpty()) emptyList() else state.processingLogs,
       )
     }
   }
@@ -814,30 +837,41 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
         when (state.activeMode) {
           AiWorkspaceMode.AUDIT -> {
+            appendProcessingLog("Bắt đầu Scan AI (Chính) — ${workingPages.size.coerceAtLeast(1)} trang...")
             val result =
               ScanAiApiClient.analyzePages(
                 endpoint = state.endpointConfig,
                 imagePaths = imagePaths,
                 documentText = docText,
-                onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
+                onProgress = { msg ->
+                  _uiState.update { it.copy(statusMessage = msg) }
+                  appendProcessingLog(msg)
+                },
               )
+            val doneMsg = "✅ Scan AI hoàn tất: ảnh chuẩn OPPO & đã kiểm lỗi xong!"
             _uiState.update {
               it.copy(
                 isAnalyzingAi = false,
                 aiResult = result,
                 useCorrectedText = true,
                 editableText = result.correctedText.ifBlank { result.extractedText },
-                statusMessage = "Scan AI hoàn tất: ảnh chuẩn OPPO & đã kiểm lỗi xong!",
+                statusMessage = doneMsg,
               )
             }
+            appendProcessingLog(doneMsg)
           }
           AiWorkspaceMode.FAST_WORD -> {
+            val pageCount = workingPages.size.coerceAtLeast(1)
+            appendProcessingLog("Bắt đầu Chuyển Word nhanh ($pageCount trang, không kiểm lỗi)...")
             val result =
               ScanAiApiClient.extractForFastWord(
                 endpoint = state.endpointConfig,
                 imagePaths = imagePaths,
                 documentText = docText,
-                onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
+                onProgress = { msg ->
+                  _uiState.update { it.copy(statusMessage = msg) }
+                  appendProcessingLog(msg)
+                },
               )
             _uiState.update {
               it.copy(
@@ -847,6 +881,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 statusMessage = "Đang đóng gói file Word (.docx) chỉnh sửa được...",
               )
             }
+            appendProcessingLog("Đang đóng gói file Word (.docx) chỉnh sửa được...")
             val docxFile =
               DocumentExporter.export(
                 context = ctx,
@@ -858,13 +893,15 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 translationResult = null,
                 useCorrectedText = true,
               )
+            val doneMsg = "✅ Chuyển Word nhanh hoàn tất ($pageCount trang): ${docxFile.name}"
             _uiState.update {
               it.copy(
                 isAnalyzingAi = false,
                 lastExportedFile = docxFile,
-                statusMessage = "Chuyển Word nhanh hoàn tất (${workingPages.size.coerceAtLeast(1)} trang): ${docxFile.name}",
+                statusMessage = doneMsg,
               )
             }
+            appendProcessingLog(doneMsg)
             DocumentExporter.shareOrOpenFile(ctx, docxFile, ExportFormat.WORD.mimeType)
           }
           AiWorkspaceMode.VECTOR_PDF -> {
@@ -928,6 +965,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         }
       } catch (e: Exception) {
         val err = e.message ?: "Lỗi kết nối mạng hoặc quá thời gian phản hồi (timeout)."
+        appendProcessingLog("❌ Lỗi xử lý: $err")
         _uiState.update {
           it.copy(
             isAnalyzingAi = false,
@@ -1015,13 +1053,15 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             translationResult = effectiveTranslation,
             useCorrectedText = state.useCorrectedText,
           )
+        val exportMsg = "✅ Đã xuất ${format.label}: ${file.name}"
         _uiState.update {
           it.copy(
             isExporting = false,
             lastExportedFile = file,
-            statusMessage = "Đã xuất thành công: ${file.name}",
+            statusMessage = exportMsg,
           )
         }
+        appendProcessingLog(exportMsg)
         DocumentExporter.shareOrOpenFile(ctx, file, format.mimeType)
       } catch (e: Exception) {
         _uiState.update {

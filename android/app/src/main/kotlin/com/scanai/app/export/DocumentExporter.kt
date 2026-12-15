@@ -444,11 +444,12 @@ object DocumentExporter {
       else if (data.tables.isNotEmpty()) "Arial"
       else "Times New Roman"
 
-    // Respect the user's "Bản gốc OCR" (useCorrectedText = false) choice!
-    // Only use Gemini's prebuilt layout.blocks when useCorrectedText == true; when useCorrectedText == false,
-    // build structured layout directly from exact original OCR text (`extractedText`, including user edits)
-    // while keeping any detected inline IMAGE blocks.
-    if (useCorrectedText && data.layout.blocks.isNotEmpty()) {
+    // Respect the user's "Bản gốc OCR" (useCorrectedText = false) choice while preserving full
+    // structured layout (2-column header/footer, stamps, signatures) whenever no AI text rewrite
+    // occurred (e.g. Chuyển Word nhanh where extractedText == correctedText)!
+    val sameOriginalAndCorrected =
+      data.correctedText.isBlank() || data.extractedText.trim() == data.correctedText.trim()
+    if ((useCorrectedText || sameOriginalAndCorrected) && data.layout.blocks.isNotEmpty()) {
       return DocumentLayout(
         orientation = if (isLandscape) "LANDSCAPE" else "PORTRAIT",
         fontFamily = fontFamily,
@@ -1872,7 +1873,7 @@ $sheetTags
   )
 
   private val inlineFormatRegex =
-    Regex("""\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)""")
+    Regex("""\*\*\*\s*(.+?)\s*\*\*\*|\*\*\s*(.+?)\s*\*\*|(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)""")
 
   /** Parses lightweight inline Markdown (`***bold italic***`, `**bold**`, `*italic*`) into OOXML runs. */
   internal fun parseInlineFormattedRuns(

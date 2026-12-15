@@ -6,6 +6,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.util.Base64
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.scanai.app.BuildConfig
 import com.scanai.app.data.model.AiAnalysisResult
 import com.scanai.app.data.model.AuditReport
@@ -590,10 +594,11 @@ object ScanAiApiClient {
                       analyzePagesBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
                     }.getOrElse { err ->
                       // If a 2-page dense chunk failed/truncated, retry 1 page at a time!
+                      // Use relIdx (0, 1) inside singleParts so outer mergeChunkResults adds `start` ONCE (no double offset!)
                       if (batchPaths.size > 1) {
                         val singleParts =
                           batchPaths.mapIndexed { relIdx, singlePath ->
-                            (start + relIdx) to
+                            relIdx to
                               analyzePagesBatch(
                                 endpoint,
                                 listOf(singlePath),
@@ -700,9 +705,10 @@ object ScanAiApiClient {
                     runCatching {
                       extractFastWordBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
                     }.getOrElse {
+                      // Use relIdx (0, 1) inside singleParts so outer mergeChunkResults adds `start` ONCE (no double offset!)
                       val singleParts =
                         batchPaths.mapIndexed { relIdx, singlePath ->
-                          (start + relIdx) to
+                          relIdx to
                             extractFastWordSinglePageWithRecovery(
                               endpoint = endpoint,
                               singlePath = singlePath,
@@ -798,7 +804,35 @@ object ScanAiApiClient {
       )
     }
 
-    // Never fail an entire 9+ page Word export because of 1 unparseable/blank page
+    // Fallback 2: On-device Google ML Kit OCR (100% offline, ZERO RECITATION/quota filter!)
+    // Rescues verbatim legal/government pages (e.g. pages 2, 4, 5) into 100% editable Word text!
+    val mlKitText = runOfflineMlKitOcr(singlePath)
+    if (!mlKitText.isNullOrBlank()) {
+      val blocks =
+        mlKitText
+          .split(Regex("\\n\\s*\\n"))
+          .map { it.replace(Regex("\\s+"), " ").trim() }
+          .filter { it.isNotEmpty() }
+          .map { para ->
+            val isHeading = para.startsWith("Trả lời:", ignoreCase = true)
+            DocumentBlock(
+              type = "PARAGRAPH",
+              text = if (isHeading) "***$para***" else para,
+              align = if (isHeading) "LEFT" else "JUSTIFY",
+              firstLineIndent = true,
+              fontSizePt = 13,
+            )
+          }
+      return AiAnalysisResult(
+        documentType = "Văn bản",
+        extractedText = mlKitText,
+        correctedText = mlKitText,
+        layout = DocumentLayout(orientation = "PORTRAIT", fontFamily = "Times New Roman", blocks = blocks),
+        auditReport = AuditReport(overallStatus = "PASS", summary = "Chế độ Chuyển Word nhanh (OCR offline cứu trang)."),
+      )
+    }
+
+    // Last resort: embed the single page as an IMAGE block if completely blank/unreadable
     return AiAnalysisResult(
       documentType = "Văn bản",
       extractedText = "[Trang ${pageOffset + 1}]",
@@ -869,6 +903,37 @@ object ScanAiApiClient {
           summary = "Chế độ Chuyển Word nhanh (không kiểm lỗi — tối ưu tốc độ tối đa).",
         ),
     )
+  }
+
+  /** Runs on-device ML Kit Text Recognition to rescue pages blocked by Gemini RECITATION. */
+  private fun runOfflineMlKitOcr(imagePath: String): String? {
+    val bmp = runCatching { BitmapFactory.decodeFile(imagePath) }.getOrNull() ?: return null
+    val recognizer = runCatching { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }.getOrNull()
+    if (recognizer == null) {
+      bmp.recycle()
+      return null
+    }
+    return try {
+      val input = InputImage.fromBitmap(bmp, 0)
+      val result = Tasks.await(recognizer.process(input), 12, TimeUnit.SECONDS)
+      val paragraphs =
+        result.textBlocks
+          .sortedBy { it.boundingBox?.top ?: 0 }
+          .mapNotNull { block ->
+            val joined =
+              block.lines
+                .sortedBy { it.boundingBox?.top ?: 0 }
+                .joinToString(" ") { it.text.trim() }
+                .trim()
+            joined.takeIf { it.isNotEmpty() }
+          }
+      paragraphs.joinToString("\n\n").takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+      null
+    } finally {
+      runCatching { recognizer.close() }
+      bmp.recycle()
+    }
   }
 
   /** Locally flattens [DocumentBlock]s into readable plain text at zero AI token cost. */
