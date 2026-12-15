@@ -8,10 +8,13 @@ import android.media.ExifInterface
 import android.util.Base64
 import com.scanai.app.BuildConfig
 import com.scanai.app.data.model.AiAnalysisResult
+import com.scanai.app.data.model.AuditReport
 import com.scanai.app.data.model.BilingualTranslationResult
 import com.scanai.app.data.model.BusinessCardResult
 import com.scanai.app.data.model.ChatMessage
 import com.scanai.app.data.model.ContractReviewResult
+import com.scanai.app.data.model.DocumentBlock
+import com.scanai.app.data.model.DocumentLayout
 import com.scanai.app.data.model.EmailAudience
 import com.scanai.app.data.model.EmailDraftResult
 import com.scanai.app.data.model.GeminiChatResponse
@@ -410,9 +413,14 @@ object ScanAiApiClient {
       client.newCall(reqBuilder.build()).execute().use { resp ->
         val respBody = resp.body?.string().orEmpty()
         if (resp.isSuccessful) {
-          modelCooldownUntilMs.remove(model)
-          val text = extractCandidateText(respBody)
-          return text to model
+          val text = runCatching { extractCandidateText(respBody) }.getOrNull()
+          if (!text.isNullOrBlank()) {
+            modelCooldownUntilMs.remove(model)
+            return text to model
+          }
+          // Empty candidate (e.g. MAX_TOKENS / RECITATION / lite-model glitch) -> try next fallback model!
+          lastError = "Gemini AI trả về nội dung trống ($model)."
+          continue
         }
         val errMsg = extractApiErrorMessage(respBody, resp.code)
         lastError = errMsg
@@ -473,6 +481,7 @@ object ScanAiApiClient {
     endpoint: GeminiEndpointConfig,
     imagePaths: List<String>,
     documentText: String? = null,
+    onProgress: ((String) -> Unit)? = null,
   ): AiAnalysisResult =
     withContext(Dispatchers.IO) {
       val systemPrompt =
@@ -520,30 +529,136 @@ object ScanAiApiClient {
         6. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
         """.trimIndent()
 
-      val contents = buildJsonArray {
-        addJsonObject {
-          put("role", "user")
-          put(
-            "parts",
-            buildDocumentParts(
-              imagePaths,
-              documentText,
-              "Hãy scan toàn bộ nội dung tài liệu, tái tạo chính xác 100% bố cục gốc vào layout.blocks (bao gồm đầy đủ văn bản, bảng, 2 cột, căn lề, đậm/nghiêng VÀ tất cả hình vẽ hình học/sơ đồ/biểu đồ/logo/khung ô ly bằng khối IMAGE có tọa độ bbox [ymin, xmin, ymax, xmax] 0..1000) và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
-            ),
-          )
-        }
+      // For multi-page documents (> 2 pages, e.g. 9-page PDF), automatically chunk into 2-page batches
+      // (with 1-page retry fallback) so Gemini NEVER hits MAX_TOKENS or returns empty candidates!
+      if (imagePaths.size <= 2) {
+        return@withContext analyzePagesBatch(endpoint, imagePaths, documentText, systemPrompt, pageOffset = 0)
       }
-      val (text, _) =
-        callGeminiWithFallback(
-          endpoint,
-          systemPrompt,
-          contents,
-          expectJson = true,
-          temperature = 0.1,
-          maxOutputTokens = 8192,
-        )
-      json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
+
+      val total = imagePaths.size
+      val chunkResults = mutableListOf<Pair<Int, AiAnalysisResult>>()
+      var start = 0
+      while (start < total) {
+        val end = minOf(total, start + 2)
+        val batchPaths = imagePaths.subList(start, end)
+        onProgress?.invoke("Đang phân tích trang ${start + 1}–$end / $total bằng Gemini AI...")
+        val batchRes =
+          runCatching {
+            analyzePagesBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
+          }.getOrElse { err ->
+            // If a 2-page dense chunk failed/truncated, retry 1 page at a time!
+            if (batchPaths.size > 1) {
+              val singleParts =
+                batchPaths.mapIndexed { relIdx, singlePath ->
+                  val pageNo = start + relIdx + 1
+                  onProgress?.invoke("Đang phân tích chi tiết trang $pageNo / $total...")
+                  (start + relIdx) to
+                    analyzePagesBatch(endpoint, listOf(singlePath), null, systemPrompt, pageOffset = start + relIdx)
+                }
+              return@getOrElse mergeChunkResults(singleParts)
+            } else {
+              throw err
+            }
+          }
+        chunkResults.add(start to batchRes)
+        start = end
+      }
+      mergeChunkResults(chunkResults)
     }
+
+  private fun analyzePagesBatch(
+    endpoint: GeminiEndpointConfig,
+    imagePaths: List<String>,
+    documentText: String?,
+    systemPrompt: String,
+    pageOffset: Int,
+  ): AiAnalysisResult {
+    val pageHint =
+      if (pageOffset > 0) " (đây là trang ${pageOffset + 1}..${pageOffset + imagePaths.size} của tài liệu nhiều trang)"
+      else ""
+    val contents = buildJsonArray {
+      addJsonObject {
+        put("role", "user")
+        put(
+          "parts",
+          buildDocumentParts(
+            imagePaths,
+            documentText,
+            "Hãy scan toàn bộ nội dung tài liệu$pageHint, tái tạo chính xác 100% bố cục gốc vào layout.blocks (bao gồm đầy đủ văn bản, bảng, 2 cột, căn lề, đậm/nghiêng VÀ tất cả hình vẽ hình học/sơ đồ/biểu đồ/logo/khung ô ly bằng khối IMAGE có tọa độ bbox [ymin, xmin, ymax, xmax] 0..1000) và kiểm tra lỗi dấu chấm, dấu phẩy, chính tả cũng như tất cả phép tính cộng trừ nhân chia.",
+          ),
+        )
+      }
+    }
+    val (text, _) =
+      callGeminiWithFallback(
+        endpoint,
+        systemPrompt,
+        contents,
+        expectJson = true,
+        temperature = 0.1,
+        maxOutputTokens = 16384,
+      )
+    return json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
+  }
+
+  /** Merges sequential multi-page chunk results into one unified [AiAnalysisResult]. */
+  internal fun mergeChunkResults(chunks: List<Pair<Int, AiAnalysisResult>>): AiAnalysisResult {
+    if (chunks.isEmpty()) return AiAnalysisResult()
+    if (chunks.size == 1 && chunks[0].first == 0) return chunks[0].second
+
+    val first = chunks[0].second
+    val mergedBlocks = mutableListOf<DocumentBlock>()
+    chunks.forEachIndexed { idx, (pageOffset, res) ->
+      if (idx > 0 && mergedBlocks.isNotEmpty() && !mergedBlocks.last().type.equals("PAGE_BREAK", ignoreCase = true)) {
+        mergedBlocks.add(DocumentBlock(type = "PAGE_BREAK"))
+      }
+      res.layout.blocks.forEach { block ->
+        val remapped =
+          if (block.type.equals("IMAGE", ignoreCase = true)) {
+            block.copy(pageIndex = block.pageIndex + pageOffset)
+          } else {
+            block
+          }
+        mergedBlocks.add(remapped)
+      }
+    }
+
+    val allIssues = chunks.flatMap { it.second.auditReport.punctuationAndSpellingIssues }
+    val allMath = chunks.flatMap { it.second.auditReport.mathChecks }
+    val overallStatus =
+      when {
+        chunks.any { it.second.auditReport.overallStatus.equals("ERROR", ignoreCase = true) } -> "ERROR"
+        chunks.any { it.second.auditReport.overallStatus.equals("WARNING", ignoreCase = true) } -> "WARNING"
+        else -> "PASS"
+      }
+    val mergedSummary =
+      chunks
+        .map { it.second.auditReport.summary.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .joinToString(" ")
+
+    return AiAnalysisResult(
+      documentType = first.documentType,
+      extractedText = chunks.map { it.second.extractedText.trim() }.filter { it.isNotBlank() }.joinToString("\n\n"),
+      correctedText = chunks.map { it.second.correctedText.trim() }.filter { it.isNotBlank() }.joinToString("\n\n"),
+      layout =
+        DocumentLayout(
+          orientation = first.layout.orientation,
+          fontFamily = first.layout.fontFamily,
+          blocks = mergedBlocks,
+        ),
+      tables = chunks.flatMap { it.second.tables },
+      slides = chunks.flatMap { it.second.slides },
+      auditReport =
+        AuditReport(
+          overallStatus = overallStatus,
+          summary = mergedSummary,
+          punctuationAndSpellingIssues = allIssues,
+          mathChecks = allMath,
+        ),
+    )
+  }
 
   // ==================== 2. CONTRACT REVIEW ====================
   suspend fun reviewContract(

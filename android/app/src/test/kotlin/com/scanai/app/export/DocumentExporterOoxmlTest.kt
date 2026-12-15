@@ -291,4 +291,66 @@ class DocumentExporterOoxmlTest {
       requiredEntries = listOf("[Content_Types].xml", "word/_rels/document.xml.rels", "word/document.xml", "word/media/image1.png"),
     )
   }
+
+  @Test
+  fun resolveDocumentLayoutHonorsOriginalOcrToggleAndAvoidsDoubleBullets() {
+    val aiResult =
+      AiAnalysisResult(
+        extractedText = "a) Phạm vi hành nghề gốc\nb) Quyết định gốc",
+        correctedText = "a) Phạm vi hành nghề đã sửa\nb) Quyết định đã sửa",
+        layout =
+          DocumentLayout(
+            orientation = "PORTRAIT",
+            fontFamily = "Times New Roman",
+            blocks =
+              listOf(
+                DocumentBlock(type = "BULLET", text = "a) Phạm vi hành nghề đã sửa"),
+                DocumentBlock(type = "BULLET", text = "b) Quyết định đã sửa"),
+              ),
+          ),
+      )
+
+    // 1. When user selects "Bản gốc OCR" (useCorrectedText = false), MUST use extractedText, NOT AI-corrected blocks!
+    val origLayout = DocumentExporter.resolveDocumentLayout(aiResult, emptyList(), useCorrectedText = false)
+    val origCombined = origLayout.blocks.joinToString("\n") { it.text }
+    assertTrue("Expected original OCR text in layout, got: $origCombined", origCombined.contains("Phạm vi hành nghề gốc"))
+    assertTrue("Must not leak AI-corrected text when useCorrectedText=false", !origCombined.contains("đã sửa"))
+
+    // 2. When rendering BULLET blocks already prefixed with "a)", must NOT prepend extra "• "
+    val xml = DocumentExporter.renderLayoutBlocksToWordXml(aiResult.layout.blocks)
+    assertTrue("Should keep 'a) Phạm vi...' without prepending '• '", xml.contains("a) Phạm vi hành nghề đã sửa") && !xml.contains("• a)"))
+  }
+
+  @Test
+  fun mergeChunkResultsRemapsImagePageIndexAndInsertsPageBreaks() {
+    val c1 =
+      AiAnalysisResult(
+        documentType = "Công văn",
+        extractedText = "Trang 1-2 gốc",
+        correctedText = "Trang 1-2 sửa",
+        layout =
+          DocumentLayout(
+            blocks = listOf(DocumentBlock(type = "PARAGRAPH", text = "P1")),
+          ),
+      )
+    val c2 =
+      AiAnalysisResult(
+        documentType = "Công văn",
+        extractedText = "Trang 3-4 gốc",
+        correctedText = "Trang 3-4 sửa",
+        layout =
+          DocumentLayout(
+            blocks =
+              listOf(
+                DocumentBlock(type = "IMAGE", pageIndex = 1, bbox = listOf(10, 10, 200, 200)),
+                DocumentBlock(type = "PARAGRAPH", text = "P4"),
+              ),
+          ),
+      )
+    val merged = com.scanai.app.data.remote.ScanAiApiClient.mergeChunkResults(listOf(0 to c1, 2 to c2))
+    assertTrue(merged.extractedText.contains("Trang 1-2 gốc") && merged.extractedText.contains("Trang 3-4 gốc"))
+    assertTrue(merged.layout.blocks.any { it.type == "PAGE_BREAK" })
+    val imgBlock = merged.layout.blocks.first { it.type == "IMAGE" }
+    assertEquals("Chunk-2 relative pageIndex 1 with offset 2 must map to page 3", 3, imgBlock.pageIndex)
+  }
 }

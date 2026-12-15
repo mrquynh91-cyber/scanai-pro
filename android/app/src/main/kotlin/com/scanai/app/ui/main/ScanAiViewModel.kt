@@ -819,6 +819,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 endpoint = state.endpointConfig,
                 imagePaths = imagePaths,
                 documentText = docText,
+                onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
               )
             _uiState.update {
               it.copy(

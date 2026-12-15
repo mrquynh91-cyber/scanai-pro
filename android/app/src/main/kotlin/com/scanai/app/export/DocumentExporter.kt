@@ -441,7 +441,11 @@ object DocumentExporter {
       else if (data.tables.isNotEmpty()) "Arial"
       else "Times New Roman"
 
-    if (data.layout.blocks.isNotEmpty()) {
+    // Respect the user's "Bản gốc OCR" (useCorrectedText = false) choice!
+    // Only use Gemini's prebuilt layout.blocks when useCorrectedText == true; when useCorrectedText == false,
+    // build structured layout directly from exact original OCR text (`extractedText`, including user edits)
+    // while keeping any detected inline IMAGE blocks.
+    if (useCorrectedText && data.layout.blocks.isNotEmpty()) {
       return DocumentLayout(
         orientation = if (isLandscape) "LANDSCAPE" else "PORTRAIT",
         fontFamily = fontFamily,
@@ -1189,9 +1193,10 @@ $sheetTags
       )
 
       // Keep Pages 1..N 100% pure replica of original document; only append AI Audit on a clean
-      // separate appendix page if math checks or spelling/punctuation findings exist.
+      // separate appendix page when exporting the AI-corrected version and findings exist.
       val hasAuditNotes =
-        data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty()
+        useCorrectedText &&
+          (data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty())
       if (hasAuditNotes) {
         append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
         append(docxParagraph("PHỤ LỤC: BÁO CÁO KIỂM TRA AI (${data.auditReport.overallStatus})", bold = true, sizeHalfPt = 26, align = "CENTER", fontFamily = fontFamily))
@@ -1359,9 +1364,16 @@ $sheetTags
           }
           "BULLET" -> {
             if (block.text.isNotBlank()) {
+              val trimmedBullet = block.text.trim()
+              val alreadyPrefixed =
+                trimmedBullet.startsWith("•") ||
+                  trimmedBullet.startsWith("-") ||
+                  trimmedBullet.startsWith("+") ||
+                  trimmedBullet.startsWith("*") ||
+                  Regex("^[a-zA-Z0-9]{1,3}[).]\\s+").containsMatchIn(trimmedBullet)
               append(
                 docxParagraph(
-                  text = "• ${block.text}",
+                  text = if (alreadyPrefixed) trimmedBullet else "• $trimmedBullet",
                   bold = block.bold,
                   sizeHalfPt = szHalf,
                   align = block.align.ifBlank { "LEFT" },
