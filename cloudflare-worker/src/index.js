@@ -24,9 +24,12 @@ const RATE_LIMIT_PER_DAY_GUEST = 300;
 const RATE_LIMIT_PER_DAY_AUTH = 1000;
 
 const SERVER_FALLBACK_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3.8-flash",
+  "gemini-flash-latest",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
 ];
 
 const ALLOWED_MODELS = new Set([
