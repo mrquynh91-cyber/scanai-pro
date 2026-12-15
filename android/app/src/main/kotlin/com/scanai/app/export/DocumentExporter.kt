@@ -1314,6 +1314,25 @@ $sheetTags
             }
           }
           "TWO_COLUMN" -> {
+            val colWidthDxa = contentWidthDxa / 2
+            val leftImgXml =
+              resolveColumnImageXml(
+                bbox = block.leftImageBbox,
+                pageIndex = block.pageIndex,
+                align = block.leftAlign.ifBlank { "CENTER" },
+                colWidthDxa = colWidthDxa,
+                imageResolver = imageResolver,
+                embeddedImages = embeddedImages,
+              )
+            val rightImgXml =
+              resolveColumnImageXml(
+                bbox = block.rightImageBbox,
+                pageIndex = block.pageIndex,
+                align = block.rightAlign.ifBlank { "CENTER" },
+                colWidthDxa = colWidthDxa,
+                imageResolver = imageResolver,
+                embeddedImages = embeddedImages,
+              )
             append(
               docxTwoColumn(
                 leftLines = block.leftLines,
@@ -1325,6 +1344,8 @@ $sheetTags
                 sizeHalfPt = szHalf,
                 fontFamily = fontFamily,
                 tableWidthDxa = contentWidthDxa,
+                leftImageXml = leftImgXml,
+                rightImageXml = rightImgXml,
               )
             )
           }
@@ -1460,6 +1481,7 @@ $sheetTags
                   underline = block.underline,
                   fontFamily = fontFamily,
                   spaceAfter = 80,
+                  firstLineIndentDxa = if (block.firstLineIndent) 567 else 0,
                 )
               )
             }
@@ -1739,13 +1761,21 @@ $sheetTags
     spaceBefore: Int = 0,
     spaceAfter: Int = 80,
     indentLeftDxa: Int = 0,
+    firstLineIndentDxa: Int = 0,
   ): String {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val jcVal = wordAlignVal(align)
     val bTag = if (bold) "<w:b/><w:bCs/>" else ""
     val iTag = if (italic) "<w:i/><w:iCs/>" else ""
     val uTag = if (underline) "<w:u w:val=\"single\"/>" else ""
-    val indTag = if (indentLeftDxa > 0) "<w:ind w:left=\"$indentLeftDxa\"/>" else ""
+    val indTag =
+      when {
+        indentLeftDxa > 0 && firstLineIndentDxa > 0 ->
+          "<w:ind w:left=\"$indentLeftDxa\" w:firstLine=\"$firstLineIndentDxa\"/>"
+        indentLeftDxa > 0 -> "<w:ind w:left=\"$indentLeftDxa\"/>"
+        firstLineIndentDxa > 0 -> "<w:ind w:firstLine=\"$firstLineIndentDxa\"/>"
+        else -> ""
+      }
     val clean = escapeXml(text)
     return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r></w:p>\n"
   }
@@ -1768,6 +1798,114 @@ $sheetTags
       "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$valBTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$valClean</w:t></w:r></w:p>\n"
   }
 
+  private fun resolveColumnImageXml(
+    bbox: List<Int>,
+    pageIndex: Int,
+    align: String,
+    colWidthDxa: Int,
+    imageResolver: ((DocumentBlock) -> Triple<ByteArray, Int, Int>?)?,
+    embeddedImages: MutableList<DocxEmbeddedImage>?,
+  ): String? {
+    if (bbox.size != 4 || imageResolver == null || embeddedImages == null) return null
+    val syntheticBlock = DocumentBlock(type = "IMAGE", pageIndex = pageIndex, bbox = bbox, align = align)
+    val resolved = imageResolver.invoke(syntheticBlock) ?: return null
+    val (pngBytes, cropW, cropH) = resolved
+    val imgIdx = embeddedImages.size + 1
+    val rId = "rIdImg$imgIdx"
+    val mediaName = "image$imgIdx.png"
+    embeddedImages.add(DocxEmbeddedImage(rId, mediaName, pngBytes, cropW, cropH))
+
+    val colWidthEmu = (colWidthDxa - 120).coerceAtLeast(1800).toLong() * 635L
+    val bboxNormW = (max(bbox[1], bbox[3]) - min(bbox[1], bbox[3])).coerceIn(100, 550)
+    // Scale proportionally to column width (official stamp + signature is typically 55%-82% of half-page column)
+    val colPct = ((bboxNormW * 200) / 1000).coerceIn(45, 85)
+    var widthEmu = (colWidthEmu * colPct) / 100L
+    var heightEmu = (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
+    val maxHeightEmu = 2_400_000L // ~2.6 inches max inside signature cell
+    if (heightEmu > maxHeightEmu) {
+      val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
+      heightEmu = maxHeightEmu
+      widthEmu = (widthEmu.toDouble() * ratio).toLong().coerceAtLeast(360_000L)
+    }
+    return docxImageParagraph(
+      rId = rId,
+      docPrId = imgIdx,
+      name = mediaName,
+      widthEmu = widthEmu,
+      heightEmu = heightEmu,
+      align = align,
+    )
+  }
+
+  private fun isStampPlaceholderLine(line: String): Boolean {
+    val t = line.trim().lowercase()
+    return t == "[image]" || t == "[stamp]" || t == "(đóng dấu)" || t == "(ký, đóng dấu)" || t == "(ký tên, đóng dấu)"
+  }
+
+  private fun appendTwoColumnCellContent(
+    sb: StringBuilder,
+    lines: List<String>,
+    align: String,
+    bold: Boolean,
+    italic: Boolean,
+    sizeHalfPt: Int,
+    fontFamily: String,
+    imageXml: String?,
+  ) {
+    if (lines.isEmpty() && imageXml == null) {
+      sb.append(docxParagraph("", false, sizeHalfPt, align, fontFamily = fontFamily, spaceAfter = 20))
+      return
+    }
+    val hasExplicitPlaceholder = imageXml != null && lines.any { isStampPlaceholderLine(it) }
+    // If there is a stamp/signature image without an explicit placeholder and >=2 lines
+    // (e.g. ["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Trần Văn Thuấn"]), insert image right before the last line (signer name).
+    val autoInsertBeforeIdx =
+      if (imageXml != null && !hasExplicitPlaceholder && lines.size >= 2) lines.lastIndex else -1
+    var imageInserted = false
+
+    lines.forEachIndexed { i, rawLine ->
+      if (imageXml != null && isStampPlaceholderLine(rawLine)) {
+        if (!imageInserted) {
+          sb.append(imageXml)
+          imageInserted = true
+        }
+        return@forEachIndexed
+      }
+      if (i == autoInsertBeforeIdx && !imageInserted && imageXml != null) {
+        sb.append(imageXml)
+        imageInserted = true
+      }
+      val trimmed = rawLine.trim()
+      val isRecipientHeader = trimmed.startsWith("Nơi nhận", ignoreCase = true)
+      val isRecipientItem = trimmed.startsWith("-") || trimmed.startsWith("•") || trimmed.startsWith("Lưu:")
+      val isAllCapsLine = trimmed.any { it.isLetter() } && trimmed.all { !it.isLowerCase() }
+      val lineBold =
+        when {
+          isRecipientHeader -> true
+          isRecipientItem -> false
+          isAllCapsLine -> true
+          imageXml != null && i == lines.lastIndex -> true // Signer's full name under stamp
+          else -> bold
+        }
+      val lineItalic = if (isRecipientHeader) true else italic
+      val lineSizeHalfPt = if (isRecipientHeader || isRecipientItem) min(sizeHalfPt, 20) else sizeHalfPt
+      sb.append(
+        docxParagraph(
+          text = rawLine,
+          bold = lineBold,
+          sizeHalfPt = lineSizeHalfPt,
+          align = align,
+          italic = lineItalic,
+          fontFamily = fontFamily,
+          spaceAfter = 30,
+        )
+      )
+    }
+    if (imageXml != null && !imageInserted) {
+      sb.append(imageXml)
+    }
+  }
+
   private fun docxTwoColumn(
     leftLines: List<String>,
     rightLines: List<String>,
@@ -1778,6 +1916,8 @@ $sheetTags
     sizeHalfPt: Int,
     fontFamily: String,
     tableWidthDxa: Int,
+    leftImageXml: String? = null,
+    rightImageXml: String? = null,
   ): String {
     val halfW = tableWidthDxa / 2
     val rightW = tableWidthDxa - halfW
@@ -1798,22 +1938,10 @@ $sheetTags
       append("<w:tblGrid><w:gridCol w:w=\"$halfW\"/><w:gridCol w:w=\"$rightW\"/></w:tblGrid>")
       append("<w:tr><w:trPr><w:cantSplit/></w:trPr>")
       append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
-      if (leftLines.isEmpty()) {
-        append(docxParagraph("", false, sizeHalfPt, leftAlign, fontFamily = fontFamily, spaceAfter = 20))
-      } else {
-        leftLines.forEachIndexed { i, l ->
-          append(docxParagraph(l, bold = bold || i == 0 && l.all { !it.isLowerCase() }, sizeHalfPt = sizeHalfPt, align = leftAlign, italic = italic, fontFamily = fontFamily, spaceAfter = 30))
-        }
-      }
+      appendTwoColumnCellContent(this, leftLines, leftAlign, bold, italic, sizeHalfPt, fontFamily, leftImageXml)
       append("</w:tc>")
       append("<w:tc><w:tcPr><w:tcW w:w=\"$rightW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
-      if (rightLines.isEmpty()) {
-        append(docxParagraph("", false, sizeHalfPt, rightAlign, fontFamily = fontFamily, spaceAfter = 20))
-      } else {
-        rightLines.forEachIndexed { i, r ->
-          append(docxParagraph(r, bold = bold || i == 0 && r.all { !it.isLowerCase() }, sizeHalfPt = sizeHalfPt, align = rightAlign, italic = italic, fontFamily = fontFamily, spaceAfter = 30))
-        }
-      }
+      appendTwoColumnCellContent(this, rightLines, rightAlign, bold, italic, sizeHalfPt, fontFamily, rightImageXml)
       append("</w:tc></w:tr></w:tbl>\n")
     }
   }

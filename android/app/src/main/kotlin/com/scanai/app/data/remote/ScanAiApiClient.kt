@@ -177,8 +177,11 @@ object ScanAiApiClient {
     listOf(
       "gemini-3.5-flash-lite",
       "gemini-flash-lite-latest",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
       "gemini-3.8-flash",
       "gemini-flash-latest",
+      "gemini-2.0-flash",
     )
 
   /** Caches models that recently returned 404/429/503 so we never waste round-trips retrying them. */
@@ -394,49 +397,61 @@ object ScanAiApiClient {
     val mediaType = "application/json; charset=utf-8".toMediaType()
     var lastError = "Không thể kết nối máy chủ Gemini AI"
 
-    // Try healthy preferred model first, then immediately jump to live-verified fast models
-    val candidateModels = buildOrderedCandidateModels(endpoint.preferredModel)
-
-    for (model in candidateModels) {
-      val baseOrigin = if (endpoint.useProxy) endpoint.cleanProxyUrl else DIRECT_GEMINI_ORIGIN
-      val url = "$baseOrigin/v1beta/models/$model:generateContent"
-
-      val reqBuilder =
-        Request.Builder()
-          .url(url)
-          .addHeader("Content-Type", "application/json")
-          .post(bodyJson.toRequestBody(mediaType))
-
-      if (endpoint.useProxy) {
-        if (endpoint.cleanProxyToken.isNotEmpty()) {
-          reqBuilder.addHeader("x-scanai-token", endpoint.cleanProxyToken)
-          reqBuilder.addHeader("x-app-token", endpoint.cleanProxyToken)
-        }
-      } else {
-        reqBuilder.addHeader("x-goog-api-key", endpoint.cleanPersonalKey)
+    // Try healthy preferred model first, then immediately jump to live-verified fast models.
+    // If all models hit transient 429/500/502/503/504 ("high demand"), do 1 short backoff retry.
+    for (attempt in 0..1) {
+      if (attempt > 0) {
+        Thread.sleep(1500L)
       }
+      val candidateModels =
+        if (attempt == 0) buildOrderedCandidateModels(endpoint.preferredModel)
+        else (listOf(endpoint.preferredModel.trim().ifBlank { DEFAULT_MODEL }) + FAST_FALLBACK_MODELS).distinct()
+      var sawTransientSpike = false
 
-      client.newCall(reqBuilder.build()).execute().use { resp ->
-        val respBody = resp.body?.string().orEmpty()
-        if (resp.isSuccessful) {
-          val text = runCatching { extractCandidateText(respBody) }.getOrNull()
-          if (!text.isNullOrBlank()) {
-            modelCooldownUntilMs.remove(model)
-            return text to model
+      for (model in candidateModels) {
+        val baseOrigin = if (endpoint.useProxy) endpoint.cleanProxyUrl else DIRECT_GEMINI_ORIGIN
+        val url = "$baseOrigin/v1beta/models/$model:generateContent"
+
+        val reqBuilder =
+          Request.Builder()
+            .url(url)
+            .addHeader("Content-Type", "application/json")
+            .post(bodyJson.toRequestBody(mediaType))
+
+        if (endpoint.useProxy) {
+          if (endpoint.cleanProxyToken.isNotEmpty()) {
+            reqBuilder.addHeader("x-scanai-token", endpoint.cleanProxyToken)
+            reqBuilder.addHeader("x-app-token", endpoint.cleanProxyToken)
           }
-          // Empty candidate (e.g. MAX_TOKENS / RECITATION / lite-model glitch) -> try next fallback model!
-          lastError = "Gemini AI trả về nội dung trống ($model)."
-          continue
-        }
-        val errMsg = extractApiErrorMessage(respBody, resp.code)
-        lastError = errMsg
-        // Cache failing model on 404/429/503 and jump immediately to fast fallback
-        if (resp.code in setOf(404, 429, 503)) {
-          markModelCooldown(model, resp.code)
         } else {
-          error(errMsg)
+          reqBuilder.addHeader("x-goog-api-key", endpoint.cleanPersonalKey)
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+          val respBody = resp.body?.string().orEmpty()
+          if (resp.isSuccessful) {
+            val text = runCatching { extractCandidateText(respBody) }.getOrNull()
+            if (!text.isNullOrBlank()) {
+              modelCooldownUntilMs.remove(model)
+              return text to model
+            }
+            // Empty candidate (e.g. MAX_TOKENS / RECITATION / lite-model glitch) -> try next fallback model!
+            lastError = "Gemini AI trả về nội dung trống ($model)."
+            sawTransientSpike = true
+            continue
+          }
+          val errMsg = extractApiErrorMessage(respBody, resp.code)
+          lastError = errMsg
+          // Cache failing model on 404/429/500/502/503/504 and jump immediately to next fallback model
+          if (resp.code in setOf(404, 429, 500, 502, 503, 504)) {
+            if (resp.code != 404) sawTransientSpike = true
+            markModelCooldown(model, resp.code)
+          } else {
+            error(errMsg)
+          }
         }
       }
+      if (!sawTransientSpike) break
     }
     error(lastError)
   }
@@ -502,13 +517,13 @@ object ScanAiApiClient {
             "orientation": "PORTRAIT hoặc LANDSCAPE (khớp hướng giấy gốc: phiếu ngang/bảng rộng chọn LANDSCAPE, văn bản A4 dọc chọn PORTRAIT)",
             "fontFamily": "Arial (cho hóa đơn/phiếu bảng/EMS) hoặc Times New Roman (cho công văn/hợp đồng/thông báo hành chính)",
             "blocks": [
-              {"type": "TWO_COLUMN", "leftLines": ["CƠ QUAN BAN HÀNH / BÊN TRÁI"], "rightLines": ["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "Độc lập - Tự do - Hạnh phúc"], "leftAlign": "CENTER", "rightAlign": "CENTER", "bold": true, "fontSizePt": 11},
+              {"type": "TWO_COLUMN", "leftLines": ["CƠ QUAN BAN HÀNH / Nơi nhận:", "- Như trên;"], "rightLines": ["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Họ và tên người ký"], "leftAlign": "LEFT", "rightAlign": "CENTER", "bold": false, "fontSizePt": 11, "pageIndex": 0, "rightImageBbox": [600, 500, 740, 780]},
               {"type": "TITLE", "text": "TIÊU ĐỀ CHÍNH CỦA VĂN BẢN", "align": "CENTER", "bold": true, "fontSizePt": 15},
               {"type": "KEY_VALUE", "label": "Tổng tiền hàng:", "value": "21,100,000 VNĐ", "bold": true, "align": "LEFT", "fontSizePt": 11},
               {"type": "HEADING", "text": "1. Tên mục hoặc tiêu đề bảng", "align": "LEFT", "bold": true, "fontSizePt": 12},
               {"type": "TABLE", "tableTitle": "", "headers": ["Cột 1", "Cột 2", "Số tiền"], "rows": [["gt1", "gt2", "1,000,000"]], "columnWidthsPct": [15, 60, 25], "columnAligns": ["CENTER", "LEFT", "RIGHT"]},
               {"type": "IMAGE", "pageIndex": 0, "bbox": [15, 340, 145, 660], "align": "CENTER", "widthPercent": 45, "caption": ""},
-              {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên căn lề, đậm/nghiêng/gạch chân như bản gốc", "align": "JUSTIFY", "bold": false, "italic": false, "underline": false, "fontSizePt": 11},
+              {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên căn lề, thụt đầu dòng, đậm/nghiêng/gạch chân như bản gốc", "align": "JUSTIFY", "firstLineIndent": true, "bold": false, "italic": false, "underline": false, "fontSizePt": 12},
               {"type": "BULLET", "text": "Ý gạch đầu dòng", "align": "LEFT", "bold": false, "fontSizePt": 11},
               {"type": "PAGE_BREAK"}
             ]
@@ -528,9 +543,9 @@ object ScanAiApiClient {
         }
         QUY TẮC BẮT BUỘC GIỮ NGUYÊN ĐỊNH DẠNG GỐC (layout.blocks):
         1. Phải tái tạo ĐẦY ĐỦ 100% nội dung tài liệu vào mảng `layout.blocks` theo ĐÚNG THỨ TỰ từ trên xuống dưới (KHÔNG bỏ sót dòng nào, KHÔNG lặp lại bảng ở cuối).
-        2. Dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ, Thông tin người gửi/người nhận, Thông tin bên A/bên B, và phần Ký tên 2 bên cuối trang.
+        2. BẮT BUỘC dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ (cả 2 cột `CENTER`), Thông tin bên A/bên B, VÀ ĐẶC BIỆT LÀ phần chân trang công văn (`leftLines`: `["Nơi nhận:", "- Như trên;", "- Lưu: VT..."]`, `leftAlign: "LEFT"`; `rightLines`: `["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Trần Văn Thuấn"]`, `rightAlign: "CENTER"`). Nếu cột ký tên có **con dấu tròn/vuông hoặc chữ ký tay**, BẮT BUỘC điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, ôm trọn con dấu + chữ ký) và `pageIndex` vào ngay block `TWO_COLUMN` đó (hoặc `leftImageBbox` nếu con dấu ở cột trái). TUYỆT ĐỐI KHÔNG xếp dọc thành 1 cột và KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật!
         3. Dùng `TABLE` tại ĐÚNG VỊ TRÍ bảng xuất hiện trên giấy; giữ đủ số cột, tỷ lệ `columnWidthsPct` (tổng ~100), và `columnAligns` (số/tiền tệ dùng `RIGHT`, STT dùng `CENTER`, văn bản dùng `LEFT`).
-        4. Giữ đúng căn lề (`CENTER` cho tiêu đề/ngày tháng giữa, `RIGHT` cho ngày tháng góc phải hoặc tổng tiền căn phải, `JUSTIFY` cho đoạn văn dài), giữ đúng `bold`, `italic`, `underline`, `fontSizePt`. Nếu có nhiều trang ảnh, chèn `{"type": "PAGE_BREAK"}` giữa các trang.
+        4. Giữ đúng căn lề (`CENTER` cho tiêu đề/ngày tháng giữa, `RIGHT` cho ngày tháng góc phải hoặc tổng tiền căn phải, `JUSTIFY` cho đoạn văn dài), đặt `"firstLineIndent": true` cho đoạn văn có thụt đầu dòng theo chuẩn công văn, giữ đúng `bold`, `italic`, `underline`, `fontSizePt`. Nếu có nhiều trang ảnh, chèn `{"type": "PAGE_BREAK"}` giữa các trang.
         5. BẮT BUỘC GIỮ NGUYÊN MỌI HÌNH VẼ / SƠ ĐỒ / BIỂU ĐỒ / LOGO / CON DẤU / KHUNG Ô LY: Nếu trang tài liệu có hình vẽ hình học (tam giác, hình thang, tứ giác, hình tròn, đồ thị...), sơ đồ, biểu đồ, ảnh minh họa, logo, mã vạch/QR, con dấu hoặc khung kẻ ô ly làm bài, PHẢI chèn khối `{"type": "IMAGE", "pageIndex": 0, "bbox": [ymin, xmin, ymax, xmax], "align": "CENTER", "widthPercent": 45, "caption": ""}` tại ĐÚNG VỊ TRÍ hình đó xuất hiện theo thứ tự đọc (tọa độ `ymin, xmin, ymax, xmax` là số nguyên `0..1000` ôm sát hình vẽ kèm lề trắng nhỏ ~10 đơn vị; `pageIndex` bắt đầu từ 0; `widthPercent` ước lượng tỷ lệ % chiều rộng hình trên trang, vd: hình học nhỏ 35–55, khung ô ly ngang trang 85–95; để `caption` rỗng nếu bản gốc không có chú thích). TUYỆT ĐỐI KHÔNG bỏ sót hình vẽ và KHÔNG tự vẽ lại bằng ký tự ASCII!
         6. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
         """.trimIndent()
@@ -547,7 +562,7 @@ object ScanAiApiClient {
         (0 until total step 2).map { start ->
           start to imagePaths.subList(start, minOf(total, start + 2))
         }
-      val semaphore = Semaphore(permits = 3)
+      val semaphore = Semaphore(permits = 2)
       val completedBatches = AtomicInteger(0)
       onProgress?.invoke("Đang phân tích song song $total trang (${batches.size} nhóm) bằng Gemini AI...")
 
@@ -614,21 +629,22 @@ object ScanAiApiClient {
             "orientation": "PORTRAIT hoặc LANDSCAPE",
             "fontFamily": "Times New Roman (công văn/hợp đồng/văn bản hành chính) hoặc Arial (hóa đơn/phiếu bảng)",
             "blocks": [
-              {"type": "TWO_COLUMN", "leftLines": ["BÊN TRÁI"], "rightLines": ["BÊN PHẢI"], "leftAlign": "CENTER", "rightAlign": "CENTER", "bold": true, "fontSizePt": 11},
+              {"type": "TWO_COLUMN", "leftLines": ["Nơi nhận:", "- Như trên;", "- Lưu: VT."], "rightLines": ["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Trần Văn Thuấn"], "leftAlign": "LEFT", "rightAlign": "CENTER", "bold": false, "fontSizePt": 11, "pageIndex": 0, "rightImageBbox": [600, 500, 740, 780]},
               {"type": "TITLE", "text": "TIÊU ĐỀ CHÍNH", "align": "CENTER", "bold": true, "fontSizePt": 14},
               {"type": "HEADING", "text": "1. Tiêu đề mục", "align": "LEFT", "bold": true, "fontSizePt": 12},
               {"type": "TABLE", "tableTitle": "", "headers": ["Cột 1", "Cột 2"], "rows": [["gt1", "gt2"]], "columnWidthsPct": [30, 70], "columnAligns": ["LEFT", "LEFT"]},
               {"type": "IMAGE", "pageIndex": 0, "bbox": [15, 340, 145, 660], "align": "CENTER", "widthPercent": 45, "caption": ""},
-              {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên 100% chữ gốc", "align": "JUSTIFY", "bold": false, "italic": false, "underline": false, "fontSizePt": 12},
-              {"type": "BULLET", "text": "Ý gạch đầu dòng (chỉ dùng cho dấu gạch đầu dòng thật, KHÔNG thêm bullet trước a), b), 1., -)", "align": "LEFT", "fontSizePt": 12},
+              {"type": "PARAGRAPH", "text": "Đoạn văn giữ nguyên 100% chữ gốc, thụt đầu dòng & căn đều", "align": "JUSTIFY", "firstLineIndent": true, "bold": false, "italic": false, "underline": false, "fontSizePt": 12},
+              {"type": "BULLET", "text": "Ý gạch đầu dòng (KHÔNG thêm bullet trước a), b), 1., -)", "align": "LEFT", "fontSizePt": 12},
               {"type": "PAGE_BREAK"}
             ]
           }
         }
-        QUY TẮC BẮT BUỘC:
+        QUY TẮC BẮT BUỘC GIỮ NGUYÊN ĐỊNH DẠNG & CON DẤU:
         1. Giữ NGUYÊN 100% chữ tiếng Việt có dấu, con số, mã văn bản theo đúng bản gốc.
-        2. Dùng `TWO_COLUMN` cho Quốc hiệu/Tiêu ngữ, Ký tên 2 bên; dùng `TABLE` cho bảng biểu đúng số cột; chèn `IMAGE` có bbox [ymin, xmin, ymax, xmax] (0..1000) nếu trang có hình vẽ/sơ đồ/logo/khung ô ly.
-        3. Không lặp lại dấu đầu dòng khi dòng gốc đã có sẵn `a)`, `b)`, `1.`, `-` (dùng `PARAGRAPH` cho các dòng đó).
+        2. BẮT BUỘC dùng `TWO_COLUMN` cho Quốc hiệu/Tiêu ngữ VÀ cho phần chân trang công văn (`Nơi nhận:` bên trái `leftAlign: "LEFT"`, giữ nguyên dấu `- `; `KT. BỘ TRƯỞNG / Chức vụ / Họ tên` bên phải `rightAlign: "CENTER"`).
+        3. BẮT BUỘC GIỮ CON DẤU & CHỮ KÝ: Khi phần ký tên trong `TWO_COLUMN` có con dấu tròn/vuông hoặc chữ ký tay, PHẢI điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, ôm trọn cả con dấu và chữ ký) kèm `pageIndex` vào ngay block `TWO_COLUMN` đó (hoặc `leftImageBbox` nếu ở cột trái). TUYỆT ĐỐI KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật! Nếu con dấu/hình vẽ/sơ đồ/logo nằm độc lập ngoài khối 2 cột thì dùng block `IMAGE` với `bbox` [ymin, xmin, ymax, xmax] (0..1000).
+        4. Giữ đúng định dạng đoạn văn gốc: đặt `"firstLineIndent": true` và `"align": "JUSTIFY"` cho đoạn văn có thụt đầu dòng, giữ đúng `bold`/`italic` (vd: `Trả lời:`, đoạn trích dẫn in nghiêng), dùng `TABLE` cho bảng biểu đúng số cột. Không dùng `BULLET` cho dòng đã có sẵn `a)`, `b)`, `1.`, `-` (dùng `PARAGRAPH` hoặc `leftLines` trong `TWO_COLUMN`).
         """.trimIndent()
 
       if (imagePaths.size <= 3) {
@@ -642,7 +658,7 @@ object ScanAiApiClient {
         (0 until total step chunkSize).map { start ->
           start to imagePaths.subList(start, minOf(total, start + chunkSize))
         }
-      val semaphore = Semaphore(permits = 3)
+      val semaphore = Semaphore(permits = 2)
       val completedBatches = AtomicInteger(0)
       onProgress?.invoke("Đang chuyển song song $total trang sang Word (${batches.size} luồng)...")
 
@@ -704,7 +720,7 @@ object ScanAiApiClient {
             imagePaths = imagePaths,
             documentText = documentText,
             instruction =
-              "Chuyển toàn bộ tài liệu$pageHint sang JSON `layout.blocks` để xuất Word chỉnh sửa được. Giữ nguyên 100% văn bản, bảng, 2 cột và hình vẽ (nếu có). KHÔNG kiểm lỗi.",
+              "Chuyển toàn bộ tài liệu$pageHint sang JSON `layout.blocks` để xuất Word chỉnh sửa được. BẮT BUỘC giữ nguyên định dạng gốc (đoạn văn thụt đầu dòng `firstLineIndent`, in nghiêng/đậm, bảng biểu, khối 2 cột `TWO_COLUMN` cho Quốc hiệu và Nơi nhận + Ký tên) VÀ BẮT BUỘC cắt giữ con dấu + chữ ký bằng `rightImageBbox` (trong `TWO_COLUMN`) hoặc khối `IMAGE` (tọa độ 0..1000), TUYỆT ĐỐI KHÔNG thay con dấu bằng chữ `(Đóng dấu)`. KHÔNG kiểm lỗi.",
             maxImageEdge = 1152,
             jpegQuality = 75,
           ),
@@ -818,8 +834,12 @@ object ScanAiApiClient {
         mergedBlocks.add(DocumentBlock(type = "PAGE_BREAK"))
       }
       res.layout.blocks.forEach { block ->
+        val hasImageRef =
+          block.type.equals("IMAGE", ignoreCase = true) ||
+            block.leftImageBbox.size == 4 ||
+            block.rightImageBbox.size == 4
         val remapped =
-          if (block.type.equals("IMAGE", ignoreCase = true)) {
+          if (hasImageRef) {
             block.copy(pageIndex = block.pageIndex + pageOffset)
           } else {
             block

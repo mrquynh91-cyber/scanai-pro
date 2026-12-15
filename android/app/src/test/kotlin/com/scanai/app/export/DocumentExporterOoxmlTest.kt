@@ -384,4 +384,49 @@ class DocumentExporterOoxmlTest {
       requiredEntries = listOf("[Content_Types].xml", "word/document.xml"),
     )
   }
+
+  @Test
+  fun twoColumnSignatureEmbedsStampImageAndParagraphSupportsFirstLineIndent() {
+    val blocks =
+      listOf(
+        DocumentBlock(
+          type = "PARAGRAPH",
+          text = "Trên đây là ý kiến của Bộ Y tế để Bảo hiểm Xã hội Việt Nam được biết và thực hiện.",
+          align = "JUSTIFY",
+          firstLineIndent = true,
+          fontSizePt = 12,
+        ),
+        DocumentBlock(
+          type = "TWO_COLUMN",
+          leftLines = listOf("Nơi nhận:", "- Như trên;", "- Lưu: VT, KCB."),
+          rightLines = listOf("KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "(Đóng dấu)", "Trần Văn Thuấn"),
+          leftAlign = "LEFT",
+          rightAlign = "CENTER",
+          pageIndex = 0,
+          rightImageBbox = listOf(600, 500, 740, 780),
+        ),
+      )
+    val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    val embedded = mutableListOf<DocumentExporter.DocxEmbeddedImage>()
+    val xml =
+      DocumentExporter.renderLayoutBlocksToWordXml(
+        blocks = blocks,
+        fontFamily = "Times New Roman",
+        contentWidthDxa = 9355,
+        imageResolver = { Triple(fakePng, 280, 140) },
+        embeddedImages = embedded,
+      )
+    assertEquals(1, embedded.size)
+    assertTrue("Expected firstLine indent 567 dxa", xml.contains("w:firstLine=\"567\""))
+    assertTrue("Expected embedded stamp drawing in right column", xml.contains("<w:drawing>") && xml.contains("rIdImg1"))
+    assertTrue("Must replace '(Đóng dấu)' placeholder with actual stamp image", !xml.contains("(Đóng dấu)"))
+    assertTrue("Must keep signer name after stamp", xml.indexOf("<w:drawing>") < xml.indexOf("Trần Văn Thuấn"))
+
+    val out = ByteArrayOutputStream()
+    DocumentExporter.writeDocxToStream(out, xml, landscape = false, fontFamily = "Times New Roman", embeddedImages = embedded)
+    validateOoxmlArchive(
+      out.toByteArray(),
+      requiredEntries = listOf("[Content_Types].xml", "word/document.xml", "word/media/image1.png"),
+    )
+  }
 }

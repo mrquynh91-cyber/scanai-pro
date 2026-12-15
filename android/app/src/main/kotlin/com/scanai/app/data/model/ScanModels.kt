@@ -99,11 +99,14 @@ data class DocumentBlock(
   val bold: Boolean = false,
   val italic: Boolean = false,
   val underline: Boolean = false,
+  val firstLineIndent: Boolean = false,
   val fontSizePt: Int = 11,
   val leftLines: List<String> = emptyList(),
   val rightLines: List<String> = emptyList(),
   val leftAlign: String = "CENTER",
   val rightAlign: String = "CENTER",
+  val leftImageBbox: List<Int> = emptyList(), // Optional [ymin, xmin, ymax, xmax] (0..1000) for logo/stamp/signature in left col
+  val rightImageBbox: List<Int> = emptyList(), // Optional [ymin, xmin, ymax, xmax] (0..1000) for stamp/signature in right col
   val label: String = "",
   val value: String = "",
   val tableTitle: String = "",
