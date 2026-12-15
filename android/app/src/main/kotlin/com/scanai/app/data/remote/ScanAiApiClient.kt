@@ -177,11 +177,10 @@ object ScanAiApiClient {
     listOf(
       "gemini-3.5-flash-lite",
       "gemini-flash-lite-latest",
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
       "gemini-3.8-flash",
       "gemini-flash-latest",
-      "gemini-2.0-flash",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
     )
 
   /** Caches models that recently returned 404/429/503 so we never waste round-trips retrying them. */
@@ -382,6 +381,20 @@ object ScanAiApiClient {
         }
       }
       put("contents", contents)
+      putJsonArray("safetySettings") {
+        listOf(
+          "HARM_CATEGORY_HARASSMENT",
+          "HARM_CATEGORY_HATE_SPEECH",
+          "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+          "HARM_CATEGORY_DANGEROUS_CONTENT",
+          "HARM_CATEGORY_CIVIC_INTEGRITY",
+        ).forEach { cat ->
+          addJsonObject {
+            put("category", cat)
+            put("threshold", "BLOCK_NONE")
+          }
+        }
+      }
       putJsonObject("generationConfig") {
         put("temperature", temperature)
         if (expectJson) {
@@ -647,20 +660,35 @@ object ScanAiApiClient {
         4. BẮT BUỘC GIỮ NGUYÊN IN ĐẬM / IN NGHIÊNG TRONG TỪNG ĐOẠN: Khi trong 1 đoạn văn có phần chữ **in đậm**, *in nghiêng* (đặc biệt là các câu trích dẫn điều luật trong dấu ngoặc kép `*"..."*`, cụm `***Trả lời:***`, tiêu đề mục `**1.1.**`), PHẢI bọc chính xác bằng `**...**`, `*...*`, `***...***` trong trường `"text"`. Đặt `"firstLineIndent": true` và `"align": "JUSTIFY"` cho đoạn văn có thụt đầu dòng, dùng `TABLE` cho bảng biểu đúng số cột. Không dùng `BULLET` cho dòng đã có sẵn `a)`, `b)`, `1.`, `-`.
         """.trimIndent()
 
-      if (imagePaths.size <= 3) {
+      if (imagePaths.size <= 2) {
         onProgress?.invoke("Đang chuyển nhanh ${imagePaths.size.coerceAtLeast(1)} trang sang Word...")
-        return@withContext extractFastWordBatch(endpoint, imagePaths, documentText, systemPrompt, pageOffset = 0)
+        return@withContext runCatching {
+          extractFastWordBatch(endpoint, imagePaths, documentText, systemPrompt, pageOffset = 0)
+        }.getOrElse { err ->
+          if (imagePaths.size > 1) {
+            val singleParts =
+              imagePaths.mapIndexed { relIdx, singlePath ->
+                relIdx to
+                  extractFastWordSinglePageWithRecovery(endpoint, singlePath, systemPrompt, pageOffset = relIdx)
+              }
+            mergeChunkResults(singleParts)
+          } else if (imagePaths.size == 1) {
+            extractFastWordSinglePageWithRecovery(endpoint, imagePaths[0], systemPrompt, pageOffset = 0)
+          } else {
+            throw err
+          }
+        }
       }
 
       val total = imagePaths.size
-      val chunkSize = 3
+      val chunkSize = 2
       val batches =
         (0 until total step chunkSize).map { start ->
           start to imagePaths.subList(start, minOf(total, start + chunkSize))
         }
       val semaphore = Semaphore(permits = 2)
       val completedBatches = AtomicInteger(0)
-      onProgress?.invoke("Đang chuyển song song $total trang sang Word (${batches.size} luồng)...")
+      onProgress?.invoke("Đang chuyển song song $total trang sang Word (${batches.size} nhóm)...")
 
       val chunkResults =
         coroutineScope {
@@ -671,23 +699,18 @@ object ScanAiApiClient {
                   val batchRes =
                     runCatching {
                       extractFastWordBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
-                    }.getOrElse { err ->
-                      if (batchPaths.size > 1) {
-                        val singleParts =
-                          batchPaths.mapIndexed { relIdx, singlePath ->
-                            (start + relIdx) to
-                              extractFastWordBatch(
-                                endpoint,
-                                listOf(singlePath),
-                                null,
-                                systemPrompt,
-                                pageOffset = start + relIdx,
-                              )
-                          }
-                        return@getOrElse mergeChunkResults(singleParts)
-                      } else {
-                        throw err
-                      }
+                    }.getOrElse {
+                      val singleParts =
+                        batchPaths.mapIndexed { relIdx, singlePath ->
+                          (start + relIdx) to
+                            extractFastWordSinglePageWithRecovery(
+                              endpoint = endpoint,
+                              singlePath = singlePath,
+                              systemPrompt = systemPrompt,
+                              pageOffset = start + relIdx,
+                            )
+                        }
+                      mergeChunkResults(singleParts)
                     }
                   val done = completedBatches.incrementAndGet()
                   onProgress?.invoke("Chuyển Word nhanh: xong $done/${batches.size} nhóm ($total trang)...")
@@ -700,6 +723,104 @@ object ScanAiApiClient {
         }
       mergeChunkResults(chunkResults)
     }
+
+  /**
+   * Resilient 1-page fallback when a multi-page JSON batch hits RECITATION / MAX_TOKENS / empty candidate:
+   * 1) Try 1-page structured JSON;
+   * 2) If empty/truncated, retry in plain-text OCR mode (expectJson = false) and wrap into editable paragraphs;
+   * 3) Last resort: embed the single page as an IMAGE block so the remaining pages still export cleanly!
+   */
+  private fun extractFastWordSinglePageWithRecovery(
+    endpoint: GeminiEndpointConfig,
+    singlePath: String,
+    systemPrompt: String,
+    pageOffset: Int,
+  ): AiAnalysisResult {
+    val structured =
+      runCatching {
+        extractFastWordBatch(endpoint, listOf(singlePath), null, systemPrompt, pageOffset = pageOffset)
+      }.getOrNull()
+    if (structured != null && (structured.layout.blocks.isNotEmpty() || structured.extractedText.isNotBlank())) {
+      return structured
+    }
+
+    val plainText =
+      runCatching {
+        val contents = buildJsonArray {
+          addJsonObject {
+            put("role", "user")
+            put(
+              "parts",
+              buildDocumentParts(
+                imagePaths = listOf(singlePath),
+                documentText = null,
+                instruction =
+                  "Hãy OCR và chép lại toàn bộ văn bản trong ảnh trang ${pageOffset + 1} thành văn bản tiếng Việt thuần (giữ **in đậm** và *in nghiêng* nếu có, mỗi đoạn 1 dòng). Không giải thích thêm.",
+                maxImageEdge = 1024,
+                jpegQuality = 75,
+              ),
+            )
+          }
+        }
+        val (raw, _) =
+          callGeminiWithFallback(
+            endpoint = endpoint,
+            systemPrompt = "Bạn là công cụ OCR tiếng Việt chính xác. Chỉ xuất nội dung văn bản trong ảnh.",
+            contents = contents,
+            expectJson = false,
+            temperature = 0.25,
+            maxOutputTokens = 8192,
+          )
+        raw.trim()
+      }.getOrNull()
+
+    if (!plainText.isNullOrBlank()) {
+      val blocks =
+        plainText
+          .lines()
+          .map { it.trim() }
+          .filter { it.isNotEmpty() }
+          .map { line ->
+            DocumentBlock(
+              type = "PARAGRAPH",
+              text = line,
+              align = "JUSTIFY",
+              firstLineIndent = true,
+              fontSizePt = 13,
+            )
+          }
+      return AiAnalysisResult(
+        documentType = "Văn bản",
+        extractedText = plainText,
+        correctedText = plainText,
+        layout = DocumentLayout(orientation = "PORTRAIT", fontFamily = "Times New Roman", blocks = blocks),
+        auditReport = AuditReport(overallStatus = "PASS", summary = "Chế độ Chuyển Word nhanh."),
+      )
+    }
+
+    // Never fail an entire 9+ page Word export because of 1 unparseable/blank page
+    return AiAnalysisResult(
+      documentType = "Văn bản",
+      extractedText = "[Trang ${pageOffset + 1}]",
+      correctedText = "[Trang ${pageOffset + 1}]",
+      layout =
+        DocumentLayout(
+          orientation = "PORTRAIT",
+          fontFamily = "Times New Roman",
+          blocks =
+            listOf(
+              DocumentBlock(
+                type = "IMAGE",
+                pageIndex = 0,
+                bbox = listOf(0, 0, 1000, 1000),
+                align = "CENTER",
+                widthPercent = 94,
+              )
+            ),
+        ),
+      auditReport = AuditReport(overallStatus = "PASS", summary = "Chế độ Chuyển Word nhanh."),
+    )
+  }
 
   private fun extractFastWordBatch(
     endpoint: GeminiEndpointConfig,
