@@ -143,21 +143,24 @@ object DocumentExporter {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractXlsx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationXlsx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditXlsx(context, aiResult, pages)
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD, AiWorkspaceMode.VECTOR_PDF ->
+              exportAuditXlsx(context, aiResult, pages)
           }
         }
         ExportFormat.WORD -> {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractDocx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationDocx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditDocx(context, aiResult, pages, useCorrectedText)
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD, AiWorkspaceMode.VECTOR_PDF ->
+              exportAuditDocx(context, aiResult, pages, useCorrectedText)
           }
         }
         ExportFormat.POWERPOINT -> {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractPptx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationPptx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF -> exportAuditPptx(context, aiResult, useCorrectedText)
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD, AiWorkspaceMode.VECTOR_PDF ->
+              exportAuditPptx(context, aiResult, useCorrectedText)
           }
         }
       }

@@ -353,4 +353,35 @@ class DocumentExporterOoxmlTest {
     val imgBlock = merged.layout.blocks.first { it.type == "IMAGE" }
     assertEquals("Chunk-2 relative pageIndex 1 with offset 2 must map to page 3", 3, imgBlock.pageIndex)
   }
+
+  @Test
+  fun fastWordFlattensBlocksLocallyAndProducesValidEditableDocx() {
+    val blocks =
+      listOf(
+        DocumentBlock(
+          type = "TWO_COLUMN",
+          leftLines = listOf("BỘ Y TẾ"),
+          rightLines = listOf("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "Độc lập - Tự do - Hạnh phúc"),
+        ),
+        DocumentBlock(type = "HEADING", text = "1. Việc xác định phạm vi hành nghề", bold = true),
+        DocumentBlock(type = "PARAGRAPH", text = "a) Phạm vi hành nghề trên giấy phép hành nghề;"),
+        DocumentBlock(
+          type = "TABLE",
+          headers = listOf("STT", "Nội dung"),
+          rows = listOf(listOf("1", "Vướng mắc Thông tư 32")),
+          columnWidthsPct = listOf(20, 80),
+          columnAligns = listOf("CENTER", "LEFT"),
+        ),
+      )
+    val plain = com.scanai.app.data.remote.ScanAiApiClient.flattenBlocksToPlainText(blocks)
+    assertTrue(plain.contains("BỘ Y TẾ") && plain.contains("Vướng mắc Thông tư 32"))
+
+    val xml = DocumentExporter.renderLayoutBlocksToWordXml(blocks, fontFamily = "Times New Roman")
+    val out = ByteArrayOutputStream()
+    DocumentExporter.writeDocxToStream(out, xml, landscape = false, fontFamily = "Times New Roman")
+    validateOoxmlArchive(
+      out.toByteArray(),
+      requiredEntries = listOf("[Content_Types].xml", "word/document.xml"),
+    )
+  }
 }

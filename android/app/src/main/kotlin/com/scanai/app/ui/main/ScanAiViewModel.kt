@@ -142,7 +142,7 @@ data class ScanAiUiState(
   val hasResultForActiveMode: Boolean
     get() =
       when (activeMode) {
-        AiWorkspaceMode.AUDIT -> aiResult != null
+        AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD -> aiResult != null
         AiWorkspaceMode.VECTOR_PDF -> vectorResult != null
         AiWorkspaceMode.CONTRACT -> contractResult != null
         AiWorkspaceMode.TRANSLATE -> translationResult != null
@@ -831,6 +831,42 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               )
             }
           }
+          AiWorkspaceMode.FAST_WORD -> {
+            val result =
+              ScanAiApiClient.extractForFastWord(
+                endpoint = state.endpointConfig,
+                imagePaths = imagePaths,
+                documentText = docText,
+                onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
+              )
+            _uiState.update {
+              it.copy(
+                aiResult = result,
+                useCorrectedText = true,
+                editableText = result.extractedText,
+                statusMessage = "Đang đóng gói file Word (.docx) chỉnh sửa được...",
+              )
+            }
+            val docxFile =
+              DocumentExporter.export(
+                context = ctx,
+                format = ExportFormat.WORD,
+                mode = AiWorkspaceMode.FAST_WORD,
+                pages = workingPages,
+                aiResult = result,
+                contractResult = null,
+                translationResult = null,
+                useCorrectedText = true,
+              )
+            _uiState.update {
+              it.copy(
+                isAnalyzingAi = false,
+                lastExportedFile = docxFile,
+                statusMessage = "Chuyển Word nhanh hoàn tất (${workingPages.size.coerceAtLeast(1)} trang): ${docxFile.name}",
+              )
+            }
+            DocumentExporter.shareOrOpenFile(ctx, docxFile, ExportFormat.WORD.mimeType)
+          }
           AiWorkspaceMode.VECTOR_PDF -> {
             _uiState.update {
               it.copy(
@@ -935,6 +971,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     val directImageWord =
       format == ExportFormat.WORD &&
         state.pages.isNotEmpty() &&
+        !(state.activeMode == AiWorkspaceMode.FAST_WORD && state.hasResultForActiveMode) &&
         (!state.hasResultForActiveMode || state.pages.all { it.filterMode == ScanFilterMode.ORIGINAL })
     if (directImageWord) {
       exportSelectedPagesWord(state.pages.indices.toList())

@@ -23,6 +23,7 @@ enum class ScanFilterMode(val labelVi: String) {
 
 enum class AiWorkspaceMode(val labelVi: String) {
   AUDIT("Scan AI (Chính)"),
+  FAST_WORD("Chuyển Word nhanh"),
   VECTOR_PDF("Tái tạo PDF AI"),
   CONTRACT("Soi Hợp đồng"),
   TRANSLATE("Dịch Song ngữ"),

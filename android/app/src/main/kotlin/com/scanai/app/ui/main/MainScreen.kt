@@ -688,6 +688,7 @@ private fun ScanTabContent(
     val actionLabel =
       when (uiState.activeMode) {
         AiWorkspaceMode.AUDIT -> "Scan AI 1 chạm (Chuẩn OPPO + Kiểm lỗi)"
+        AiWorkspaceMode.FAST_WORD -> "Chuyển Word nhanh (Sửa được chữ • Không kiểm lỗi)"
         AiWorkspaceMode.VECTOR_PDF -> "Tái tạo PDF Vector bằng Gemini AI"
         AiWorkspaceMode.CONTRACT -> "Soi Hợp đồng & Cảnh báo Rủi ro"
         AiWorkspaceMode.TRANSLATE -> "Dịch Song ngữ (${uiState.translationDirection.labelVi})"
@@ -695,13 +696,15 @@ private fun ScanTabContent(
     val actionIcon =
       when (uiState.activeMode) {
         AiWorkspaceMode.AUDIT -> Icons.Default.AutoAwesome
+        AiWorkspaceMode.FAST_WORD -> Icons.Default.Description
         AiWorkspaceMode.VECTOR_PDF -> Icons.Default.AutoFixHigh
         AiWorkspaceMode.CONTRACT -> Icons.Default.Gavel
         AiWorkspaceMode.TRANSLATE -> Icons.Default.Translate
       }
     val loadingLabel =
       when (uiState.activeMode) {
-        AiWorkspaceMode.AUDIT -> "Gemini AI đang đọc & kiểm lỗi..."
+        AiWorkspaceMode.AUDIT -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "Gemini AI đang đọc & kiểm lỗi..."
+        AiWorkspaceMode.FAST_WORD -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "Gemini AI đang chuyển sang Word nhanh..."
         AiWorkspaceMode.VECTOR_PDF -> uiState.vectorProgressStage ?: "Đang đọc tài liệu & dựng bảng biểu..."
         AiWorkspaceMode.CONTRACT -> "Gemini AI đang soi điều khoản hợp đồng..."
         AiWorkspaceMode.TRANSLATE -> "Gemini AI đang dịch song ngữ..."
@@ -726,6 +729,14 @@ private fun ScanTabContent(
         Spacer(Modifier.width(8.dp))
         Text(actionLabel, fontWeight = FontWeight.SemiBold)
       }
+    }
+
+    if (uiState.activeMode == AiWorkspaceMode.FAST_WORD) {
+      Text(
+        text = "Chạy song song cực nhanh sang Word (.docx) chỉnh sửa được chữ — bỏ qua bước kiểm lỗi chính tả & phép tính.",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
 
     if (uiState.activeMode == AiWorkspaceMode.VECTOR_PDF) {
@@ -774,7 +785,8 @@ private fun ScanTabContent(
     if (uiState.hasResultForActiveMode && uiState.activeMode != AiWorkspaceMode.VECTOR_PDF) {
       val emailContextText =
         when (uiState.activeMode) {
-          AiWorkspaceMode.AUDIT -> uiState.editableText.ifBlank { uiState.aiResult?.extractedText.orEmpty() }
+          AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD ->
+            uiState.editableText.ifBlank { uiState.aiResult?.extractedText.orEmpty() }
           AiWorkspaceMode.VECTOR_PDF -> ""
           AiWorkspaceMode.CONTRACT ->
             uiState.contractResult?.let { c ->
@@ -796,7 +808,7 @@ private fun ScanTabContent(
     }
 
     when (uiState.activeMode) {
-      AiWorkspaceMode.AUDIT -> {
+      AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD -> {
         uiState.aiResult?.let { result ->
           AiAuditResultSection(
             result = result,
@@ -1006,6 +1018,7 @@ private fun AiModeSelectorRow(
       val icon =
         when (mode) {
           AiWorkspaceMode.AUDIT -> Icons.Default.Spellcheck
+          AiWorkspaceMode.FAST_WORD -> Icons.Default.Description
           AiWorkspaceMode.VECTOR_PDF -> Icons.Default.AutoFixHigh
           AiWorkspaceMode.CONTRACT -> Icons.Default.Gavel
           AiWorkspaceMode.TRANSLATE -> Icons.Default.Translate
