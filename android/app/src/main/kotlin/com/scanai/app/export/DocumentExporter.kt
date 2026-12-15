@@ -1059,15 +1059,15 @@ $sheetTags
       val maxC = max(r, max(g, b))
       val minC = min(r, min(g, b))
       val chroma = maxC - minC
-      // Red/crimson stamp or blue/indigo/violet/green pen ink (not white/gray/black printed text)
-      if (chroma >= 24 && minC < 235) {
+      // Red/crimson stamp or blue/navy/indigo/violet/green pen ink (captures faint/dark-blue strokes while rejecting gray/black print)
+      if (chroma >= 16 && minC < 240) {
         colored[i] = true
         coloredCount++
       }
     }
     if (coloredCount < max(25, (total * 0.002f).toInt())) return null
 
-    // 2px dilation halo so anti-aliased edges of red stamp & blue pen remain smooth
+    // 3px dilation halo so anti-aliased edges and thin dark-blue pen strokes stay 100% continuous
     val keep = BooleanArray(total)
     var minX = width
     var minY = height
@@ -1077,10 +1077,10 @@ $sheetTags
       val rowOff = y * width
       for (x in 0 until width) {
         if (!colored[rowOff + x]) continue
-        val y0 = max(0, y - 2)
-        val y1 = min(height - 1, y + 2)
-        val x0 = max(0, x - 2)
-        val x1 = min(width - 1, x + 2)
+        val y0 = max(0, y - 3)
+        val y1 = min(height - 1, y + 3)
+        val x0 = max(0, x - 3)
+        val x1 = min(width - 1, x + 3)
         for (ny in y0..y1) {
           val nOff = ny * width
           for (nx in x0..x1) {
@@ -1129,7 +1129,9 @@ $sheetTags
       val xMaxNorm = max(bbox[1], bbox[3]).coerceIn(0, 1000)
       if (yMaxNorm - yMinNorm < 12 || xMaxNorm - xMinNorm < 12) return null
 
-      // Add subtle ~0.8% white safety margin so thin diagram strokes at the edge never clip
+      // Add subtle ~0.8% white safety margin for normal figures; for colored stamps/signatures,
+      // search an expanded window (+10% horizontal, +4% vertical) so long handwritten signature
+      // flourishes extending past Gemini's bbox are NEVER clipped before color-isolation auto-trims!
       val padX = (bw * 0.008f).roundToInt()
       val padY = (bh * 0.008f).roundToInt()
       val x0 = ((xMinNorm / 1000f) * bw - padX).roundToInt().coerceIn(0, bw - 2)
@@ -1140,31 +1142,45 @@ $sheetTags
       val cropH = y1 - y0
       if (cropW < 16 || cropH < 16) return null
 
-      val rawCropped = android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
-      var finalBmp = rawCropped
-      try {
-        if (isolateColoredStamp) {
-          val pixels = IntArray(cropW * cropH)
-          rawCropped.getPixels(pixels, 0, cropW, 0, 0, cropW, cropH)
-          val tight = isolateColoredStampPixels(pixels, cropW, cropH)
-          if (tight != null) {
-            val tw = tight[2] - tight[0] + 1
-            val th = tight[3] - tight[1] + 1
-            if (tw >= 16 && th >= 16) {
-              val cleaned = android.graphics.Bitmap.createBitmap(cropW, cropH, android.graphics.Bitmap.Config.ARGB_8888)
-              cleaned.setPixels(pixels, 0, cropW, 0, 0, cropW, cropH)
-              val trimmed = android.graphics.Bitmap.createBitmap(cleaned, tight[0], tight[1], tw, th)
-              cleaned.recycle()
-              finalBmp = trimmed
+      var isolatedBmp: android.graphics.Bitmap? = null
+      if (isolateColoredStamp) {
+        val expPadX = (bw * 0.10f).roundToInt()
+        val expPadY = (bh * 0.04f).roundToInt()
+        val ex0 = ((xMinNorm / 1000f) * bw - expPadX).roundToInt().coerceIn(0, bw - 2)
+        val ey0 = ((yMinNorm / 1000f) * bh - expPadY).roundToInt().coerceIn(0, bh - 2)
+        val ex1 = ((xMaxNorm / 1000f) * bw + expPadX).roundToInt().coerceIn(ex0 + 1, bw)
+        val ey1 = ((yMaxNorm / 1000f) * bh + expPadY).roundToInt().coerceIn(ey0 + 1, bh)
+        val ew = ex1 - ex0
+        val eh = ey1 - ey0
+        if (ew >= 16 && eh >= 16) {
+          val expanded = android.graphics.Bitmap.createBitmap(bmp, ex0, ey0, ew, eh)
+          try {
+            val pixels = IntArray(ew * eh)
+            expanded.getPixels(pixels, 0, ew, 0, 0, ew, eh)
+            val tight = isolateColoredStampPixels(pixels, ew, eh)
+            if (tight != null) {
+              val tw = tight[2] - tight[0] + 1
+              val th = tight[3] - tight[1] + 1
+              if (tw >= 16 && th >= 16) {
+                val cleaned = android.graphics.Bitmap.createBitmap(ew, eh, android.graphics.Bitmap.Config.ARGB_8888)
+                cleaned.setPixels(pixels, 0, ew, 0, 0, ew, eh)
+                isolatedBmp = android.graphics.Bitmap.createBitmap(cleaned, tight[0], tight[1], tw, th)
+                cleaned.recycle()
+              }
             }
+          } finally {
+            if (expanded !== bmp) expanded.recycle()
           }
         }
+      }
+
+      val finalBmp = isolatedBmp ?: android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      try {
         val baos = java.io.ByteArrayOutputStream()
         finalBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
         return Triple(baos.toByteArray(), finalBmp.width, finalBmp.height)
       } finally {
-        if (finalBmp !== rawCropped && finalBmp !== bmp) finalBmp.recycle()
-        if (rawCropped !== bmp) rawCropped.recycle()
+        if (finalBmp !== bmp) finalBmp.recycle()
       }
     } finally {
       bmp.recycle()
