@@ -19,9 +19,15 @@ import { DurableObject } from "cloudflare:workers";
 
 const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB max (multi-page scans, PDFs, meeting audio)
-const RATE_LIMIT_PER_MIN = 15;
-const RATE_LIMIT_PER_DAY_GUEST = 80;
-const RATE_LIMIT_PER_DAY_AUTH = 200;
+const RATE_LIMIT_PER_MIN = 60;
+const RATE_LIMIT_PER_DAY_GUEST = 300;
+const RATE_LIMIT_PER_DAY_AUTH = 1000;
+
+const SERVER_FALLBACK_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+];
 
 const ALLOWED_MODELS = new Set([
   "gemini-4-hydrogen",
@@ -128,49 +134,77 @@ async function forwardWithKeyRotation(request, env, bodyBuffer) {
     );
   }
 
+  const pathMatch =
+    /^\/v1beta\/models\/([a-zA-Z0-9._-]+):(generateContent|streamGenerateContent|countTokens)$/.exec(
+      url.pathname,
+    );
+  const candidatePathnames = [url.pathname];
+  if (pathMatch && pathMatch[2] === "generateContent") {
+    const reqModel = pathMatch[1].toLowerCase();
+    for (const fb of SERVER_FALLBACK_MODELS) {
+      if (fb !== reqModel && ALLOWED_MODELS.has(fb)) {
+        candidatePathnames.push(`/v1beta/models/${fb}:generateContent`);
+      }
+    }
+  }
+
   const startIdx = pickStartIndex(keys.length);
   let lastResp = null;
 
-  for (let attempt = 0; attempt < keys.length; attempt++) {
-    const apiKey = keys[(startIdx + attempt) % keys.length];
-    const upstream = new URL(`${GEMINI_ORIGIN}${url.pathname}`);
-    for (const [k, v] of url.searchParams.entries()) {
-      if (k === "key" || k === "token") continue;
-      upstream.searchParams.set(k, v);
-    }
+  outer: for (const pathname of candidatePathnames) {
+    for (let attempt = 0; attempt < keys.length; attempt++) {
+      const apiKey = keys[(startIdx + attempt) % keys.length];
+      const upstream = new URL(`${GEMINI_ORIGIN}${pathname}`);
+      for (const [k, v] of url.searchParams.entries()) {
+        if (k === "key" || k === "token") continue;
+        upstream.searchParams.set(k, v);
+      }
 
-    const upstreamHeaders = new Headers();
-    upstreamHeaders.set("x-goog-api-key", apiKey);
-    if (request.method === "POST") {
-      upstreamHeaders.set(
-        "content-type",
-        request.headers.get("content-type") || "application/json; charset=utf-8",
-      );
-    }
+      const upstreamHeaders = new Headers();
+      upstreamHeaders.set("x-goog-api-key", apiKey);
+      if (request.method === "POST") {
+        upstreamHeaders.set(
+          "content-type",
+          request.headers.get("content-type") || "application/json; charset=utf-8",
+        );
+      }
 
-    const upstreamResp = await fetch(upstream.toString(), {
-      method: request.method,
-      headers: upstreamHeaders,
-      body: bodyBuffer,
-    });
+      const upstreamResp = await fetch(upstream.toString(), {
+        method: request.method,
+        headers: upstreamHeaders,
+        body: bodyBuffer,
+      });
 
-    if (upstreamResp.ok) {
+      if (upstreamResp.ok) {
+        lastResp = upstreamResp;
+        break outer;
+      }
+
       lastResp = upstreamResp;
-      break;
+      const shouldRotateKey =
+        upstreamResp.status === 429 ||
+        upstreamResp.status === 503 ||
+        upstreamResp.status === 403 ||
+        upstreamResp.status === 401;
+
+      if (!shouldRotateKey || attempt + 1 >= keys.length) {
+        // If this model returned 404/429/500/502/503/504, try next server-side fallback model!
+        const shouldFallbackModel =
+          upstreamResp.status === 404 ||
+          upstreamResp.status === 429 ||
+          upstreamResp.status === 500 ||
+          upstreamResp.status === 502 ||
+          upstreamResp.status === 503 ||
+          upstreamResp.status === 504;
+        if (shouldFallbackModel && pathname !== candidatePathnames[candidatePathnames.length - 1]) {
+          await upstreamResp.arrayBuffer().catch(() => {});
+          continue outer;
+        }
+        break outer;
+      }
+
+      await upstreamResp.arrayBuffer().catch(() => {});
     }
-
-    lastResp = upstreamResp;
-    const shouldRotate =
-      upstreamResp.status === 429 ||
-      upstreamResp.status === 503 ||
-      upstreamResp.status === 403 ||
-      upstreamResp.status === 401;
-
-    if (!shouldRotate || attempt + 1 >= keys.length) {
-      break;
-    }
-
-    await upstreamResp.arrayBuffer().catch(() => {});
   }
 
   const respHeaders = new Headers(lastResp.headers);
