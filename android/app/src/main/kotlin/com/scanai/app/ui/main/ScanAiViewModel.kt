@@ -966,13 +966,19 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       _uiState.update { it.copy(errorMessage = "Chưa có tài liệu nào để xuất ${format.label}.") }
       return
     }
-    // Allow direct Image-to-Word (.docx) export whenever scanned pages exist and either AI hasn't
-    // run yet OR pages are in ORIGINAL mode (e.g. CCCD, Driver's License, Passport -> direct Word!).
+    // If user is in FAST_WORD mode and clicks Word before running AI, run FAST_WORD AI directly
+    // so they ALWAYS get a 100% editable .docx instead of uneditable images!
+    if (format == ExportFormat.WORD && state.activeMode == AiWorkspaceMode.FAST_WORD && !state.hasResultForActiveMode) {
+      runActiveAiAction()
+      return
+    }
+    // Allow direct Image-to-Word (.docx) export ONLY when AI has NOT run yet (e.g. CCCD/ID cards
+    // before running AI). Once AI has produced editable text (Scan AI or Chuyển Word nhanh),
+    // ALWAYS export the editable text .docx even if the scan filter is Nguyên gốc!
     val directImageWord =
       format == ExportFormat.WORD &&
         state.pages.isNotEmpty() &&
-        !(state.activeMode == AiWorkspaceMode.FAST_WORD && state.hasResultForActiveMode) &&
-        (!state.hasResultForActiveMode || state.pages.all { it.filterMode == ScanFilterMode.ORIGINAL })
+        !state.hasResultForActiveMode
     if (directImageWord) {
       exportSelectedPagesWord(state.pages.indices.toList())
       return

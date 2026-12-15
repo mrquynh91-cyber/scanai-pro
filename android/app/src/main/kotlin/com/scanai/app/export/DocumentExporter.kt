@@ -1247,7 +1247,8 @@ $sheetTags
         }
       }
 
-      val fileName = sanitizeCustomFileName(customFileName, "docx") ?: timestampName(filePrefix, "docx")
+      val effectivePrefix = if (filePrefix == "ScanAI") "ScanAI_Anh" else filePrefix
+      val fileName = sanitizeCustomFileName(customFileName, "docx") ?: timestampName(effectivePrefix, "docx")
       val outFile = File(exportDir(context), fileName)
       FileOutputStream(outFile).use { fos ->
         writeDocxToStream(
@@ -1337,7 +1338,7 @@ $sheetTags
     }
     return writeDocx(
       context = context,
-      prefix = "ScanAI",
+      prefix = "ScanAI_Word",
       paragraphsXml = bodyXml,
       landscape = isLandscape,
       fontFamily = fontFamily,

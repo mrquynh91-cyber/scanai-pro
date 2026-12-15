@@ -637,7 +637,11 @@ private fun ScanTabContent(
           onConfirmSave = { selectedIndices, customFileName ->
             saveDialogFormat = null
             if (fmt == ExportFormat.WORD) {
-              viewModel.exportSelectedPagesWord(selectedIndices, customFileName)
+              if (uiState.aiResult != null) {
+                viewModel.exportDocument(ExportFormat.WORD)
+              } else {
+                viewModel.exportSelectedPagesWord(selectedIndices, customFileName)
+              }
             } else {
               viewModel.exportSelectedPagesPdf(selectedIndices, customFileName)
             }
@@ -1172,7 +1176,7 @@ private fun PagePreviewCard(
           modifier = Modifier.weight(1.05f).height(36.dp),
         ) {
           Text(
-            text = if (isExporting) "..." else "Lưu Word ($totalPages)",
+            text = if (isExporting) "..." else "Word ảnh ($totalPages)",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
