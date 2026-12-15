@@ -182,9 +182,6 @@ object ScanAiApiClient {
       "gemini-3.5-flash-lite",
       "gemini-flash-lite-latest",
       "gemini-3.8-flash",
-      "gemini-flash-latest",
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
     )
 
   /** Caches models that recently returned 404/429/503 so we never waste round-trips retrying them. */
@@ -272,6 +269,15 @@ object ScanAiApiClient {
       .connectTimeout(15, TimeUnit.SECONDS)
       .readTimeout(90, TimeUnit.SECONDS)
       .writeTimeout(45, TimeUnit.SECONDS)
+      .build()
+
+  /** Faster 32s-timeout client for Chuyển Word nhanh so a stuck batch never stalls for 90s+. */
+  private val fastClient =
+    OkHttpClient.Builder()
+      .dns(resilientDns)
+      .connectTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(32, TimeUnit.SECONDS)
+      .writeTimeout(30, TimeUnit.SECONDS)
       .build()
 
   suspend fun checkProxyHealth(proxyUrl: String): String =
@@ -370,6 +376,7 @@ object ScanAiApiClient {
     expectJson: Boolean,
     temperature: Double,
     maxOutputTokens: Int? = null,
+    fastMode: Boolean = false,
   ): Pair<String, String> {
     if (!endpoint.isReady) {
       error("Chưa cấu hình Cloudflare Worker URL hoặc Gemini API Key trong Cài đặt.")
@@ -414,15 +421,19 @@ object ScanAiApiClient {
     val mediaType = "application/json; charset=utf-8".toMediaType()
     var lastError = "Không thể kết nối máy chủ Gemini AI"
 
-    // Try healthy preferred model first, then immediately jump to live-verified fast models.
-    // If all models hit transient 429/500/502/503/504 ("high demand"), do 1 short backoff retry.
-    for (attempt in 0..1) {
+    val activeHttpClient = if (fastMode) fastClient else client
+    val maxAttempts = if (fastMode) 1 else 2
+
+    // Try healthy preferred model first, then fast fallback models (max 2 in fastMode so we never stall).
+    // If Gemini returns RECITATION / SAFETY empty candidate, abort immediately instead of retrying every model!
+    for (attempt in 0 until maxAttempts) {
       if (attempt > 0) {
         Thread.sleep(1500L)
       }
-      val candidateModels =
+      val rawCandidates =
         if (attempt == 0) buildOrderedCandidateModels(endpoint.preferredModel)
         else (listOf(endpoint.preferredModel.trim().ifBlank { DEFAULT_MODEL }) + FAST_FALLBACK_MODELS).distinct()
+      val candidateModels = if (fastMode) rawCandidates.take(2) else rawCandidates
       var sawTransientSpike = false
 
       for (model in candidateModels) {
@@ -444,7 +455,7 @@ object ScanAiApiClient {
           reqBuilder.addHeader("x-goog-api-key", endpoint.cleanPersonalKey)
         }
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        activeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
           val respBody = resp.body?.string().orEmpty()
           if (resp.isSuccessful) {
             val text = runCatching { extractCandidateText(respBody) }.getOrNull()
@@ -452,14 +463,20 @@ object ScanAiApiClient {
               modelCooldownUntilMs.remove(model)
               return text to model
             }
-            // Empty candidate (e.g. MAX_TOKENS / RECITATION / lite-model glitch) -> try next fallback model!
-            lastError = "Gemini AI trả về nội dung trống ($model)."
+            val finishReason = extractFinishReason(respBody)
+            lastError =
+              if (!finishReason.isNullOrBlank()) "Gemini AI dừng ($finishReason - $model)."
+              else "Gemini AI trả về nội dung trống ($model)."
+            // Content-based blocks (RECITATION / SAFETY / PROHIBITED_CONTENT) fail on ALL models ->
+            // stop immediately so single-page offline OCR rescues the page in 0.2s instead of waiting minutes!
+            if (finishReason in setOf("RECITATION", "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST")) {
+              error(lastError)
+            }
             sawTransientSpike = true
             continue
           }
           val errMsg = extractApiErrorMessage(respBody, resp.code)
           lastError = errMsg
-          // Cache failing model on 404/429/500/502/503/504 and jump immediately to next fallback model
           if (resp.code in setOf(404, 429, 500, 502, 503, 504)) {
             if (resp.code != 404) sawTransientSpike = true
             markModelCooldown(model, resp.code)
@@ -472,6 +489,25 @@ object ScanAiApiClient {
     }
     error(lastError)
   }
+
+  private fun extractFinishReason(rawResponse: String): String? =
+    runCatching {
+      val root = json.parseToJsonElement(rawResponse).jsonObject
+      root["candidates"]
+        ?.jsonArray
+        ?.firstOrNull()
+        ?.jsonObject
+        ?.get("finishReason")
+        ?.jsonPrimitive
+        ?.contentOrNull
+        ?.uppercase()
+        ?: root["promptFeedback"]
+          ?.jsonObject
+          ?.get("blockReason")
+          ?.jsonPrimitive
+          ?.contentOrNull
+          ?.uppercase()
+    }.getOrNull()
 
   private fun extractCandidateText(rawResponse: String): String {
     val root = json.parseToJsonElement(rawResponse).jsonObject
@@ -691,7 +727,7 @@ object ScanAiApiClient {
         (0 until total step chunkSize).map { start ->
           start to imagePaths.subList(start, minOf(total, start + chunkSize))
         }
-      val semaphore = Semaphore(permits = 2)
+      val semaphore = Semaphore(permits = 3)
       val completedBatches = AtomicInteger(0)
       onProgress?.invoke("Đang chuyển song song $total trang sang Word (${batches.size} nhóm)...")
 
@@ -768,7 +804,7 @@ object ScanAiApiClient {
             )
           }
         }
-        val (raw, _) =
+      val (raw, _) =
           callGeminiWithFallback(
             endpoint = endpoint,
             systemPrompt = "Bạn là công cụ OCR tiếng Việt chính xác. Chỉ xuất nội dung văn bản trong ảnh.",
@@ -776,6 +812,7 @@ object ScanAiApiClient {
             expectJson = false,
             temperature = 0.25,
             maxOutputTokens = 8192,
+            fastMode = true,
           )
         raw.trim()
       }.getOrNull()
@@ -890,6 +927,7 @@ object ScanAiApiClient {
         expectJson = true,
         temperature = 0.05,
         maxOutputTokens = 16384,
+        fastMode = true,
       )
     val parsed = json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
     val synthesizedText =

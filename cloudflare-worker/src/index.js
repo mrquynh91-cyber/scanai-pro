@@ -27,9 +27,6 @@ const SERVER_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
   "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
 ];
 
 const ALLOWED_MODELS = new Set([
