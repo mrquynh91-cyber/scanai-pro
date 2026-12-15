@@ -429,4 +429,42 @@ class DocumentExporterOoxmlTest {
       requiredEntries = listOf("[Content_Types].xml", "word/document.xml", "word/media/image1.png"),
     )
   }
+
+  @Test
+  fun inlineMarkdownBoldItalicRunsAndColorStampIsolationWorkCleanly() {
+    val xml =
+      DocumentExporter.docxParagraph(
+        text = "***Trả lời:*** Theo điều 7, *\"Người hành nghề là điều dưỡng viên\"* và **2 * 3 = 6**.",
+        bold = false,
+        sizeHalfPt = 26,
+        align = "JUSTIFY",
+        fontFamily = "Times New Roman",
+      )
+    assertTrue("Expected bold+italic run for Trả lời:", xml.contains("<w:b/><w:bCs/><w:i/><w:iCs/>") && xml.contains("Trả lời:"))
+    assertTrue("Expected italic run for quoted clause", xml.contains("<w:i/><w:iCs/>") && xml.contains("Người hành nghề là điều dưỡng viên"))
+    assertTrue("Expected bold run keeping literal 2 * 3 = 6", xml.contains("2 * 3 = 6"))
+    assertTrue("Must not leak raw markdown asterisks", !xml.contains("***") && !xml.contains("**"))
+
+    // Test color-smart stamp/signature isolation: 40x40 image with black text at top (y=2..5)
+    // and red stamp + blue signature in center (x=15..25, y=15..25)
+    val w = 40
+    val h = 40
+    val pixels = IntArray(w * h) { 0xFFFFFFFF.toInt() }
+    for (x in 5..35) {
+      pixels[3 * w + x] = 0xFF1A1A1A.toInt() // Neutral black printed text ("KT. BỘ TRƯỞNG")
+    }
+    for (y in 16..24) {
+      for (x in 16..24) {
+        pixels[y * w + x] = if (x < 20) 0xFFDC2626.toInt() else 0xFF1D4ED8.toInt() // Red stamp + blue signature
+      }
+    }
+    val tight = DocumentExporter.isolateColoredStampPixels(pixels, w, h)
+    assertTrue("Expected tight bounds around colored stamp/signature", tight != null)
+    // Top black text row must be erased to pure white!
+    assertEquals(0xFFFFFFFF.toInt(), pixels[3 * w + 10])
+    // Red stamp & blue signature pixels must remain intact!
+    assertEquals(0xFFDC2626.toInt(), pixels[20 * w + 18])
+    assertEquals(0xFF1D4ED8.toInt(), pixels[20 * w + 22])
+    assertTrue("Tight crop yMin should skip top black text row", tight!![1] >= 8)
+  }
 }

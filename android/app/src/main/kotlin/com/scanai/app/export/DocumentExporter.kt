@@ -1038,10 +1038,82 @@ $sheetTags
     val heightPx: Int,
   )
 
+  /**
+   * Pure-Kotlin pixel filter for official stamps (red) & handwritten signatures (blue/purple):
+   * When a cropped signature box contains colored ink (>= 0.2% colored pixels), erases neutral
+   * black/gray printed text (e.g. duplicated "KT. BỘ TRƯỞNG", "Trần Văn Thuấn", clipped body lines)
+   * while preserving 100% of the red stamp & blue signature strokes with a 2px anti-alias halo.
+   * Returns a tight crop bounds [minX, minY, maxX, maxY] and mutates [pixels] in-place, or null
+   * if the crop is monochrome (B&W scan) so the original crop is preserved untouched.
+   */
+  internal fun isolateColoredStampPixels(pixels: IntArray, width: Int, height: Int): IntArray? {
+    val total = width * height
+    if (total <= 0 || pixels.size < total) return null
+    val colored = BooleanArray(total)
+    var coloredCount = 0
+    for (i in 0 until total) {
+      val c = pixels[i]
+      val r = (c shr 16) and 0xFF
+      val g = (c shr 8) and 0xFF
+      val b = c and 0xFF
+      val maxC = max(r, max(g, b))
+      val minC = min(r, min(g, b))
+      val chroma = maxC - minC
+      // Red/crimson stamp or blue/indigo/violet/green pen ink (not white/gray/black printed text)
+      if (chroma >= 24 && minC < 235) {
+        colored[i] = true
+        coloredCount++
+      }
+    }
+    if (coloredCount < max(25, (total * 0.002f).toInt())) return null
+
+    // 2px dilation halo so anti-aliased edges of red stamp & blue pen remain smooth
+    val keep = BooleanArray(total)
+    var minX = width
+    var minY = height
+    var maxX = -1
+    var maxY = -1
+    for (y in 0 until height) {
+      val rowOff = y * width
+      for (x in 0 until width) {
+        if (!colored[rowOff + x]) continue
+        val y0 = max(0, y - 2)
+        val y1 = min(height - 1, y + 2)
+        val x0 = max(0, x - 2)
+        val x1 = min(width - 1, x + 2)
+        for (ny in y0..y1) {
+          val nOff = ny * width
+          for (nx in x0..x1) {
+            keep[nOff + nx] = true
+          }
+        }
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+    if (maxX <= minX || maxY <= minY) return null
+
+    for (i in 0 until total) {
+      if (!keep[i]) {
+        pixels[i] = 0xFFFFFFFF.toInt()
+      }
+    }
+    val pad = 6
+    return intArrayOf(
+      (minX - pad).coerceAtLeast(0),
+      (minY - pad).coerceAtLeast(0),
+      (maxX + pad).coerceAtMost(width - 1),
+      (maxY + pad).coerceAtMost(height - 1),
+    )
+  }
+
   private fun cropPageRegionToPng(
     pages: List<ScannedPage>,
     pageIndex: Int,
     bbox: List<Int>,
+    isolateColoredStamp: Boolean = false,
   ): Triple<ByteArray, Int, Int>? {
     if (pages.isEmpty() || bbox.size != 4) return null
     val page = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return null
@@ -1068,13 +1140,31 @@ $sheetTags
       val cropH = y1 - y0
       if (cropW < 16 || cropH < 16) return null
 
-      val cropped = android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      val rawCropped = android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      var finalBmp = rawCropped
       try {
+        if (isolateColoredStamp) {
+          val pixels = IntArray(cropW * cropH)
+          rawCropped.getPixels(pixels, 0, cropW, 0, 0, cropW, cropH)
+          val tight = isolateColoredStampPixels(pixels, cropW, cropH)
+          if (tight != null) {
+            val tw = tight[2] - tight[0] + 1
+            val th = tight[3] - tight[1] + 1
+            if (tw >= 16 && th >= 16) {
+              val cleaned = android.graphics.Bitmap.createBitmap(cropW, cropH, android.graphics.Bitmap.Config.ARGB_8888)
+              cleaned.setPixels(pixels, 0, cropW, 0, 0, cropW, cropH)
+              val trimmed = android.graphics.Bitmap.createBitmap(cleaned, tight[0], tight[1], tw, th)
+              cleaned.recycle()
+              finalBmp = trimmed
+            }
+          }
+        }
         val baos = java.io.ByteArrayOutputStream()
-        cropped.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
-        return Triple(baos.toByteArray(), cropW, cropH)
+        finalBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
+        return Triple(baos.toByteArray(), finalBmp.width, finalBmp.height)
       } finally {
-        if (cropped !== bmp) cropped.recycle()
+        if (finalBmp !== rawCropped && finalBmp !== bmp) finalBmp.recycle()
+        if (rawCropped !== bmp) rawCropped.recycle()
       }
     } finally {
       bmp.recycle()
@@ -1190,7 +1280,14 @@ $sheetTags
           blocks = layout.blocks,
           fontFamily = fontFamily,
           contentWidthDxa = contentWidthDxa,
-          imageResolver = { block -> cropPageRegionToPng(pages, block.pageIndex, block.bbox) },
+          imageResolver = { block ->
+            cropPageRegionToPng(
+              pages = pages,
+              pageIndex = block.pageIndex,
+              bbox = block.bbox,
+              isolateColoredStamp = block.type.equals("STAMP", ignoreCase = true),
+            )
+          },
           embeddedImages = embeddedImages,
         )
       )
@@ -1650,15 +1747,15 @@ $sheetTags
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="$safeFont" w:hAnsi="$safeFont" w:cs="$safeFont"/>
-        <w:sz w:val="22"/>
-        <w:szCs w:val="22"/>
+        <w:rFonts w:ascii="$safeFont" w:hAnsi="$safeFont" w:eastAsia="$safeFont" w:cs="$safeFont"/>
+        <w:sz w:val="26"/>
+        <w:szCs w:val="26"/>
         <w:lang w:val="vi-VN"/>
       </w:rPr>
     </w:rPrDefault>
     <w:pPrDefault>
       <w:pPr>
-        <w:spacing w:after="80" w:line="264" w:lineRule="auto"/>
+        <w:spacing w:after="100" w:line="276" w:lineRule="auto"/>
       </w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
@@ -1750,6 +1847,48 @@ $sheetTags
       else -> "left"
     }
 
+  internal data class InlineTextRun(
+    val text: String,
+    val bold: Boolean,
+    val italic: Boolean,
+    val underline: Boolean,
+  )
+
+  private val inlineFormatRegex =
+    Regex("""\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)""")
+
+  /** Parses lightweight inline Markdown (`***bold italic***`, `**bold**`, `*italic*`) into OOXML runs. */
+  internal fun parseInlineFormattedRuns(
+    text: String,
+    baseBold: Boolean,
+    baseItalic: Boolean,
+    baseUnderline: Boolean,
+  ): List<InlineTextRun> {
+    if (!text.contains('*')) {
+      return listOf(InlineTextRun(text, baseBold, baseItalic, baseUnderline))
+    }
+    val out = ArrayList<InlineTextRun>()
+    var cursor = 0
+    for (m in inlineFormatRegex.findAll(text)) {
+      if (m.range.first > cursor) {
+        out.add(InlineTextRun(text.substring(cursor, m.range.first), baseBold, baseItalic, baseUnderline))
+      }
+      val boldItalic = m.groups[1]?.value
+      val boldOnly = m.groups[2]?.value
+      val italicOnly = m.groups[3]?.value
+      when {
+        boldItalic != null -> out.add(InlineTextRun(boldItalic, true, true, baseUnderline))
+        boldOnly != null -> out.add(InlineTextRun(boldOnly, true, baseItalic, baseUnderline))
+        italicOnly != null -> out.add(InlineTextRun(italicOnly, baseBold, true, baseUnderline))
+      }
+      cursor = m.range.last + 1
+    }
+    if (cursor < text.length) {
+      out.add(InlineTextRun(text.substring(cursor), baseBold, baseItalic, baseUnderline))
+    }
+    return if (out.isEmpty()) listOf(InlineTextRun(text, baseBold, baseItalic, baseUnderline)) else out
+  }
+
   internal fun docxParagraph(
     text: String,
     bold: Boolean,
@@ -1765,9 +1904,6 @@ $sheetTags
   ): String {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val jcVal = wordAlignVal(align)
-    val bTag = if (bold) "<w:b/><w:bCs/>" else ""
-    val iTag = if (italic) "<w:i/><w:iCs/>" else ""
-    val uTag = if (underline) "<w:u w:val=\"single\"/>" else ""
     val indTag =
       when {
         indentLeftDxa > 0 && firstLineIndentDxa > 0 ->
@@ -1776,8 +1912,19 @@ $sheetTags
         firstLineIndentDxa > 0 -> "<w:ind w:firstLine=\"$firstLineIndentDxa\"/>"
         else -> ""
       }
-    val clean = escapeXml(text)
-    return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r></w:p>\n"
+    val runs = parseInlineFormattedRuns(text, bold, italic, underline)
+    val runsXml = buildString {
+      runs.forEach { r ->
+        val bTag = if (r.bold) "<w:b/><w:bCs/>" else ""
+        val iTag = if (r.italic) "<w:i/><w:iCs/>" else ""
+        val uTag = if (r.underline) "<w:u w:val=\"single\"/>" else ""
+        val clean = escapeXml(r.text)
+        append(
+          "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r>"
+        )
+      }
+    }
+    return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr>$runsXml</w:p>\n"
   }
 
   private fun docxKeyValueParagraph(
@@ -1807,7 +1954,7 @@ $sheetTags
     embeddedImages: MutableList<DocxEmbeddedImage>?,
   ): String? {
     if (bbox.size != 4 || imageResolver == null || embeddedImages == null) return null
-    val syntheticBlock = DocumentBlock(type = "IMAGE", pageIndex = pageIndex, bbox = bbox, align = align)
+    val syntheticBlock = DocumentBlock(type = "STAMP", pageIndex = pageIndex, bbox = bbox, align = align)
     val resolved = imageResolver.invoke(syntheticBlock) ?: return null
     val (pngBytes, cropW, cropH) = resolved
     val imgIdx = embeddedImages.size + 1
