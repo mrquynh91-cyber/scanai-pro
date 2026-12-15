@@ -1376,6 +1376,13 @@ $sheetTags
     return buildString {
       blocks.forEach { block ->
         val szHalf = (block.fontSizePt.coerceIn(8, 28)) * 2
+        // Skip standalone page-number paragraphs ("2", "3", ..., "9") from multi-page PDF headers
+        if (
+          (block.type.equals("PARAGRAPH", ignoreCase = true) || block.type.equals("HEADING", ignoreCase = true)) &&
+            Regex("^\\d{1,3}$").matches(block.text.trim())
+        ) {
+          return@forEach
+        }
         when (block.type.uppercase()) {
           "TITLE" -> {
             if (block.text.isNotBlank()) {
@@ -1773,7 +1780,7 @@ $sheetTags
     </w:rPrDefault>
     <w:pPrDefault>
       <w:pPr>
-        <w:spacing w:after="100" w:line="276" w:lineRule="auto"/>
+        <w:spacing w:after="60" w:line="252" w:lineRule="auto"/>
       </w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
@@ -1820,9 +1827,9 @@ $sheetTags
 
       val sectPr =
         if (landscape) {
-          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="1134" w:bottom="850" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="1020" w:bottom="850" w:left="1020" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
         } else {
-          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1020" w:right="1134" w:bottom="1020" w:left="1417" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="850" w:right="960" w:bottom="850" w:left="1300" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
         }
 
       val documentXml = buildString {

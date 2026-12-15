@@ -349,7 +349,7 @@ class DocumentExporterOoxmlTest {
       )
     val merged = com.scanai.app.data.remote.ScanAiApiClient.mergeChunkResults(listOf(0 to c1, 2 to c2))
     assertTrue(merged.extractedText.contains("Trang 1-2 gốc") && merged.extractedText.contains("Trang 3-4 gốc"))
-    assertTrue(merged.layout.blocks.any { it.type == "PAGE_BREAK" })
+    assertTrue("Should NOT inject hard PAGE_BREAK that causes 9-page docs to double to 18 pages", merged.layout.blocks.none { it.type == "PAGE_BREAK" })
     val imgBlock = merged.layout.blocks.first { it.type == "IMAGE" }
     assertEquals("Chunk-2 relative pageIndex 1 with offset 2 must map to page 3", 3, imgBlock.pageIndex)
   }

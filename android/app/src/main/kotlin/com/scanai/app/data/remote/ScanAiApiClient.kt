@@ -689,13 +689,12 @@ object ScanAiApiClient {
               {"type": "TABLE", "tableTitle": "", "headers": ["Cột 1", "Cột 2"], "rows": [["gt1", "gt2"]], "columnWidthsPct": [30, 70], "columnAligns": ["LEFT", "LEFT"]},
               {"type": "IMAGE", "pageIndex": 0, "bbox": [15, 340, 145, 660], "align": "CENTER", "widthPercent": 45, "caption": ""},
               {"type": "PARAGRAPH", "text": "Đoạn văn có **chữ đậm**, *trích dẫn in nghiêng* hoặc ***Trả lời:*** giữ nguyên 100% chữ gốc, thụt đầu dòng & căn đều", "align": "JUSTIFY", "firstLineIndent": true, "bold": false, "italic": false, "underline": false, "fontSizePt": 13},
-              {"type": "BULLET", "text": "Ý gạch đầu dòng (KHÔNG thêm bullet trước a), b), 1., -)", "align": "LEFT", "fontSizePt": 13},
-              {"type": "PAGE_BREAK"}
+              {"type": "BULLET", "text": "Ý gạch đầu dòng (KHÔNG thêm bullet trước a), b), 1., -)", "align": "LEFT", "fontSizePt": 13}
             ]
           }
         }
         QUY TẮC BẮT BUỘC GIỮ NGUYÊN ĐỊNH DẠNG, FONT & CON DẤU:
-        1. Giữ NGUYÊN 100% chữ tiếng Việt có dấu, con số, mã văn bản theo đúng bản gốc. Công văn/văn bản hành chính dùng `"fontFamily": "Times New Roman"`, nội dung `"fontSizePt": 13`; hóa đơn/phiếu bảng dùng `"Arial"`, `"fontSizePt": 11`.
+        1. Giữ NGUYÊN 100% chữ tiếng Việt có dấu, con số, mã văn bản theo đúng bản gốc. Công văn/văn bản hành chính dùng `"fontFamily": "Times New Roman"`, nội dung `"fontSizePt": 13`; hóa đơn/phiếu bảng dùng `"Arial"`, `"fontSizePt": 11`. KHÔNG chèn `PAGE_BREAK` và KHÔNG chép số trang đơn lẻ (2, 3, 4...) ở đầu trang để văn bản chảy tự nhiên đúng số trang gốc.
         2. BẮT BUỘC dùng `TWO_COLUMN` cho Quốc hiệu/Tiêu ngữ VÀ cho phần chân trang công văn (`Nơi nhận:` bên trái `leftAlign: "LEFT"`, giữ nguyên dấu `- `; `KT. BỘ TRƯỞNG / Chức vụ / Họ tên` bên phải `rightAlign: "CENTER"`).
         3. BẮT BUỘC GIỮ CON DẤU & CHỮ KÝ SẠCH: Khi phần ký tên trong `TWO_COLUMN` có con dấu tròn/vuông hoặc chữ ký tay, PHẢI điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, CHỈ ôm sát vùng con dấu + chữ ký ở giữa, KHÔNG bao gồm đoạn văn bản phía trên và tên người ký phía dưới) kèm `pageIndex` vào ngay block `TWO_COLUMN` đó. TUYỆT ĐỐI KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật! Nếu con dấu/hình vẽ/sơ đồ/logo nằm độc lập ngoài khối 2 cột thì dùng block `IMAGE`.
         4. BẮT BUỘC GIỮ NGUYÊN IN ĐẬM / IN NGHIÊNG TRONG TỪNG ĐOẠN: Khi trong 1 đoạn văn có phần chữ **in đậm**, *in nghiêng* (đặc biệt là các câu trích dẫn điều luật trong dấu ngoặc kép `*"..."*`, cụm `***Trả lời:***`, tiêu đề mục `**1.1.**`), PHẢI bọc chính xác bằng `**...**`, `*...*`, `***...***` trong trường `"text"`. Đặt `"firstLineIndent": true` và `"align": "JUSTIFY"` cho đoạn văn có thụt đầu dòng, dùng `TABLE` cho bảng biểu đúng số cột. Không dùng `BULLET` cho dòng đã có sẵn `a)`, `b)`, `1.`, `-`.
@@ -849,7 +848,7 @@ object ScanAiApiClient {
         mlKitText
           .split(Regex("\\n\\s*\\n"))
           .map { it.replace(Regex("\\s+"), " ").trim() }
-          .filter { it.isNotEmpty() }
+          .filter { it.isNotEmpty() && !Regex("^\\d{1,3}$").matches(it) }
           .map { para ->
             val isHeading = para.startsWith("Trả lời:", ignoreCase = true)
             DocumentBlock(
@@ -1053,11 +1052,12 @@ object ScanAiApiClient {
 
     val first = chunks[0].second
     val mergedBlocks = mutableListOf<DocumentBlock>()
-    chunks.forEachIndexed { idx, (pageOffset, res) ->
-      if (idx > 0 && mergedBlocks.isNotEmpty() && !mergedBlocks.last().type.equals("PAGE_BREAK", ignoreCase = true)) {
-        mergedBlocks.add(DocumentBlock(type = "PAGE_BREAK"))
-      }
+    chunks.forEachIndexed { _, (pageOffset, res) ->
       res.layout.blocks.forEach { block ->
+        // Skip hard PAGE_BREAK between continuous flowing text chunks so a 9-page document
+        // flows naturally in Word (~9 pages) instead of overflowing 1-2 lines + forcing a page break
+        // into 18 half-empty pages!
+        if (block.type.equals("PAGE_BREAK", ignoreCase = true)) return@forEach
         val hasImageRef =
           block.type.equals("IMAGE", ignoreCase = true) ||
             block.leftImageBbox.size == 4 ||
