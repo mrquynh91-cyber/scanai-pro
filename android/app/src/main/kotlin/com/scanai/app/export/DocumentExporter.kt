@@ -1145,11 +1145,19 @@ $sheetTags
 
       var isolatedBmp: android.graphics.Bitmap? = null
       if (isolateColoredStamp) {
-        val expPadX = (bw * 0.10f).roundToInt()
-        val expPadY = (bh * 0.04f).roundToInt()
-        val ex0 = ((xMinNorm / 1000f) * bw - expPadX).roundToInt().coerceIn(0, bw - 2)
+        // Gemini often boxes only the round red stamp and stops short of a long blue signature
+        // flourish extending toward the page edge. Since isolateColoredStampPixels erases all
+        // black printed text and auto-trims tightly to colored ink, safely search to the full
+        // right/left margin of the column!
+        val expPadX = (bw * 0.14f).roundToInt()
+        val expPadY = (bh * 0.06f).roundToInt()
+        val rawEx0 = ((xMinNorm / 1000f) * bw - expPadX).roundToInt()
+        val rawEx1 = ((xMaxNorm / 1000f) * bw + expPadX).roundToInt()
+        val isRightHalf = xMinNorm >= 380
+        val isLeftHalf = xMaxNorm <= 620
+        val ex0 = (if (isLeftHalf) min(rawEx0, (bw * 0.02f).roundToInt()) else rawEx0).coerceIn(0, bw - 2)
+        val ex1 = (if (isRightHalf) max(rawEx1, (bw * 0.98f).roundToInt()) else rawEx1).coerceIn(ex0 + 1, bw)
         val ey0 = ((yMinNorm / 1000f) * bh - expPadY).roundToInt().coerceIn(0, bh - 2)
-        val ex1 = ((xMaxNorm / 1000f) * bw + expPadX).roundToInt().coerceIn(ex0 + 1, bw)
         val ey1 = ((yMaxNorm / 1000f) * bh + expPadY).roundToInt().coerceIn(ey0 + 1, bh)
         val ew = ex1 - ex0
         val eh = ey1 - ey0
