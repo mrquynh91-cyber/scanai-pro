@@ -982,8 +982,8 @@ object LichAmDocScannerEngine {
             min(ar, 0.55) * 1.2 -
             skinFrac * 2.5 -
             centerDist * 1.6 -
-            (maxAngleErrDeg / 10.0) * 1.15 -
-            (1.0 - minSym) * 1.6
+            (maxAngleErrDeg / 10.0) * 1.65 -
+            (1.0 - minSym) * 2.2
 
         if (qScore > bestScore) {
           bestScore = qScore
@@ -1002,7 +1002,7 @@ object LichAmDocScannerEngine {
     val rawWinner = bestOrderedPx ?: return null
     // Sub-pixel Huber-IRLS refinement along the 4 edges using peak 3D RGB gradient locations:
     // Eliminates Polar-Hough's ±1° / ±2px quantization skew so warped cards are razor-straight!
-    val refinedPx = refineQuadEdgesByGradient(rawWinner, mags, innerW, innerH, w, h)
+    val refinedPx = refineQuadEdgesByGradient(rawWinner, px, mags, innerW, innerH, w, h)
     val refinedNorm =
       refinedPx.map { p ->
         NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
@@ -1021,11 +1021,13 @@ object LichAmDocScannerEngine {
   }
 
   /**
-   * Refines 4 Hough quad edges to sub-pixel precision by searching ±4px along each edge normal
-   * for the exact local gradient peak, fitting 4 Huber-IRLS lines, and intersecting them.
+   * Refines 4 Hough quad edges to sub-pixel precision by searching along each edge normal for the
+   * exact local gradient peak while rejecting peaks whose interior side is still bare palm/finger
+   * skin (`isWarmSkinRgb`), fitting 4 Huber-IRLS lines, and intersecting them.
    */
   private fun refineQuadEdgesByGradient(
     quad: List<DoubleArray>,
+    px: IntArray,
     mags: FloatArray,
     innerW: Int,
     innerH: Int,
@@ -1036,6 +1038,12 @@ object LichAmDocScannerEngine {
     val my = quad.sumOf { it[1] } * 0.25
     val lines = Array(4) { DoubleArray(3) }
     val samples = 28
+    fun isPixelWarmSkin(fx: Double, fy: Double): Boolean {
+      val ix = fx.roundToInt().coerceIn(0, w - 1)
+      val iy = fy.roundToInt().coerceIn(0, h - 1)
+      val c = px[iy * w + ix]
+      return isWarmSkinRgb((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+    }
     for (k in 0 until 4) {
       val a = quad[k]
       val b = quad[(k + 1) % 4]
@@ -1054,17 +1062,22 @@ object LichAmDocScannerEngine {
         val t = 0.16 + 0.68 * si / (samples - 1)
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
+        // If the pixel 2px inside the initial Hough edge is still bare palm/finger skin,
+        // expand the inward search to -10px so we snap cleanly onto the true card border!
+        val minD = if (isPixelWarmSkin(ex - nx * 2.0, ey - ny * 2.0)) -10 else -3
         var bestD = 0
         var bestWeightedM = -1f
         var bestRawM = -1f
-        for (d in -3..3) {
+        for (d in minD..3) {
           val gx = (ex + nx * d).roundToInt() - 1
           val gy = (ey + ny * d).roundToInt() - 1
           if (gx in 0 until innerW && gy in 0 until innerH) {
             val m = mags[gy * innerW + gx]
-            // Prefer the true edge peak closest to the Hough line so interior QR codes or
-            // exterior finger creases 3px away cannot tilt the top-left/top-right corners!
-            val weighted = m * (1f - 0.10f * abs(d))
+            // Reject candidate edge points whose immediate interior (1.5px inward) is still warm skin
+            val insideIsSkin = isPixelWarmSkin(ex + nx * (d - 1.5), ey + ny * (d - 1.5))
+            val skinPenalty = if (insideIsSkin) 0.15f else 1.0f
+            val distPenalty = if (minD < -3) (1f - 0.03f * abs(d)) else (1f - 0.10f * abs(d))
+            val weighted = m * distPenalty * skinPenalty
             if (weighted > bestWeightedM) {
               bestWeightedM = weighted
               bestRawM = m
@@ -1075,7 +1088,7 @@ object LichAmDocScannerEngine {
         if (bestRawM >= 18f) {
           // Parabolic sub-pixel interpolation around peak bestD
           var subD = bestD.toDouble()
-          if (bestD in -2..2) {
+          if (bestD in (minD + 1)..2) {
             val gxL = (ex + nx * (bestD - 1)).roundToInt() - 1
             val gyL = (ey + ny * (bestD - 1)).roundToInt() - 1
             val gxR = (ex + nx * (bestD + 1)).roundToInt() - 1
