@@ -467,4 +467,30 @@ class DocumentExporterOoxmlTest {
     assertEquals(0xFF1D4ED8.toInt(), pixels[20 * w + 22])
     assertTrue("Tight crop yMin should skip top black text row", tight!![1] >= 8)
   }
+
+  @Test
+  fun tocDottedLeaderUsesNativeWordTabStopAndTableStripsImagePlaceholders() {
+    val blocks =
+      listOf(
+        DocumentBlock(
+          type = "PARAGRAPH",
+          text = "Chapter 1: Set up your Precision 7680........................................ 5",
+          bold = true,
+        ),
+        DocumentBlock(
+          type = "PARAGRAPH",
+          text = "Dimensions and weight....................................................... 13",
+          bold = false,
+        ),
+        DocumentBlock(
+          type = "TABLE",
+          headers = listOf("Resources", "Description"),
+          rows = listOf(listOf("[Image]", "Dell Product Registration")),
+        ),
+      )
+    val xml = DocumentExporter.renderLayoutBlocksToWordXml(blocks, fontFamily = "Arial", contentWidthDxa = 9355)
+    assertTrue("Expected native Word right-aligned dotted tab stop", xml.contains("w:leader=\"dot\"") && xml.contains("<w:tab/>"))
+    assertTrue("Must not emit raw long dot strings that wrap in Word", !xml.contains("........"))
+    assertTrue("Must strip literal [Image] placeholder in table cells", !xml.contains("[Image]") && xml.contains("Dell Product Registration"))
+  }
 }

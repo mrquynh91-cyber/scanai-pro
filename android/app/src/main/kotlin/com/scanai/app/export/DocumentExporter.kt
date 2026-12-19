@@ -1130,11 +1130,10 @@ $sheetTags
       val xMaxNorm = max(bbox[1], bbox[3]).coerceIn(0, 1000)
       if (yMaxNorm - yMinNorm < 12 || xMaxNorm - xMinNorm < 12) return null
 
-      // Add subtle ~0.8% white safety margin for normal figures; for colored stamps/signatures,
-      // search an expanded window (+10% horizontal, +4% vertical) so long handwritten signature
-      // flourishes extending past Gemini's bbox are NEVER clipped before color-isolation auto-trims!
-      val padX = (bw * 0.008f).roundToInt()
-      val padY = (bh * 0.008f).roundToInt()
+      // Add ~3.2% horizontal / 2.8% vertical safety margin for normal figures & technical diagrams
+      // so outer callout numbers (1, 2, 3, 4, 5, 6) and arrow labels around diagrams are NEVER clipped!
+      val padX = (bw * 0.032f).roundToInt()
+      val padY = (bh * 0.028f).roundToInt()
       val x0 = ((xMinNorm / 1000f) * bw - padX).roundToInt().coerceIn(0, bw - 2)
       val y0 = ((yMinNorm / 1000f) * bh - padY).roundToInt().coerceIn(0, bh - 2)
       val x1 = ((xMaxNorm / 1000f) * bw + padX).roundToInt().coerceIn(x0 + 1, bw)
@@ -1601,19 +1600,41 @@ $sheetTags
           }
           else -> {
             if (block.text.isNotBlank()) {
-              append(
-                docxParagraph(
-                  text = block.text,
-                  bold = block.bold,
-                  sizeHalfPt = szHalf,
-                  align = block.align.ifBlank { "LEFT" },
-                  italic = block.italic,
-                  underline = block.underline,
-                  fontFamily = fontFamily,
-                  spaceAfter = 80,
-                  firstLineIndentDxa = if (block.firstLineIndent) 567 else 0,
+              val tocMatch = tocLeaderRegex.matchEntire(block.text.trim())
+              if (tocMatch != null) {
+                val tocTitle = tocMatch.groupValues[1].trim()
+                val tocPage = tocMatch.groupValues[2].trim()
+                val isSubItem =
+                  !block.bold &&
+                    !tocTitle.startsWith("Chapter", ignoreCase = true) &&
+                    !tocTitle.startsWith("Chương", ignoreCase = true) &&
+                    !tocTitle.startsWith("Phần", ignoreCase = true)
+                append(
+                  docxTocLeaderParagraph(
+                    title = tocTitle,
+                    pageNum = tocPage,
+                    bold = block.bold,
+                    sizeHalfPt = szHalf,
+                    fontFamily = fontFamily,
+                    tabStopDxa = contentWidthDxa,
+                    indentLeftDxa = if (isSubItem) 360 else 0,
+                  )
                 )
-              )
+              } else {
+                append(
+                  docxParagraph(
+                    text = block.text,
+                    bold = block.bold,
+                    sizeHalfPt = szHalf,
+                    align = block.align.ifBlank { "LEFT" },
+                    italic = block.italic,
+                    underline = block.underline,
+                    fontFamily = fontFamily,
+                    spaceAfter = 80,
+                    firstLineIndentDxa = if (block.firstLineIndent) 567 else 0,
+                  )
+                )
+              }
             }
           }
         }
@@ -1922,6 +1943,31 @@ $sheetTags
     return if (out.isEmpty()) listOf(InlineTextRun(text, baseBold, baseItalic, baseUnderline)) else out
   }
 
+  private val tocLeaderRegex = Regex("""^(.+?)\s*\.{5,}\s*(\d{1,4})$""")
+
+  private val tableImagePlaceholderRegex =
+    Regex("""^\[(?:image|icon|ảnh|hình|logo|picture)\]$""", RegexOption.IGNORE_CASE)
+
+  /** Renders a clean single-line Word Table of Contents entry with a native right-aligned dotted tab stop. */
+  internal fun docxTocLeaderParagraph(
+    title: String,
+    pageNum: String,
+    bold: Boolean,
+    sizeHalfPt: Int,
+    fontFamily: String = "Times New Roman",
+    tabStopDxa: Int = 9355,
+    indentLeftDxa: Int = 0,
+  ): String {
+    val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
+    val bTag = if (bold) "<w:b/><w:bCs/>" else ""
+    val indTag = if (indentLeftDxa > 0) "<w:ind w:left=\"$indentLeftDxa\"/>" else ""
+    val rPr = "<w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr>"
+    return "<w:p><w:pPr><w:tabs><w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"$tabStopDxa\"/></w:tabs><w:spacing w:before=\"0\" w:after=\"40\"/>$indTag</w:pPr>" +
+      "<w:r>$rPr<w:t xml:space=\"preserve\">${escapeXml(title)}</w:t></w:r>" +
+      "<w:r>$rPr<w:tab/></w:r>" +
+      "<w:r>$rPr<w:t>${escapeXml(pageNum)}</w:t></w:r></w:p>\n"
+  }
+
   internal fun docxParagraph(
     text: String,
     bold: Boolean,
@@ -2180,7 +2226,8 @@ $sheetTags
         val trPr = if (isHeader) "<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>" else "<w:trPr><w:cantSplit/></w:trPr>"
         append("<w:tr>$trPr")
         for (c in 0 until colCount) {
-          val cellText = cells.getOrNull(c).orEmpty()
+          val rawCellText = cells.getOrNull(c).orEmpty()
+          val cellText = if (tableImagePlaceholderRegex.matches(rawCellText.trim())) "" else rawCellText
           val w = colWidths[c]
           val shd =
             when {
