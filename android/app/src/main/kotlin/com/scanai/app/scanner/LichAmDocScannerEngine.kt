@@ -1007,16 +1007,9 @@ object LichAmDocScannerEngine {
       refinedPx.map { p ->
         NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
       }
-    val cxN = refinedNorm.sumOf { it.x.toDouble() }.toFloat() / 4f
-    val cyN = refinedNorm.sumOf { it.y.toDouble() }.toFloat() / 4f
-    // Subtle +0.8% outward breathing room keeps rounded card corners & edge text unclipped
-    val chosen =
-      refinedNorm.map { p ->
-        NormPoint(
-          clampF(p.x + (p.x - cxN) * 0.008f, 0f, 1f),
-          clampF(p.y + (p.y - cyN) * 0.008f, 0f, 1f),
-        )
-      }
+    // Use exact sub-pixel refined corners (0% outward expansion) so rounded card corners held
+    // in hand NEVER pull in triangular wedges of skin/background at the top-left / top-right!
+    val chosen = refinedNorm
     if (!isSafeAutoCropQuad(chosen, w, h, bestAreaRatio)) {
       val fallbackNorm =
         rawWinner.map { p ->
@@ -1057,33 +1050,39 @@ object LichAmDocScannerEngine {
       }
       val peakPts = ArrayList<DoubleArray>(samples)
       for (si in 0 until samples) {
-        val t = 0.10 + 0.80 * si / (samples - 1)
+        // Sample strictly along the straight central 68% of each edge (avoiding rounded card corners!)
+        val t = 0.16 + 0.68 * si / (samples - 1)
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
         var bestD = 0
-        var bestM = -1f
-        for (d in -4..4) {
+        var bestWeightedM = -1f
+        var bestRawM = -1f
+        for (d in -3..3) {
           val gx = (ex + nx * d).roundToInt() - 1
           val gy = (ey + ny * d).roundToInt() - 1
           if (gx in 0 until innerW && gy in 0 until innerH) {
             val m = mags[gy * innerW + gx]
-            if (m > bestM) {
-              bestM = m
+            // Prefer the true edge peak closest to the Hough line so interior QR codes or
+            // exterior finger creases 3px away cannot tilt the top-left/top-right corners!
+            val weighted = m * (1f - 0.10f * abs(d))
+            if (weighted > bestWeightedM) {
+              bestWeightedM = weighted
+              bestRawM = m
               bestD = d
             }
           }
         }
-        if (bestM >= 18f) {
+        if (bestRawM >= 18f) {
           // Parabolic sub-pixel interpolation around peak bestD
           var subD = bestD.toDouble()
-          if (bestD in -3..3) {
+          if (bestD in -2..2) {
             val gxL = (ex + nx * (bestD - 1)).roundToInt() - 1
             val gyL = (ey + ny * (bestD - 1)).roundToInt() - 1
             val gxR = (ex + nx * (bestD + 1)).roundToInt() - 1
             val gyR = (ey + ny * (bestD + 1)).roundToInt() - 1
             if (gxL in 0 until innerW && gyL in 0 until innerH && gxR in 0 until innerW && gyR in 0 until innerH) {
               val mL = mags[gyL * innerW + gxL].toDouble()
-              val mC = bestM.toDouble()
+              val mC = bestRawM.toDouble()
               val mR = mags[gyR * innerW + gxR].toDouble()
               val denom = (mL - 2.0 * mC + mR)
               if (abs(denom) > 1e-3) {
@@ -1114,7 +1113,31 @@ object LichAmDocScannerEngine {
     val nonNull = orderCornersTLTRBRBL(refined.map { it!! })
     val origArea = quadArea(quad)
     val refArea = quadArea(nonNull)
-    return if (refArea in (origArea * 0.85)..(origArea * 1.18)) nonNull else quad
+    if (refArea !in (origArea * 0.88)..(origArea * 1.12)) return quad
+
+    // Guard: never accept a refinement that makes corner angles MORE skewed than the raw Hough quad!
+    fun maxCornerAngleErr(q: List<DoubleArray>): Double {
+      var worst = 0.0
+      for (i in 0 until 4) {
+        val prev = q[(i + 3) % 4]
+        val cur = q[i]
+        val next = q[(i + 1) % 4]
+        val v1x = prev[0] - cur[0]
+        val v1y = prev[1] - cur[1]
+        val v2x = next[0] - cur[0]
+        val v2y = next[1] - cur[1]
+        val denom = hypot(v1x, v1y) * hypot(v2x, v2y)
+        if (denom > 1e-3) {
+          val cosA = clampD((v1x * v2x + v1y * v2y) / denom, -1.0, 1.0)
+          val deg = Math.toDegrees(kotlin.math.acos(cosA))
+          worst = max(worst, abs(deg - 90.0))
+        }
+      }
+      return worst
+    }
+    val origSkew = maxCornerAngleErr(quad)
+    val refSkew = maxCornerAngleErr(nonNull)
+    return if (refSkew <= origSkew + 1.5) nonNull else quad
   }
 
   /**
