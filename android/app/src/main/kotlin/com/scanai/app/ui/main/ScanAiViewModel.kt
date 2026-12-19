@@ -290,7 +290,16 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       _uiState.update { it.copy(isProcessingImage = true, errorMessage = null) }
       try {
-        when (val imported = DocumentImportHelper.importDocument(ctx, uri)) {
+        when (
+          val imported =
+            DocumentImportHelper.importDocument(
+              context = ctx,
+              uri = uri,
+              onProgress = { cur, total ->
+                _uiState.update { it.copy(statusMessage = "Đang mở PDF: trang $cur/$total...") }
+              },
+            )
+        ) {
           is ImportedDocument.PdfPages -> {
             val newPages =
               imported.imagePaths.map { path ->

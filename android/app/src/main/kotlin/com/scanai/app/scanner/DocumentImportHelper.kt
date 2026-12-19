@@ -26,7 +26,12 @@ sealed interface ImportedDocument {
 
 object DocumentImportHelper {
 
-  suspend fun importDocument(context: Context, uri: Uri, maxPdfPages: Int = 10): ImportedDocument =
+  suspend fun importDocument(
+    context: Context,
+    uri: Uri,
+    maxPdfPages: Int = 200,
+    onProgress: ((currentPage: Int, totalPages: Int) -> Unit)? = null,
+  ): ImportedDocument =
     withContext(Dispatchers.IO) {
       val fileName = queryDisplayName(context, uri) ?: "TaiLieu"
       val mimeType = context.contentResolver.getType(uri).orEmpty().lowercase()
@@ -34,7 +39,7 @@ object DocumentImportHelper {
 
       when {
         mimeType.contains("pdf") || lowerName.endsWith(".pdf") -> {
-          importPdfAsImages(context, uri, fileName, maxPdfPages)
+          importPdfAsImages(context, uri, fileName, maxPdfPages, onProgress)
         }
         mimeType.contains("wordprocessingml") || lowerName.endsWith(".docx") -> {
           val text = extractDocxText(context, uri)
@@ -72,6 +77,7 @@ object DocumentImportHelper {
     uri: Uri,
     fileName: String,
     maxPages: Int,
+    onProgress: ((currentPage: Int, totalPages: Int) -> Unit)? = null,
   ): ImportedDocument.PdfPages {
     val scanDir = File(context.cacheDir, "scans").apply { mkdirs() }
     val pfd =
@@ -86,10 +92,18 @@ object DocumentImportHelper {
         totalCount = renderer.pageCount
         if (totalCount == 0) error("File PDF không có trang nào.")
         val limit = minOf(totalCount, maxPages)
+        val (targetWidth, jpegQuality) =
+          when {
+            limit > 50 -> 1240 to 82
+            limit > 15 -> 1400 to 86
+            else -> 1650 to 90
+          }
 
         for (i in 0 until limit) {
+          if (i == 0 || (i + 1) % 5 == 0 || i + 1 == limit) {
+            onProgress?.invoke(i + 1, limit)
+          }
           renderer.openPage(i).use { page ->
-            val targetWidth = 1650
             val scale = targetWidth.toFloat() / maxOf(page.width, 1)
             val width = (page.width * scale).toInt().coerceIn(800, 2200)
             val height = (page.height * scale).toInt().coerceIn(800, 3200)
@@ -101,7 +115,7 @@ object DocumentImportHelper {
 
             val outFile = File(scanDir, "pdf_${UUID.randomUUID()}_p${i + 1}.jpg")
             FileOutputStream(outFile).use { out ->
-              bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+              bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             }
             bitmap.recycle()
             paths.add(outFile.absolutePath)
