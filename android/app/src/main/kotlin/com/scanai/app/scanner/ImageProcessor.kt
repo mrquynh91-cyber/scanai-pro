@@ -51,7 +51,7 @@ object ImageProcessor {
     skipAutoCrop: Boolean = false,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
-      val bitmap = decodeSafeBitmap(originalPath, maxDim = 2400)
+      val bitmap = decodeSafeBitmap(originalPath, maxDim = 3200)
       try {
         val detected = if (skipAutoCrop) null else LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
         val validDetected = detected?.takeIf { it.confidence >= 0.45f }
@@ -68,7 +68,7 @@ object ImageProcessor {
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
                 strongDewarp = strongDewarpEnabled,
-                maxOutDim = 1800,
+                maxOutDim = 2600,
               ),
           )
         val outPath = saveBitmapToCache(context, rendered.bitmap)
@@ -156,7 +156,7 @@ object ImageProcessor {
 
       // Pass 2: Full-resolution render (1 Bitmap in memory at a time)
       originalPaths.mapIndexed { idx, path ->
-        val bitmap = decodeSafeBitmap(path, maxDim = 2400)
+        val bitmap = decodeSafeBitmap(path, maxDim = 3200)
         try {
           val cand = candidates[idx]
           val proposal = consensusProposals[idx]
@@ -175,7 +175,7 @@ object ImageProcessor {
                   sharpenText = sharpenTextEnabled,
                   straightenLines = dewarpEnabled,
                   strongDewarp = strongDewarpEnabled,
-                  maxOutDim = 1800,
+                  maxOutDim = 2600,
                 ),
             )
           val outPath = saveBitmapToCache(context, rendered.bitmap)
@@ -218,7 +218,7 @@ object ImageProcessor {
     manualTiltTop: Float = 0f,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
-      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 2400)
+      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 3200)
       try {
         val rendered =
           LichAmDocScannerEngine.renderWarpedDocument(
@@ -234,7 +234,7 @@ object ImageProcessor {
                 manualDeg = manualDeg,
                 manualArch = manualArch,
                 manualTiltTop = manualTiltTop,
-                maxOutDim = 1800,
+                maxOutDim = 2600,
               ),
           )
         var finalBmp = rendered.bitmap
@@ -328,7 +328,7 @@ object ImageProcessor {
     val scanDir = File(context.cacheDir, "scans").apply { mkdirs() }
     val outFile = File(scanDir, "proc_${UUID.randomUUID()}.jpg")
     FileOutputStream(outFile).use { out ->
-      bmp.compress(Bitmap.CompressFormat.JPEG, 94, out)
+      bmp.compress(Bitmap.CompressFormat.JPEG, 96, out)
     }
     return outFile.absolutePath
   }
