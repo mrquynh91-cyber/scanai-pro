@@ -870,6 +870,7 @@ object LichAmDocScannerEngine {
         var minEdgeRgbDiff = Double.POSITIVE_INFINITY
         var sumEdgeRgbDiff = 0.0
         var minEdgeGrad = Double.POSITIVE_INFINITY
+        var edgeInSkinCnt = 0
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
@@ -895,6 +896,7 @@ object LichAmDocScannerEngine {
             val iy2 = clampI((ey + ny * 6.0).roundToInt(), 0, h - 1)
             val i1 = iy1 * w + ix1
             val i2 = iy2 * w + ix2
+            if (isWarmSkinRgb(rB[i1].toInt(), gB[i1].toInt(), bB[i1].toInt())) edgeInSkinCnt++
             rgbDiffSum +=
               hypot(
                 (rB[i1] - rB[i2]).toDouble(),
@@ -974,6 +976,7 @@ object LichAmDocScannerEngine {
           if (err > maxAngleErrDeg) maxAngleErrDeg = err
         }
 
+        val edgeInSkinFrac = edgeInSkinCnt.toDouble() / 48.0
         val qScore =
           (sumEdgeRgbDiff / (4.0 * 140.0)) * 2.6 +
             (minEdgeRgbDiff / 120.0) * 1.8 +
@@ -981,9 +984,10 @@ object LichAmDocScannerEngine {
             min(1.0, stdL / 32.0) * 0.9 +
             min(ar, 0.55) * 1.2 -
             skinFrac * 2.5 -
+            edgeInSkinFrac * 4.5 -
             centerDist * 1.6 -
-            (maxAngleErrDeg / 10.0) * 0.45 -
-            (1.0 - minSym) * 0.55
+            (maxAngleErrDeg / 10.0) * 1.05 -
+            (1.0 - minSym) * 1.4
 
         if (qScore > bestScore) {
           bestScore = qScore
@@ -1038,17 +1042,11 @@ object LichAmDocScannerEngine {
     val my = quad.sumOf { it[1] } * 0.25
     val lines = Array(4) { DoubleArray(3) }
     val samples = 28
-    fun isPixelOutsideCard(fx: Double, fy: Double): Boolean {
+    fun isPixelWarmSkin(fx: Double, fy: Double): Boolean {
       val ix = fx.roundToInt().coerceIn(0, w - 1)
       val iy = fy.roundToInt().coerceIn(0, h - 1)
       val c = px[iy * w + ix]
-      val r = (c shr 16) and 0xFF
-      val g = (c shr 8) and 0xFF
-      val b = c and 0xFF
-      if (isWarmSkinRgb(r, g, b)) return true
-      // Dark background (black wallet, dark desk, shadow behind card) is never bright card border
-      val luma = (r * 77 + g * 150 + b * 29) shr 8
-      return luma < 78
+      return isWarmSkinRgb((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
     }
     for (k in 0 until 4) {
       val a = quad[k]
@@ -1068,10 +1066,9 @@ object LichAmDocScannerEngine {
         val t = 0.16 + 0.68 * si / (samples - 1)
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
-        // If the pixel 2px inside the initial Hough edge is still bare palm/finger skin OR dark
-        // wallet/desk background (e.g. further-away right side of a 3D-tilted card!), expand
-        // inward search to -18px so we snap cleanly onto the true slanted perspective edge!
-        val minD = if (isPixelOutsideCard(ex - nx * 2.0, ey - ny * 2.0)) -18 else -4
+        // ONLY check warm skin (NEVER luma < 78, which would falsely treat black text near the
+        // bottom border as dark background and cut off text!). Keep inward search bounded to -6px.
+        val minD = if (isPixelWarmSkin(ex - nx * 2.0, ey - ny * 2.0)) -6 else -3
         var bestD = 0
         var bestWeightedM = -1f
         var bestRawM = -1f
@@ -1080,11 +1077,10 @@ object LichAmDocScannerEngine {
           val gy = (ey + ny * d).roundToInt() - 1
           if (gx in 0 until innerW && gy in 0 until innerH) {
             val m = mags[gy * innerW + gx]
-            // Reject candidate edge points whose immediate interior (2px inward) is still skin or dark background
-            val insideIsOutside = isPixelOutsideCard(ex + nx * (d - 2.0), ey + ny * (d - 2.0))
-            val bgPenalty = if (insideIsOutside) 0.08f else 1.0f
-            val distPenalty = if (minD < -4) (1f - 0.015f * abs(d)) else (1f - 0.08f * abs(d))
-            val weighted = m * distPenalty * bgPenalty
+            val insideIsSkin = isPixelWarmSkin(ex + nx * (d - 2.0), ey + ny * (d - 2.0))
+            val skinPenalty = if (insideIsSkin) 0.12f else 1.0f
+            val distPenalty = 1f - 0.08f * abs(d)
+            val weighted = m * distPenalty * skinPenalty
             if (weighted > bestWeightedM) {
               bestWeightedM = weighted
               bestRawM = m
@@ -1156,9 +1152,7 @@ object LichAmDocScannerEngine {
       return worst
     }
     val refSkew = maxCornerAngleErr(nonNull)
-    // Allow genuine 3D perspective trapezoids (up to 18° corner tilt when one side of the card
-    // is further from the camera) so Homography stretches the shorter far edge to match the near edge!
-    return if (refSkew <= 18.0) nonNull else quad
+    return if (refSkew <= 12.0) nonNull else quad
   }
 
   /**
