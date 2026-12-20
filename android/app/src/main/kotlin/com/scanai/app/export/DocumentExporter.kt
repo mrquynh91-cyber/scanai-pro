@@ -430,7 +430,7 @@ object DocumentExporter {
     val firstPath = pages.firstOrNull()?.processedPath ?: return false
     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(firstPath, opts)
-    return opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth > opts.outHeight * 1.08f
+    return opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth > opts.outHeight * 1.12f
   }
 
   internal fun resolveDocumentLayout(
@@ -440,7 +440,7 @@ object DocumentExporter {
   ): DocumentLayout {
     val isLandscape =
       data.layout.orientation.equals("LANDSCAPE", ignoreCase = true) ||
-        (data.layout.blocks.isEmpty() && detectLandscapeFromPages(pages))
+        detectLandscapeFromPages(pages)
     val fontFamily =
       if (data.layout.fontFamily.isNotBlank()) resolveNormalizedFont(data.layout.fontFamily)
       else if (data.tables.isNotEmpty()) "Arial"
@@ -1383,6 +1383,7 @@ $sheetTags
       return docxParagraph("Không có nội dung", bold = false, sizeHalfPt = 22, fontFamily = fontFamily)
     }
     return buildString {
+      var lastEmittedTable = false
       blocks.forEach { block ->
         val szHalf = (block.fontSizePt.coerceIn(8, 28)) * 2
         // Skip standalone page-number paragraphs ("2", "3", ..., "9") from multi-page PDF headers
@@ -1391,6 +1392,15 @@ $sheetTags
             Regex("^\\d{1,3}$").matches(block.text.trim())
         ) {
           return@forEach
+        }
+        val isTableBlock =
+          block.type.equals("TWO_COLUMN", ignoreCase = true) ||
+            (block.type.equals("TABLE", ignoreCase = true) && block.tableTitle.isBlank())
+        // OOXML rule: two consecutive <w:tbl> elements without a <w:p> between them get merged
+        // into ONE single table by Microsoft Word (causing borderless TWO_COLUMN headers to inherit
+        // borders from the data TABLE right below!). Always separate consecutive tables with a thin <w:p>.
+        if (isTableBlock && lastEmittedTable) {
+          append("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"40\"/></w:pPr></w:p>\n")
         }
         when (block.type.uppercase()) {
           "TITLE" -> {
@@ -1640,6 +1650,9 @@ $sheetTags
             }
           }
         }
+        lastEmittedTable =
+          block.type.equals("TWO_COLUMN", ignoreCase = true) ||
+            block.type.equals("TABLE", ignoreCase = true)
       }
     }
   }

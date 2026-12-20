@@ -492,5 +492,17 @@ class DocumentExporterOoxmlTest {
     assertTrue("Expected native Word right-aligned dotted tab stop", xml.contains("w:leader=\"dot\"") && xml.contains("<w:tab/>"))
     assertTrue("Must not emit raw long dot strings that wrap in Word", !xml.contains("........"))
     assertTrue("Must strip literal [Image] placeholder in table cells", !xml.contains("[Image]") && xml.contains("Dell Product Registration"))
+
+    // Adjacent TWO_COLUMN followed by TABLE must have a separating <w:p> so Word never merges them!
+    val invoiceXml =
+      DocumentExporter.renderLayoutBlocksToWordXml(
+        listOf(
+          DocumentBlock(type = "TWO_COLUMN", leftLines = listOf("Tên khách hàng: A"), rightLines = listOf("STT: AO 97390")),
+          DocumentBlock(type = "TABLE", headers = listOf("STT", "Tên hàng", "Đơn giá"), rows = listOf(listOf("1", "Keyboard", "275.000,00"))),
+        ),
+        fontFamily = "Arial",
+        contentWidthDxa = 14570,
+      )
+    assertTrue("Expected spacer <w:p> between adjacent TWO_COLUMN and TABLE", invoiceXml.contains("</w:tbl>\n<w:p>") && !invoiceXml.contains("</w:tbl>\n<w:tbl>"))
   }
 }
