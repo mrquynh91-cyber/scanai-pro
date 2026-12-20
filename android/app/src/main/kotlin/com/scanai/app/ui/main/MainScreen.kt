@@ -379,8 +379,8 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
               }
-              IconButton(onClick = { openMultiPageScanner() }) {
-                Icon(Icons.Default.AddAPhoto, contentDescription = "Chụp thêm nhiều trang")
+              IconButton(onClick = { launchGoogleAiDocScanner() }) {
+                Icon(Icons.Default.AddAPhoto, contentDescription = "Quét thêm trang bằng AI")
               }
             }
             IconButton(onClick = { showSettingsDialog = true }) {
@@ -433,7 +433,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
             ScanTabContent(
               uiState = uiState,
               viewModel = viewModel,
-              onDirectCameraClick = { launchDirectCameraScan(batchMode = false) },
+              onDirectCameraClick = { launchGoogleAiDocScanner() },
               onGoogleAiScanClick = { launchGoogleAiDocScanner() },
               onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
@@ -604,7 +604,7 @@ private fun ScanTabContent(
         otherOrientationPageIndex = otherOrientIdx,
         otherOrientationFixDegrees = otherOrientIdx?.let { uiState.pages[it].orientationFixDegrees } ?: 0,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
-        onAddMorePages = onMlKitScanClick,
+        onAddMorePages = onGoogleAiScanClick,
         onQuickSavePdf = {
           if (uiState.pages.size <= 1) {
             viewModel.exportDocument(ExportFormat.PDF)
@@ -992,23 +992,9 @@ private fun EmptyScanHero(
           modifier = Modifier.fillMaxWidth().height(54.dp),
           shape = RoundedCornerShape(14.dp),
         ) {
-          Icon(Icons.Default.CameraAlt, contentDescription = null)
-          Spacer(Modifier.width(8.dp))
-          Text("SCAN ẢNH", fontWeight = FontWeight.Bold)
-        }
-        Button(
-          onClick = onGoogleAiScanClick,
-          modifier = Modifier.fillMaxWidth().height(50.dp),
-          shape = RoundedCornerShape(14.dp),
-          colors =
-            ButtonDefaults.buttonColors(
-              containerColor = Color(0xFF0F766E),
-              contentColor = Color.White,
-            ),
-        ) {
           Icon(Icons.Default.DocumentScanner, contentDescription = null)
           Spacer(Modifier.width(8.dp))
-          Text("Quét CCCD / Giấy tờ (AI chuẩn góc)", fontWeight = FontWeight.SemiBold)
+          Text("SCAN ẢNH AI (Tự bắt 4 góc)", fontWeight = FontWeight.Bold)
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(
