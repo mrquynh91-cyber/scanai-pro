@@ -982,8 +982,8 @@ object LichAmDocScannerEngine {
             min(ar, 0.55) * 1.2 -
             skinFrac * 2.5 -
             centerDist * 1.6 -
-            (maxAngleErrDeg / 10.0) * 1.65 -
-            (1.0 - minSym) * 2.2
+            (maxAngleErrDeg / 10.0) * 0.45 -
+            (1.0 - minSym) * 0.55
 
         if (qScore > bestScore) {
           bestScore = qScore
@@ -1069,8 +1069,9 @@ object LichAmDocScannerEngine {
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
         // If the pixel 2px inside the initial Hough edge is still bare palm/finger skin OR dark
-        // wallet/desk background, expand inward search to -12px to snap cleanly onto the card edge!
-        val minD = if (isPixelOutsideCard(ex - nx * 2.0, ey - ny * 2.0)) -12 else -3
+        // wallet/desk background (e.g. further-away right side of a 3D-tilted card!), expand
+        // inward search to -18px so we snap cleanly onto the true slanted perspective edge!
+        val minD = if (isPixelOutsideCard(ex - nx * 2.0, ey - ny * 2.0)) -18 else -4
         var bestD = 0
         var bestWeightedM = -1f
         var bestRawM = -1f
@@ -1081,8 +1082,8 @@ object LichAmDocScannerEngine {
             val m = mags[gy * innerW + gx]
             // Reject candidate edge points whose immediate interior (2px inward) is still skin or dark background
             val insideIsOutside = isPixelOutsideCard(ex + nx * (d - 2.0), ey + ny * (d - 2.0))
-            val bgPenalty = if (insideIsOutside) 0.10f else 1.0f
-            val distPenalty = if (minD < -3) (1f - 0.025f * abs(d)) else (1f - 0.10f * abs(d))
+            val bgPenalty = if (insideIsOutside) 0.08f else 1.0f
+            val distPenalty = if (minD < -4) (1f - 0.015f * abs(d)) else (1f - 0.08f * abs(d))
             val weighted = m * distPenalty * bgPenalty
             if (weighted > bestWeightedM) {
               bestWeightedM = weighted
@@ -1154,9 +1155,10 @@ object LichAmDocScannerEngine {
       }
       return worst
     }
-    val origSkew = maxCornerAngleErr(quad)
     val refSkew = maxCornerAngleErr(nonNull)
-    return if (refSkew <= origSkew + 1.5) nonNull else quad
+    // Allow genuine 3D perspective trapezoids (up to 18° corner tilt when one side of the card
+    // is further from the camera) so Homography stretches the shorter far edge to match the near edge!
+    return if (refSkew <= 18.0) nonNull else quad
   }
 
   /**
