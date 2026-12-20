@@ -248,6 +248,42 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
     }
   }
 
+  // Google ML Kit Deep-Learning Document & ID Card Scanner (CamScanner-grade live 4-corner AI)
+  val idCardAiScannerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+      if (result.resultCode == Activity.RESULT_OK) {
+        val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+        val uris = scanResult?.pages?.map { it.imageUri }.orEmpty()
+        if (uris.isNotEmpty()) {
+          viewModel.addScannedUris(
+            uris = uris,
+            defaultFilter = ScanFilterMode.ORIGINAL,
+            skipAutoCrop = true,
+          )
+        }
+      }
+    }
+
+  fun launchGoogleAiDocScanner() {
+    val activity = context.findActivity() ?: return
+    val options =
+      GmsDocumentScannerOptions.Builder()
+        .setGalleryImportAllowed(true)
+        .setPageLimit(20)
+        .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+        .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+        .build()
+
+    GmsDocumentScanning.getClient(options)
+      .getStartScanIntent(activity)
+      .addOnSuccessListener { intentSender ->
+        idCardAiScannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+      }
+      .addOnFailureListener {
+        launchDirectCameraScan(batchMode = false)
+      }
+  }
+
   val galleryLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(30)) { uris ->
       if (uris.isNotEmpty()) {
@@ -398,6 +434,7 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               uiState = uiState,
               viewModel = viewModel,
               onDirectCameraClick = { launchDirectCameraScan(batchMode = false) },
+              onGoogleAiScanClick = { launchGoogleAiDocScanner() },
               onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
               onGalleryClick = {
@@ -515,6 +552,7 @@ private fun ScanTabContent(
   uiState: ScanAiUiState,
   viewModel: ScanAiViewModel,
   onDirectCameraClick: () -> Unit,
+  onGoogleAiScanClick: () -> Unit,
   onMlKitScanClick: () -> Unit,
   onOpenFileClick: () -> Unit,
   onGalleryClick: () -> Unit,
@@ -522,6 +560,7 @@ private fun ScanTabContent(
   if (!uiState.hasAnyDocument) {
     EmptyScanHero(
       onDirectCameraClick = onDirectCameraClick,
+      onGoogleAiScanClick = onGoogleAiScanClick,
       onMlKitScanClick = onMlKitScanClick,
       onOpenFileClick = onOpenFileClick,
       onGalleryClick = onGalleryClick,
@@ -916,6 +955,7 @@ private fun ProcessingLogCard(
 @Composable
 private fun EmptyScanHero(
   onDirectCameraClick: () -> Unit,
+  onGoogleAiScanClick: () -> Unit,
   onMlKitScanClick: () -> Unit,
   onOpenFileClick: () -> Unit,
   onGalleryClick: () -> Unit,
@@ -955,6 +995,20 @@ private fun EmptyScanHero(
           Icon(Icons.Default.CameraAlt, contentDescription = null)
           Spacer(Modifier.width(8.dp))
           Text("SCAN ẢNH", fontWeight = FontWeight.Bold)
+        }
+        Button(
+          onClick = onGoogleAiScanClick,
+          modifier = Modifier.fillMaxWidth().height(50.dp),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = Color(0xFF0F766E),
+              contentColor = Color.White,
+            ),
+        ) {
+          Icon(Icons.Default.DocumentScanner, contentDescription = null)
+          Spacer(Modifier.width(8.dp))
+          Text("Quét CCCD / Giấy tờ (AI chuẩn góc)", fontWeight = FontWeight.SemiBold)
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(
