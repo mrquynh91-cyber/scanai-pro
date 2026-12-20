@@ -1902,10 +1902,12 @@ $sheetTags
     widthEmu: Long,
     heightEmu: Long,
     align: String = "CENTER",
+    spaceBefore: Int = 80,
+    spaceAfter: Int = 80,
   ): String {
     val jc = wordAlignVal(align)
     val safeName = escapeXml(name)
-    return """<w:p><w:pPr><w:jc w:val="$jc"/><w:spacing w:before="80" w:after="80"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$widthEmu" cy="$heightEmu"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="$docPrId" name="$safeName"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$docPrId" name="$safeName"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="$rId"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$widthEmu" cy="$heightEmu"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>""" + "\n"
+    return """<w:p><w:pPr><w:jc w:val="$jc"/><w:spacing w:before="$spaceBefore" w:after="$spaceAfter"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$widthEmu" cy="$heightEmu"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="$docPrId" name="$safeName"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="$docPrId" name="$safeName"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="$rId"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$widthEmu" cy="$heightEmu"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>""" + "\n"
   }
 
   private fun wordAlignVal(align: String): String =
@@ -2056,10 +2058,16 @@ $sheetTags
     val mediaName = "image$imgIdx.png"
     embeddedImages.add(DocxEmbeddedImage(rId, mediaName, pngBytes, cropW, cropH))
 
-    val colWidthEmu = (colWidthDxa - 120).coerceAtLeast(1800).toLong() * 635L
-    val bboxNormW = (max(bbox[1], bbox[3]) - min(bbox[1], bbox[3])).coerceIn(100, 550)
-    // Scale proportionally to column width (official stamp + signature is typically 55%-82% of half-page column)
-    val colPct = ((bboxNormW * 200) / 1000).coerceIn(45, 85)
+    val colWidthEmu = (colWidthDxa - 80).coerceAtLeast(1800).toLong() * 635L
+    // Size from the ACTUAL isolated stamp+signature aspect ratio (not Gemini's tight circle bbox)
+    // so a combined 36mm official round stamp + handwritten signature renders at true Decree 30 scale!
+    val aspect = cropW.toDouble() / max(1, cropH).toDouble()
+    val colPct =
+      when {
+        aspect >= 1.35 -> 90
+        aspect >= 1.15 -> 74
+        else -> 56
+      }
     var widthEmu = (colWidthEmu * colPct) / 100L
     var heightEmu = (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
     val maxHeightEmu = 2_400_000L // ~2.6 inches max inside signature cell
@@ -2075,6 +2083,8 @@ $sheetTags
       widthEmu = widthEmu,
       heightEmu = heightEmu,
       align = align,
+      spaceBefore = 0,
+      spaceAfter = 0,
     )
   }
 
@@ -2130,6 +2140,7 @@ $sheetTags
         }
       val lineItalic = if (isRecipientHeader) true else italic
       val lineSizeHalfPt = if (isRecipientHeader || isRecipientItem) min(sizeHalfPt, 20) else sizeHalfPt
+      val lineSpaceAfter = if (imageXml != null && i < lines.lastIndex) 10 else 30
       sb.append(
         docxParagraph(
           text = rawLine,
@@ -2138,7 +2149,7 @@ $sheetTags
           align = align,
           italic = lineItalic,
           fontFamily = fontFamily,
-          spaceAfter = 30,
+          spaceAfter = lineSpaceAfter,
         )
       )
     }
