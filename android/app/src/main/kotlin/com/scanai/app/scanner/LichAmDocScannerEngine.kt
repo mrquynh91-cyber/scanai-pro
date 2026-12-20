@@ -1038,11 +1038,17 @@ object LichAmDocScannerEngine {
     val my = quad.sumOf { it[1] } * 0.25
     val lines = Array(4) { DoubleArray(3) }
     val samples = 28
-    fun isPixelWarmSkin(fx: Double, fy: Double): Boolean {
+    fun isPixelOutsideCard(fx: Double, fy: Double): Boolean {
       val ix = fx.roundToInt().coerceIn(0, w - 1)
       val iy = fy.roundToInt().coerceIn(0, h - 1)
       val c = px[iy * w + ix]
-      return isWarmSkinRgb((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+      val r = (c shr 16) and 0xFF
+      val g = (c shr 8) and 0xFF
+      val b = c and 0xFF
+      if (isWarmSkinRgb(r, g, b)) return true
+      // Dark background (black wallet, dark desk, shadow behind card) is never bright card border
+      val luma = (r * 77 + g * 150 + b * 29) shr 8
+      return luma < 78
     }
     for (k in 0 until 4) {
       val a = quad[k]
@@ -1062,9 +1068,9 @@ object LichAmDocScannerEngine {
         val t = 0.16 + 0.68 * si / (samples - 1)
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
-        // If the pixel 2px inside the initial Hough edge is still bare palm/finger skin,
-        // expand the inward search to -10px so we snap cleanly onto the true card border!
-        val minD = if (isPixelWarmSkin(ex - nx * 2.0, ey - ny * 2.0)) -10 else -3
+        // If the pixel 2px inside the initial Hough edge is still bare palm/finger skin OR dark
+        // wallet/desk background, expand inward search to -12px to snap cleanly onto the card edge!
+        val minD = if (isPixelOutsideCard(ex - nx * 2.0, ey - ny * 2.0)) -12 else -3
         var bestD = 0
         var bestWeightedM = -1f
         var bestRawM = -1f
@@ -1073,11 +1079,11 @@ object LichAmDocScannerEngine {
           val gy = (ey + ny * d).roundToInt() - 1
           if (gx in 0 until innerW && gy in 0 until innerH) {
             val m = mags[gy * innerW + gx]
-            // Reject candidate edge points whose immediate interior (1.5px inward) is still warm skin
-            val insideIsSkin = isPixelWarmSkin(ex + nx * (d - 1.5), ey + ny * (d - 1.5))
-            val skinPenalty = if (insideIsSkin) 0.15f else 1.0f
-            val distPenalty = if (minD < -3) (1f - 0.03f * abs(d)) else (1f - 0.10f * abs(d))
-            val weighted = m * distPenalty * skinPenalty
+            // Reject candidate edge points whose immediate interior (2px inward) is still skin or dark background
+            val insideIsOutside = isPixelOutsideCard(ex + nx * (d - 2.0), ey + ny * (d - 2.0))
+            val bgPenalty = if (insideIsOutside) 0.10f else 1.0f
+            val distPenalty = if (minD < -3) (1f - 0.025f * abs(d)) else (1f - 0.10f * abs(d))
+            val weighted = m * distPenalty * bgPenalty
             if (weighted > bestWeightedM) {
               bestWeightedM = weighted
               bestRawM = m
