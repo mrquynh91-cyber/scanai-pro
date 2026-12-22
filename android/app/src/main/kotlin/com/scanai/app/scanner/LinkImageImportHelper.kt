@@ -18,6 +18,7 @@ sealed interface LinkImportResult {
     val imagePaths: List<String>,
     val sourceLabel: String,
     val skippedCount: Int = 0,
+    val partialHint: String? = null,
   ) : LinkImportResult
 
   data class PdfFile(
@@ -25,6 +26,11 @@ sealed interface LinkImportResult {
     val fileName: String,
   ) : LinkImportResult
 }
+
+internal data class FacebookExtractResult(
+  val urls: List<String>,
+  val declaredTotalCount: Int? = null,
+)
 
 /**
  * Extracts and downloads document/scan images (or PDFs) from public URLs:
@@ -40,13 +46,13 @@ object LinkImageImportHelper {
   private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-  /** JS snippet executed inside the fallback in-app WebView to collect all rendered high-res images. */
+  /** JS snippet executed inside the fallback in-app WebView to collect all rendered high-res images with dimensions. */
   const val WEBVIEW_EXTRACT_IMAGES_JS =
     """
     (function() {
-      var urls = [];
+      var items = [];
       var seen = {};
-      function addUrl(u) {
+      function addImg(u, w, h) {
         if (!u || typeof u !== 'string') return;
         u = u.trim();
         if (!u.startsWith('http://') && !u.startsWith('https://')) return;
@@ -54,7 +60,7 @@ object LinkImageImportHelper {
         if (low.indexOf('rsrc.php') !== -1 || low.indexOf('emoji.php') !== -1 || low.indexOf('/static/') !== -1) return;
         if (seen[u]) return;
         seen[u] = true;
-        urls.push(u);
+        items.push({ u: u, w: w, h: h });
       }
       var imgs = document.querySelectorAll('img');
       for (var i = 0; i < imgs.length; i++) {
@@ -62,10 +68,10 @@ object LinkImageImportHelper {
         var w = Math.max(img.naturalWidth || 0, img.width || 0);
         var h = Math.max(img.naturalHeight || 0, img.height || 0);
         if (w >= 260 && h >= 260) {
-          addUrl(img.currentSrc || img.src || img.getAttribute('data-src'));
+          addImg(img.currentSrc || img.src || img.getAttribute('data-src'), w, h);
         }
       }
-      return JSON.stringify(urls);
+      return JSON.stringify(items);
     })();
     """
 
@@ -144,13 +150,21 @@ object LinkImageImportHelper {
       if (lower.contains("facebook.com") || lower.contains("fb.com") || lower.contains("fb.watch")) {
         onProgress?.invoke("Đang quét ảnh tài liệu từ bài viết Facebook...")
         val html = fetchPageHtml(url)
-        val fbUrls = extractFacebookImageUrls(html)
-        if (fbUrls.isEmpty()) {
+        val extracted = extractFacebookImages(html)
+        if (extracted.urls.isEmpty()) {
           error(
             "Facebook yêu cầu đăng nhập hoặc chặn tải trực tiếp bài viết này. Hãy bấm 'Mở trình duyệt lấy ảnh' ngay bên dưới để nạp toàn bộ ảnh từ bài viết!"
           )
         }
-        return@withContext downloadImageUrls(context, fbUrls, "Facebook", onProgress)
+        val res = downloadImageUrls(context, extracted.urls, "Facebook", onProgress)
+        val totalDeclared = extracted.declaredTotalCount
+        val hint =
+          if (totalDeclared != null && totalDeclared > res.imagePaths.size) {
+            "Bài Facebook có $totalDeclared ảnh (tải nhanh được ${res.imagePaths.size} ảnh đầu). Để lấy đủ $totalDeclared ảnh, bấm icon Link → 'Mở trình duyệt lấy ảnh' và lướt qua các ảnh còn lại."
+          } else {
+            null
+          }
+        return@withContext res.copy(partialHint = hint)
       }
 
       // 6. Generic URL: inspect Content-Type first (could be image, PDF, or HTML page with images)
@@ -159,7 +173,13 @@ object LinkImageImportHelper {
         Request.Builder()
           .url(url)
           .header("User-Agent", DESKTOP_UA)
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
           .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
+          .header("Sec-Fetch-Dest", "document")
+          .header("Sec-Fetch-Mode", "navigate")
+          .header("Sec-Fetch-Site", "none")
+          .header("Sec-Fetch-User", "?1")
+          .header("Upgrade-Insecure-Requests", "1")
           .get()
           .build()
 
@@ -291,8 +311,13 @@ object LinkImageImportHelper {
       Request.Builder()
         .url(url)
         .header("User-Agent", DESKTOP_UA)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
         .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-User", "?1")
+        .header("Upgrade-Insecure-Requests", "1")
         .get()
         .build()
     client.newCall(req).execute().use { resp ->
@@ -405,52 +430,150 @@ object LinkImageImportHelper {
     return found.toList()
   }
 
-  internal fun extractFacebookImageUrls(html: String): List<String> {
-    val unescaped =
-      html
+  internal fun facebookPhotoDedupKey(url: String): String =
+    Regex("""/(\d+_\d+_\d+_[no]\.[a-z]+)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1) ?: url
+
+  internal fun extractFacebookImageUrls(html: String): List<String> = extractFacebookImages(html).urls
+
+  internal fun extractFacebookImages(html: String): FacebookExtractResult {
+    fun unescapeFbUrl(raw: String): String =
+      raw
         .replace("\\/", "/")
         .replace("\\u0025", "%")
         .replace("\\u0026", "&")
         .replace("&amp;", "&")
-    val found = LinkedHashSet<String>()
-    val seenFileKeys = HashSet<String>()
+        .trim()
 
-    fun addCandidate(rawUrl: String) {
-      val clean = rawUrl.trim()
-      val low = clean.lowercase()
-      if (!low.contains("fbcdn.net")) return
-      if (
-        low.contains("rsrc.php") ||
-          low.contains("emoji.php") ||
-          low.contains("s50x50") ||
-          low.contains("p50x50") ||
-          low.contains("s100x100") ||
-          low.contains("p100x100") ||
-          low.contains("s160x160") ||
-          low.contains("p160x160") ||
-          low.contains("cp0_dst-jpg_p") ||
-          low.contains("c0.0.")
-      ) {
-        return
-      }
-      // Deduplicate same Facebook photo across different CDN query params using the filename stem
-      val fileKey = Regex("""/(\d+_\d+_\d+_[no]\.[a-z]+)""", RegexOption.IGNORE_CASE).find(clean)?.groupValues?.get(1) ?: clean
-      if (seenFileKeys.add(fileKey)) {
-        found.add(clean)
+    fun isUsefulFbImage(url: String): Boolean {
+      val low = url.lowercase()
+      if (!low.contains("fbcdn.net")) return false
+      return !(low.contains("rsrc.php") ||
+        low.contains("emoji.php") ||
+        low.contains("s50x50") ||
+        low.contains("p50x50") ||
+        low.contains("s100x100") ||
+        low.contains("p100x100") ||
+        low.contains("s160x160") ||
+        low.contains("p160x160") ||
+        low.contains("cp0_dst-jpg_p") ||
+        low.contains("c0.0."))
+    }
+
+    // Tier 1: Target post's first "all_subattachments":{...} Relay JSON block (prefers full-res viewer_image)
+    val subIdx = html.indexOf("\"all_subattachments\":{")
+    if (subIdx >= 0) {
+      val braceStart = html.indexOf('{', subIdx)
+      val block = extractBalancedJsonObject(html, braceStart, maxLen = 120_000)
+      if (!block.isNullOrBlank()) {
+        val declaredCount = Regex(""""count"\s*:\s*(\d+)""").find(block)?.groupValues?.get(1)?.toIntOrNull()
+        val found = LinkedHashSet<String>()
+        val seenKeys = HashSet<String>()
+
+        // Prefer high-resolution viewer_image URIs first
+        Regex(""""viewer_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"""")
+          .findAll(block)
+          .forEach { m ->
+            val u = unescapeFbUrl(m.groupValues[1])
+            if (isUsefulFbImage(u) && seenKeys.add(facebookPhotoDedupKey(u))) {
+              found.add(u)
+            }
+          }
+
+        // Fall back to media.image URIs for any node without viewer_image
+        if (found.isEmpty()) {
+          Regex(""""image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"""")
+            .findAll(block)
+            .forEach { m ->
+              val u = unescapeFbUrl(m.groupValues[1])
+              if (isUsefulFbImage(u) && seenKeys.add(facebookPhotoDedupKey(u))) {
+                found.add(u)
+              }
+            }
+        }
+
+        if (found.isNotEmpty()) {
+          return FacebookExtractResult(
+            urls = found.toList(),
+            declaredTotalCount = declaredCount,
+          )
+        }
       }
     }
 
-    // Prefer full-res viewer_image / image URIs inside Facebook's embedded Relay JSON
+    // Tier 2: Single-photo post ("photo_image" or "viewer_image" in main Relay payload)
+    val singleFound = LinkedHashSet<String>()
+    val singleSeen = HashSet<String>()
+    Regex(""""(?:viewer_image|photo_image)"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"""")
+      .findAll(html)
+      .take(10)
+      .forEach { m ->
+        val u = unescapeFbUrl(m.groupValues[1])
+        if (isUsefulFbImage(u) && singleSeen.add(facebookPhotoDedupKey(u))) {
+          singleFound.add(u)
+        }
+      }
+    if (singleFound.isNotEmpty()) {
+      return FacebookExtractResult(urls = singleFound.toList())
+    }
+
+    // Tier 3: og:image / twitter:image meta tags (compact Facebook share shell pages)
+    val metaFound = LinkedHashSet<String>()
+    val metaSeen = HashSet<String>()
+    Regex("""<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+      .findAll(html)
+      .forEach { m ->
+        val u = unescapeFbUrl(m.groupValues[1])
+        if (isUsefulFbImage(u) && metaSeen.add(facebookPhotoDedupKey(u))) {
+          metaFound.add(u)
+        }
+      }
+    if (metaFound.isNotEmpty()) {
+      return FacebookExtractResult(urls = metaFound.toList())
+    }
+
+    // Tier 4: Generic scontent fallback
+    val unescaped = unescapeFbUrl(html)
+    val fallback = LinkedHashSet<String>()
+    val fallbackSeen = HashSet<String>()
     Regex("""https://scontent[^"'\s<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>\\]*)?""", RegexOption.IGNORE_CASE)
       .findAll(unescaped)
-      .forEach { addCandidate(it.value) }
+      .forEach { m ->
+        val u = m.value.trim()
+        if (isUsefulFbImage(u) && fallbackSeen.add(facebookPhotoDedupKey(u))) {
+          fallback.add(u)
+        }
+      }
+    return FacebookExtractResult(urls = fallback.toList())
+  }
 
-    // Fallback to og:image meta tag
-    Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-      .findAll(unescaped)
-      .forEach { addCandidate(it.groupValues[1]) }
-
-    return found.toList()
+  private fun extractBalancedJsonObject(source: String, startIndex: Int, maxLen: Int): String? {
+    if (startIndex < 0 || startIndex >= source.length || source[startIndex] != '{') return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    val limit = minOf(source.length, startIndex + maxLen)
+    for (i in startIndex until limit) {
+      val ch = source[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch == '\\') {
+          escaped = true
+        } else if (ch == '"') {
+          inString = false
+        }
+      } else {
+        when (ch) {
+          '"' -> inString = true
+          '{' -> depth++
+          '}' -> {
+            depth--
+            if (depth == 0) return source.substring(startIndex, i + 1)
+          }
+        }
+      }
+    }
+    return null
   }
 
   internal fun extractGenericWebImageUrls(html: String, baseUrl: String): List<String> {

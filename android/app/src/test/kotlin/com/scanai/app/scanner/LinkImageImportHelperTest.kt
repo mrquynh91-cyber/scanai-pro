@@ -73,6 +73,41 @@ class LinkImageImportHelperTest {
   }
 
   @Test
+  fun extractFacebookImages_prefersFirstAllSubattachmentsViewerImageAndIgnoresSidebar() {
+    val html =
+      """
+      {"all_subattachments":{"count":10,"nodes":[
+        {"media":{"image":{"uri":"https:\/\/scontent.fsgn5-3.fna.fbcdn.net\/v\/t39.99422-6\/111111_222222_333333_n.png?ctp=s590x590"},"viewer_image":{"height":1669,"width":1236,"uri":"https:\/\/scontent.fsgn5-3.fna.fbcdn.net\/v\/t39.99422-6\/111111_222222_333333_n.png?ctp=s1236x1669\u0026oe=AAA"}}},
+        {"media":{"image":{"uri":"https:\/\/scontent.fsgn5-18.fna.fbcdn.net\/v\/t39.99422-6\/444444_555555_666666_n.png?ctp=s590x590"},"viewer_image":{"height":1728,"width":1238,"uri":"https:\/\/scontent.fsgn5-18.fna.fbcdn.net\/v\/t39.99422-6\/444444_555555_666666_n.png?ctp=s1238x1728\u0026oe=BBB"}}}
+      ]}}
+      {"all_subattachments":{"count":3,"nodes":[
+        {"media":{"viewer_image":{"uri":"https:\/\/scontent.fsgn5-9.fna.fbcdn.net\/v\/t39.99422-6\/999999_888888_777777_n.png?ctp=s1200x1600"}}}
+      ]}}
+      """.trimIndent()
+
+    val res = LinkImageImportHelper.extractFacebookImages(html)
+    assertEquals(10, res.declaredTotalCount)
+    assertEquals(2, res.urls.size)
+    assertTrue(res.urls[0].contains("ctp=s1236x1669&oe=AAA"))
+    assertTrue(res.urls[1].contains("ctp=s1238x1728&oe=BBB"))
+  }
+
+  @Test
+  fun extractFacebookImages_fallsBackToOgImageOnCompactSharePage() {
+    val html =
+      """
+      <html><head>
+        <meta property="og:image" content="https://scontent.fsgn5-15.fna.fbcdn.net/v/t39.99422-6/971256730_29873545645616788_5214006493145425245_n.png?stp=dst-jpg_tt6&amp;ctp=p600x600" />
+      </head></html>
+      """.trimIndent()
+
+    val res = LinkImageImportHelper.extractFacebookImages(html)
+    assertNull(res.declaredTotalCount)
+    assertEquals(1, res.urls.size)
+    assertTrue(res.urls[0].contains("&ctp=p600x600"))
+  }
+
+  @Test
   fun extractFacebookImageUrls_unescapesFiltersAvatarsAndDeduplicates() {
     val html =
       """

@@ -43,10 +43,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -213,9 +215,41 @@ fun WebViewLinkImageExtractorDialog(
   var currentUrl by remember { mutableStateOf(initialUrl) }
   var isLoading by remember { mutableStateOf(true) }
   var feedbackMsg by remember {
-    mutableStateOf("Cuộn qua các ảnh tài liệu (đăng nhập nếu cần) rồi bấm 'Lấy ảnh'.")
+    mutableStateOf("Cuộn hoặc lướt qua tất cả các ảnh tài liệu (đăng nhập nếu cần) — app tự gom ảnh và hiện số lượng ở nút 'Lấy ảnh'.")
   }
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
+  // Accumulate unique photos across scrolls / Facebook lightbox slides, keeping highest-res URL per photo stem
+  val collectedByKey = remember { LinkedHashMap<String, Pair<String, Long>>() }
+  var collectedCount by remember { mutableStateOf(0) }
+
+  fun mergeExtractedItems(items: List<WebViewImageCandidate>) {
+    var changed = false
+    for (item in items) {
+      val key = LinkImageImportHelper.facebookPhotoDedupKey(item.url)
+      val area = item.width.toLong() * item.height.toLong()
+      val existing = collectedByKey[key]
+      if (existing == null || area > existing.second) {
+        collectedByKey[key] = item.url to area
+        changed = true
+      }
+    }
+    if (changed) {
+      collectedCount = collectedByKey.size
+    }
+  }
+
+  LaunchedEffect(webViewRef) {
+    while (true) {
+      delay(1200)
+      val wv = webViewRef ?: continue
+      wv.evaluateJavascript(LinkImageImportHelper.WEBVIEW_EXTRACT_IMAGES_JS) { rawResult ->
+        val items = parseJsImageCandidates(rawResult)
+        if (items.isNotEmpty()) {
+          mergeExtractedItems(items)
+        }
+      }
+    }
+  }
 
   DisposableEffect(Unit) {
     onDispose {
@@ -265,11 +299,12 @@ fun WebViewLinkImageExtractorDialog(
             Button(
               onClick = {
                 val wv = webViewRef ?: return@Button
-                feedbackMsg = "Đang quét tất cả ảnh văn bản trên trang..."
+                feedbackMsg = "Đang gom tất cả ảnh văn bản đã xem..."
                 wv.evaluateJavascript(LinkImageImportHelper.WEBVIEW_EXTRACT_IMAGES_JS) { rawResult ->
-                  val urls = parseJsStringArrayResult(rawResult)
+                  mergeExtractedItems(parseJsImageCandidates(rawResult))
+                  val urls = collectedByKey.values.map { it.first }
                   if (urls.isEmpty()) {
-                    feedbackMsg = "Chưa tìm thấy ảnh lớn trên trang. Hãy cuộn xuống cho ảnh hiện rõ rồi bấm lại!"
+                    feedbackMsg = "Chưa tìm thấy ảnh lớn trên trang. Hãy cuộn xuống hoặc mở xem ảnh rồi bấm lại!"
                   } else {
                     val cookies = runCatching { CookieManager.getInstance().getCookie(wv.url ?: currentUrl) }.getOrNull()
                     val hostLabel =
@@ -290,7 +325,10 @@ fun WebViewLinkImageExtractorDialog(
             ) {
               Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Lấy ảnh", fontWeight = FontWeight.SemiBold)
+              Text(
+                if (collectedCount > 0) "Lấy ảnh ($collectedCount)" else "Lấy ảnh",
+                fontWeight = FontWeight.SemiBold,
+              )
             }
           }
         }
@@ -351,7 +389,13 @@ fun WebViewLinkImageExtractorDialog(
   }
 }
 
-internal fun parseJsStringArrayResult(rawJsResult: String?): List<String> {
+internal data class WebViewImageCandidate(
+  val url: String,
+  val width: Int,
+  val height: Int,
+)
+
+internal fun parseJsImageCandidates(rawJsResult: String?): List<WebViewImageCandidate> {
   if (rawJsResult.isNullOrBlank() || rawJsResult == "null") return emptyList()
   return runCatching {
     val first = JSONTokener(rawJsResult).nextValue()
@@ -363,11 +407,22 @@ internal fun parseJsStringArrayResult(rawJsResult: String?): List<String> {
       }
     buildList {
       for (i in 0 until arr.length()) {
-        val u = arr.optString(i).trim()
-        if (u.startsWith("http://") || u.startsWith("https://")) {
-          add(u)
+        val elem = arr.opt(i)
+        when (elem) {
+          is org.json.JSONObject -> {
+            val u = elem.optString("u").trim()
+            if (u.startsWith("http://") || u.startsWith("https://")) {
+              add(WebViewImageCandidate(u, elem.optInt("w", 0), elem.optInt("h", 0)))
+            }
+          }
+          is String -> {
+            val u = elem.trim()
+            if (u.startsWith("http://") || u.startsWith("https://")) {
+              add(WebViewImageCandidate(u, 0, 0))
+            }
+          }
         }
       }
-    }.distinct()
+    }
   }.getOrDefault(emptyList())
 }

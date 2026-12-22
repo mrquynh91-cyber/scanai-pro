@@ -366,6 +366,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     imagePaths: List<String>,
     sourceLabel: String,
     skippedCount: Int = 0,
+    partialHint: String? = null,
   ) {
     val newPages =
       imagePaths.map { path ->
@@ -382,6 +383,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     val skipNote = if (skippedCount > 0) " (bỏ qua $skippedCount ảnh nhỏ/lỗi)" else ""
     val note = "Đã nạp ${newPages.size} ảnh từ $sourceLabel$skipNote! Chọn Lưu PDF, Word ảnh hoặc Chuyển Word nhanh."
     val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+    val logs = buildList {
+      add("$ts • ✅ $note")
+      if (!partialHint.isNullOrBlank()) {
+        add("$ts • 💡 $partialHint")
+      }
+    }
     _uiState.update { state ->
       state.copy(
         currentTab = AppBottomTab.SCAN,
@@ -394,9 +401,9 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         vectorErrorMessage = null,
         contractResult = null,
         translationResult = null,
-        statusMessage = note,
+        statusMessage = partialHint ?: note,
         errorMessage = null,
-        processingLogs = listOf("$ts • ✅ $note"),
+        processingLogs = logs,
       )
     }
   }
@@ -432,6 +439,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               imagePaths = result.imagePaths,
               sourceLabel = result.sourceLabel,
               skippedCount = result.skippedCount,
+              partialHint = result.partialHint,
             )
             onCompleted()
           }
