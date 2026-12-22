@@ -7,7 +7,10 @@ import androidx.navigation3.ui.NavDisplay
 import com.scanai.app.ui.main.MainScreen
 
 @Composable
-fun MainNavigation() {
+fun MainNavigation(
+  sharedLinkText: String? = null,
+  onSharedLinkConsumed: () -> Unit = {},
+) {
   val backStack = rememberNavBackStack(Main)
 
   NavDisplay(
@@ -16,7 +19,10 @@ fun MainNavigation() {
     entryProvider =
       entryProvider {
         entry<Main> {
-          MainScreen()
+          MainScreen(
+            sharedLinkText = sharedLinkText,
+            onSharedLinkConsumed = onSharedLinkConsumed,
+          )
         }
       },
   )

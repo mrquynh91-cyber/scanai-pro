@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Gavel
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -153,13 +154,31 @@ private tailrec fun Context.findActivity(): Activity? =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
+fun MainScreen(
+  viewModel: ScanAiViewModel = viewModel(),
+  sharedLinkText: String? = null,
+  onSharedLinkConsumed: () -> Unit = {},
+) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
   var showSettingsDialog by remember { mutableStateOf(false) }
   var smartPdfEditorUri by remember { mutableStateOf<android.net.Uri?>(null) }
   var smartPdfEditorFile by remember { mutableStateOf<File?>(null) }
+  var showImportLinkDialog by remember { mutableStateOf(false) }
+  var importLinkInitialText by remember { mutableStateOf("") }
+  var browserFallbackHintUrl by remember { mutableStateOf<String?>(null) }
+  var webViewExtractUrl by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(sharedLinkText) {
+    if (!sharedLinkText.isNullOrBlank()) {
+      viewModel.selectTab(AppBottomTab.SCAN)
+      importLinkInitialText = sharedLinkText
+      browserFallbackHintUrl = null
+      showImportLinkDialog = true
+      onSharedLinkConsumed()
+    }
+  }
 
   val quickEditPdfLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -375,6 +394,17 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
             IconButton(onClick = { quickEditPdfLauncher.launch(arrayOf("application/pdf")) }) {
               Icon(Icons.Default.Edit, contentDescription = "Sửa PDF")
             }
+            if (uiState.currentTab == AppBottomTab.SCAN) {
+              IconButton(
+                onClick = {
+                  importLinkInitialText = ""
+                  browserFallbackHintUrl = null
+                  showImportLinkDialog = true
+                }
+              ) {
+                Icon(Icons.Default.Link, contentDescription = "Nhập ảnh từ Link (FB / Drive / Photos)")
+              }
+            }
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
               IconButton(onClick = { launchDocumentFilePicker() }) {
                 Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
@@ -437,6 +467,11 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
               onGoogleAiScanClick = { launchGoogleAiDocScanner() },
               onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
+              onImportLinkClick = {
+                importLinkInitialText = ""
+                browserFallbackHintUrl = null
+                showImportLinkDialog = true
+              },
               onGalleryClick = {
                 galleryLauncher.launch(
                   PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -545,6 +580,52 @@ fun MainScreen(viewModel: ScanAiViewModel = viewModel()) {
       onInstall = { file -> viewModel.installDownloadedApk(file) },
     )
   }
+
+  if (showImportLinkDialog) {
+    ImportFromLinkDialog(
+      initialText = importLinkInitialText,
+      isBusy = uiState.isProcessingImage,
+      progressMessage = uiState.statusMessage,
+      browserFallbackHintUrl = browserFallbackHintUrl,
+      onDismiss = {
+        showImportLinkDialog = false
+        browserFallbackHintUrl = null
+      },
+      onImportDirect = { rawInput ->
+        browserFallbackHintUrl = null
+        viewModel.importFromLinkUrl(
+          rawInput = rawInput,
+          onCompleted = {
+            showImportLinkDialog = false
+            browserFallbackHintUrl = null
+          },
+          onSuggestBrowserFallback = { fallbackUrl ->
+            browserFallbackHintUrl = fallbackUrl
+          },
+        )
+      },
+      onOpenWebView = { url ->
+        showImportLinkDialog = false
+        browserFallbackHintUrl = null
+        webViewExtractUrl = url
+      },
+    )
+  }
+
+  webViewExtractUrl?.let { targetUrl ->
+    WebViewLinkImageExtractorDialog(
+      initialUrl = targetUrl,
+      onDismiss = { webViewExtractUrl = null },
+      onImagesExtracted = { urls, sourceLabel, cookies ->
+        webViewExtractUrl = null
+        viewModel.importImageUrlsFromWebView(
+          urls = urls,
+          sourceLabel = sourceLabel,
+          cookieHeader = cookies,
+        )
+      },
+    )
+  }
 }
 
 @Composable
@@ -555,6 +636,7 @@ private fun ScanTabContent(
   onGoogleAiScanClick: () -> Unit,
   onMlKitScanClick: () -> Unit,
   onOpenFileClick: () -> Unit,
+  onImportLinkClick: () -> Unit,
   onGalleryClick: () -> Unit,
 ) {
   if (!uiState.hasAnyDocument) {
@@ -563,6 +645,7 @@ private fun ScanTabContent(
       onGoogleAiScanClick = onGoogleAiScanClick,
       onMlKitScanClick = onMlKitScanClick,
       onOpenFileClick = onOpenFileClick,
+      onImportLinkClick = onImportLinkClick,
       onGalleryClick = onGalleryClick,
     )
   } else {
@@ -958,6 +1041,7 @@ private fun EmptyScanHero(
   onGoogleAiScanClick: () -> Unit,
   onMlKitScanClick: () -> Unit,
   onOpenFileClick: () -> Unit,
+  onImportLinkClick: () -> Unit,
   onGalleryClick: () -> Unit,
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1018,8 +1102,17 @@ private fun EmptyScanHero(
             Text("Nhiều trang", maxLines = 1, softWrap = false)
           }
         }
+        OutlinedButton(
+          onClick = onImportLinkClick,
+          modifier = Modifier.fillMaxWidth().height(48.dp),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(8.dp))
+          Text("Nhập từ Link (Facebook / Drive / Photos)", fontWeight = FontWeight.Medium)
+        }
         Text(
-          text = "Mẹo: Bấm \"Nhiều trang\" để chụp liên tiếp (hỗ trợ Thủ công & Tự động chụp), bấm Xong khi hoàn tất.",
+          text = "Mẹo: Dán link bài viết Facebook, Google Drive, Google Photos để tự nạp ảnh văn bản và xuất PDF / Word.",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

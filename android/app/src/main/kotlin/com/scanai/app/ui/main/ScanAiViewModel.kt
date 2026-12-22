@@ -40,6 +40,8 @@ import com.scanai.app.scanner.DocumentImportHelper
 import com.scanai.app.scanner.ImageProcessor
 import com.scanai.app.scanner.ImportedDocument
 import com.scanai.app.scanner.LichAmDocScannerEngine
+import com.scanai.app.scanner.LinkImageImportHelper
+import com.scanai.app.scanner.LinkImportResult
 import com.scanai.app.scanner.NormPoint
 import com.scanai.app.util.DeviceActionHelper
 import java.io.File
@@ -355,6 +357,170 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       } catch (e: Exception) {
         _uiState.update {
           it.copy(isProcessingImage = false, errorMessage = e.message ?: "Không thể mở tài liệu")
+        }
+      }
+    }
+  }
+
+  private fun applyLinkImportedImages(
+    imagePaths: List<String>,
+    sourceLabel: String,
+    skippedCount: Int = 0,
+  ) {
+    val newPages =
+      imagePaths.map { path ->
+        ScannedPage(
+          id = UUID.randomUUID().toString(),
+          originalPath = path,
+          processedPath = path,
+          filterMode = ScanFilterMode.ORIGINAL,
+          rotationDegrees = 0,
+          straightenSummary = "Ảnh nạp từ $sourceLabel",
+        )
+      }
+    sessionFilterMode = ScanFilterMode.ORIGINAL
+    val skipNote = if (skippedCount > 0) " (bỏ qua $skippedCount ảnh nhỏ/lỗi)" else ""
+    val note = "Đã nạp ${newPages.size} ảnh từ $sourceLabel$skipNote! Chọn Lưu PDF, Word ảnh hoặc Chuyển Word nhanh."
+    val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+    _uiState.update { state ->
+      state.copy(
+        currentTab = AppBottomTab.SCAN,
+        pages = newPages,
+        importedTextDoc = null,
+        selectedPageIndex = 0,
+        isProcessingImage = false,
+        aiResult = null,
+        vectorResult = null,
+        vectorErrorMessage = null,
+        contractResult = null,
+        translationResult = null,
+        statusMessage = note,
+        errorMessage = null,
+        processingLogs = listOf("$ts • ✅ $note"),
+      )
+    }
+  }
+
+  fun importFromLinkUrl(
+    rawInput: String,
+    onCompleted: () -> Unit = {},
+    onSuggestBrowserFallback: (String) -> Unit = {},
+  ) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+          currentTab = AppBottomTab.SCAN,
+          isProcessingImage = true,
+          errorMessage = null,
+          statusMessage = "Đang phân tích đường dẫn...",
+        )
+      }
+      try {
+        when (
+          val result =
+            LinkImageImportHelper.importFromInput(
+              context = ctx,
+              rawInput = rawInput,
+              onProgress = { msg ->
+                _uiState.update { it.copy(statusMessage = msg) }
+              },
+            )
+        ) {
+          is LinkImportResult.Images -> {
+            applyLinkImportedImages(
+              imagePaths = result.imagePaths,
+              sourceLabel = result.sourceLabel,
+              skippedCount = result.skippedCount,
+            )
+            onCompleted()
+          }
+          is LinkImportResult.PdfFile -> {
+            val imported =
+              DocumentImportHelper.importDocument(
+                context = ctx,
+                uri = Uri.fromFile(result.pdfFile),
+                onProgress = { cur, total ->
+                  _uiState.update { it.copy(statusMessage = "Đang mở PDF từ link: trang $cur/$total...") }
+                },
+              )
+            when (imported) {
+              is ImportedDocument.PdfPages -> {
+                applyLinkImportedImages(
+                  imagePaths = imported.imagePaths,
+                  sourceLabel = "PDF từ link (${result.fileName})",
+                )
+                onCompleted()
+              }
+              is ImportedDocument.WordText -> {
+                val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+                val wordNote = "Đã mở tài liệu từ link (${imported.extractedText.length} ký tự)."
+                _uiState.update { state ->
+                  state.copy(
+                    pages = emptyList(),
+                    importedTextDoc = ImportedTextDocument(result.fileName, imported.extractedText),
+                    selectedPageIndex = 0,
+                    isProcessingImage = false,
+                    aiResult = null,
+                    vectorResult = null,
+                    vectorErrorMessage = null,
+                    contractResult = null,
+                    translationResult = null,
+                    statusMessage = wordNote,
+                    processingLogs = listOf("$ts • ✅ $wordNote"),
+                  )
+                }
+                onCompleted()
+              }
+            }
+          }
+        }
+      } catch (e: Exception) {
+        val msg = e.message ?: "Không thể tải ảnh từ đường dẫn này."
+        _uiState.update { it.copy(isProcessingImage = false, errorMessage = msg) }
+        val firstUrl = LinkImageImportHelper.extractUrlsFromText(rawInput).firstOrNull()
+        if (!firstUrl.isNullOrBlank()) {
+          onSuggestBrowserFallback(firstUrl)
+        }
+      }
+    }
+  }
+
+  fun importImageUrlsFromWebView(
+    urls: List<String>,
+    sourceLabel: String = "Trình duyệt",
+    cookieHeader: String? = null,
+  ) {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+          currentTab = AppBottomTab.SCAN,
+          isProcessingImage = true,
+          errorMessage = null,
+          statusMessage = "Đang tải ${urls.size} ảnh từ $sourceLabel...",
+        )
+      }
+      try {
+        val res =
+          LinkImageImportHelper.downloadImageUrls(
+            context = ctx,
+            urls = urls,
+            sourceLabel = sourceLabel,
+            onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
+            cookieHeader = cookieHeader,
+          )
+        applyLinkImportedImages(
+          imagePaths = res.imagePaths,
+          sourceLabel = res.sourceLabel,
+          skippedCount = res.skippedCount,
+        )
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(
+            isProcessingImage = false,
+            errorMessage = e.message ?: "Không thể tải ảnh đã chọn từ trình duyệt.",
+          )
         }
       }
     }
