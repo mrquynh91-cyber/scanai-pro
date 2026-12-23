@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Settings
@@ -82,6 +83,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -163,6 +166,7 @@ fun MainScreen(
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
   var showSettingsDialog by remember { mutableStateOf(false) }
+  var showMoreToolsMenu by remember { mutableStateOf(false) }
   var smartPdfEditorUri by remember { mutableStateOf<android.net.Uri?>(null) }
   var smartPdfEditorFile by remember { mutableStateOf<File?>(null) }
   var showImportLinkDialog by remember { mutableStateOf(false) }
@@ -375,7 +379,12 @@ fun MainScreen(
         TopAppBar(
           title = {
             Column {
-              Text("ScanAI Pro", fontWeight = FontWeight.Bold)
+              Text(
+                "ScanAI Pro",
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
               Text(
                 when (uiState.currentTab) {
                   AppBottomTab.SCAN -> "Quét phẳng tài liệu & Kiểm lỗi Gemini AI"
@@ -386,31 +395,67 @@ fun MainScreen(
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           },
           colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
           actions = {
-            IconButton(onClick = { quickEditPdfLauncher.launch(arrayOf("application/pdf")) }) {
-              Icon(Icons.Default.Edit, contentDescription = "Sửa PDF")
-            }
-            if (uiState.currentTab == AppBottomTab.SCAN) {
-              IconButton(
-                onClick = {
-                  importLinkInitialText = ""
-                  browserFallbackHintUrl = null
-                  showImportLinkDialog = true
-                }
-              ) {
-                Icon(Icons.Default.Link, contentDescription = "Nhập ảnh từ Link (FB / Drive / Photos)")
-              }
-            }
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
-              IconButton(onClick = { launchDocumentFilePicker() }) {
-                Icon(Icons.Default.FolderOpen, contentDescription = "Mở file PDF / Word")
-              }
               IconButton(onClick = { launchGoogleAiDocScanner() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Quét thêm trang bằng AI")
+              }
+              Box {
+                IconButton(onClick = { showMoreToolsMenu = true }) {
+                  Icon(Icons.Default.MoreVert, contentDescription = "Thêm công cụ")
+                }
+                DropdownMenu(
+                  expanded = showMoreToolsMenu,
+                  onDismissRequest = { showMoreToolsMenu = false },
+                ) {
+                  DropdownMenuItem(
+                    text = { Text("Nhập ảnh từ Link (FB / Drive / Photos)") },
+                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+                    onClick = {
+                      showMoreToolsMenu = false
+                      importLinkInitialText = ""
+                      browserFallbackHintUrl = null
+                      showImportLinkDialog = true
+                    },
+                  )
+                  DropdownMenuItem(
+                    text = { Text("Mở file PDF / Word") },
+                    leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                    onClick = {
+                      showMoreToolsMenu = false
+                      launchDocumentFilePicker()
+                    },
+                  )
+                  DropdownMenuItem(
+                    text = { Text("Sửa PDF") },
+                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    onClick = {
+                      showMoreToolsMenu = false
+                      quickEditPdfLauncher.launch(arrayOf("application/pdf"))
+                    },
+                  )
+                }
+              }
+            } else {
+              IconButton(onClick = { quickEditPdfLauncher.launch(arrayOf("application/pdf")) }) {
+                Icon(Icons.Default.Edit, contentDescription = "Sửa PDF")
+              }
+              if (uiState.currentTab == AppBottomTab.SCAN) {
+                IconButton(
+                  onClick = {
+                    importLinkInitialText = ""
+                    browserFallbackHintUrl = null
+                    showImportLinkDialog = true
+                  }
+                ) {
+                  Icon(Icons.Default.Link, contentDescription = "Nhập ảnh từ Link (FB / Drive / Photos)")
+                }
               }
             }
             IconButton(onClick = { showSettingsDialog = true }) {

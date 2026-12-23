@@ -858,4 +858,48 @@ class LichAmDocScannerGuardsTest {
     assertTrue("TL.x=${c[0].x} near 0.15", c[0].x in 0.11f..0.18f)
     assertTrue("TR.x=${c[1].x} near 0.85", c[1].x in 0.82f..0.89f)
   }
+
+  @Test
+  fun fullPipelineKeepsCompleteWhiteA4InBlueFolderWithYellowClipInsteadOfHalfPageSlice() {
+    // Reproduces media_1798037174725_ef17f5ec.jpg: dark desk + light-blue folder flap at top-left
+    // + full portrait white A4 sheet (x=28..226, y=34..312) with yellow left fastener (x=24..38, y=120..202),
+    // dense black text in top half (y=52..170), and signature/QR in bottom half (y=190..300).
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            // Yellow fastener clip along left edge of paper
+            x in 24..38 && y in 120..202 -> Triple(225, 190, 42)
+            // Full white A4 sheet
+            x in 28..226 && y in 34..312 -> {
+              val topTextBlock = y in 52..170 && y % 9 in 0..2 && x in 46..204
+              val bottomSigAndQr =
+                (y in 192..232 && y % 10 in 0..2 && x in 140..204) ||
+                  (x in 38..66 && y in 262..290 && ((x + y) % 4 == 0)) ||
+                  (y in 292..302 && y % 5 == 0 && x in 38..148)
+              if (topTextBlock || bottomSigAndQr) Triple(42, 42, 45) else Triple(205, 206, 208)
+            }
+            // Light-blue folder flap at top-left extending to edge
+            x < 180 && y < 34 -> Triple(162, 169, 186)
+            x < 28 && y < 312 -> Triple(138, 148, 172)
+            // Dark desk background at top-right / outer border
+            else -> Triple(52, 54, 58)
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected full-pipeline detector to detect white A4 document", res != null)
+    val c = res!!.corners
+    assertTrue("TL.y=${c[0].y} should be <= 0.16", c[0].y <= 0.16f)
+    assertTrue("BR.y=${c[2].y} must keep bottom half (>= 0.90), not slice at ~0.54!", c[2].y >= 0.90f)
+    assertTrue("BL.y=${c[3].y} must keep bottom half (>= 0.90), not slice at ~0.54!", c[3].y >= 0.90f)
+    assertTrue("areaRatio=${res.areaRatio} must be >= 0.58", res.areaRatio >= 0.58f)
+  }
 }

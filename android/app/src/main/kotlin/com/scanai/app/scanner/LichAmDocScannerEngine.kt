@@ -480,6 +480,15 @@ object LichAmDocScannerEngine {
     val px = IntArray(w * h)
     small.getPixels(px, 0, w, 0, 0, w, h)
     if (small !== source) small.recycle()
+    return detectPaperCornersFromPixels(px, w, h)
+  }
+
+  internal fun detectPaperCornersFromPixels(
+    px: IntArray,
+    w: Int,
+    h: Int,
+  ): PaperDetectionResult? {
+    if (w < 40 || h < 40 || px.size < w * h) return null
 
     // 1. Estimate dark/desk background RGB using 20th-percentile of outer 6% frame.
     //    Using 20th percentile (instead of median) ensures that even when paper touches 3 edges
@@ -598,14 +607,28 @@ object LichAmDocScannerEngine {
         p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
       } ?: 4
     val curSkinFrac = if (curBest != null) estimateQuadSkinFraction(px, w, h, curBest.corners) else 1.0
+    val isWhiteDocument = curBest != null && centerColoredFrac < 0.18 && curSkinFrac <= 0.15
     if (curBest == null || curBorderTouches >= 2 || curSkinFrac > 0.20 || centerColoredFrac >= 0.25) {
       val rgbCard = detectCardCornersRgbHough(px, lumaArr, w, h)
       if (rgbCard != null) {
+        val rgbBorderTouches =
+          rgbCard.corners.count { p ->
+            p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
+          }
         val rgbBeatsCurrent =
-          curBest == null ||
-            curSkinFrac > 0.20 ||
-            curBorderTouches >= 2 ||
-            (centerColoredFrac >= 0.25 && rgbCard.confidence >= curBest.confidence + 0.03f)
+          when {
+            curBest == null || curSkinFrac > 0.20 -> true
+            centerColoredFrac >= 0.25 ->
+              curBorderTouches >= 2 || rgbCard.confidence >= curBest.confidence + 0.03f
+            isWhiteDocument ->
+              rgbCard.areaRatio >= curBest.areaRatio * 0.75f &&
+                rgbCard.confidence >= curBest.confidence &&
+                rgbBorderTouches < curBorderTouches
+            else ->
+              rgbCard.areaRatio >= curBest.areaRatio * 0.75f &&
+                rgbCard.confidence >= curBest.confidence &&
+                rgbBorderTouches < curBorderTouches
+          }
         if (rgbBeatsCurrent) {
           return rgbCard
         }
@@ -913,6 +936,74 @@ object LichAmDocScannerEngine {
           if (avgGrad < minEdgeGrad) minEdgeGrad = avgGrad
         }
         if (minEdgeRgbDiff < 36.0 || minEdgeGrad < 26.0) continue
+
+        // Reject candidate edges that slice straight through the middle of a continuous white paper sheet
+        // (e.g. blank gap between a text block and signature/footer on an A4 document).
+        // Colored ID cards (CCCD/GPLX) have higher saturation or darker hand/desk outside so remain unaffected.
+        var slicesWhitePaper = false
+        for (k in 0 until 4) {
+          val a = ordered[k]
+          val b = ordered[(k + 1) % 4]
+          val dx = b[0] - a[0]
+          val dy = b[1] - a[1]
+          val elen = max(1.0, hypot(dx, dy))
+          var nx = dy / elen
+          var ny = -dx / elen
+          if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+            nx = -nx
+            ny = -ny
+          }
+          var inCnt = 0
+          var inWhiteCnt = 0
+          var inLumaSum = 0.0
+          var outCnt = 0
+          var outWhiteCnt = 0
+          var outLumaSum = 0.0
+          val cSamples = 6
+          for (si in 0 until cSamples) {
+            val t = 0.15 + 0.70 * si / (cSamples - 1)
+            val ex = a[0] + t * dx
+            val ey = a[1] + t * dy
+            val ix = clampI((ex - nx * 6.0).roundToInt(), 0, w - 1)
+            val iy = clampI((ey - ny * 6.0).roundToInt(), 0, h - 1)
+            val inIdx = iy * w + ix
+            val ir = rB[inIdx]
+            val ig = gB[inIdx]
+            val ib = bB[inIdx]
+            val inLuma = 0.299 * ir + 0.587 * ig + 0.114 * ib
+            val inSat = max(ir, max(ig, ib)) - min(ir, min(ig, ib))
+            inCnt++
+            inLumaSum += inLuma
+            if (inLuma >= 150.0 && inSat <= 20f) inWhiteCnt++
+
+            for (dOut in doubleArrayOf(10.0, 18.0)) {
+              val ox = (ex + nx * dOut).roundToInt()
+              val oy = (ey + ny * dOut).roundToInt()
+              if (ox in 0 until w && oy in 0 until h) {
+                val outIdx = oy * w + ox
+                val orr = rB[outIdx]
+                val og = gB[outIdx]
+                val ob = bB[outIdx]
+                val outLuma = 0.299 * orr + 0.587 * og + 0.114 * ob
+                val outSat = max(orr, max(og, ob)) - min(orr, min(og, ob))
+                outCnt++
+                outLumaSum += outLuma
+                if (outLuma >= 145.0 && outSat <= 22f) outWhiteCnt++
+              }
+            }
+          }
+          if (
+            inCnt >= 6 &&
+              outCnt >= 12 &&
+              inWhiteCnt >= 4 &&
+              outWhiteCnt >= 9 &&
+              abs(inLumaSum / inCnt - outLumaSum / outCnt) <= 30.0
+          ) {
+            slicesWhitePaper = true
+            break
+          }
+        }
+        if (slicesWhitePaper) continue
 
         // Interior content check: must have real document/card detail (rejects blank tile floor!)
         // and low warm-skin fraction (rejects hand-merged boxes!)
@@ -1579,14 +1670,17 @@ object LichAmDocScannerEngine {
         }
       // Guard: if Stage-1 already isolated a clean solid rectangular sheet (bestCandRect >= 0.86),
       // NEVER let Stage-2 Hough slice off a smaller sub-rectangle (e.g. snapping onto an internal
-      // vertical table divider inside an EMS form)!
+      // vertical table divider inside an EMS form) — unless Stage-1 bled onto more frame borders
+      // than Hough and Hough still keeps >= 58% of Stage-1's area!
       val houghIsSmallerSubcropOfCleanS1 =
-        bestCandRect >= 0.86 && houghResult.areaRatio < s1AreaRatio * 0.82f
+        bestCandRect >= 0.86 &&
+          ((s1BorderTouches <= houghBorderTouches && houghResult.areaRatio < s1AreaRatio * 0.82f) ||
+            houghResult.areaRatio < s1AreaRatio * 0.58f)
       // Prefer Stage-2 Hough when Stage-1 merged multiple papers into an L-shape (bestCandRect < 0.88),
       // OR Stage-1 touches frame edges while Hough found a comparable-size complete sheet.
       val houghCleaner =
         !houghIsSmallerSubcropOfCleanS1 &&
-          ((s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.82f) ||
+          ((s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.80f) ||
             bestCandRect < 0.88 ||
             houghResult.confidence >= bestCandRect.toFloat() + 0.06f)
       if (houghCleaner) {
