@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -117,6 +118,7 @@ fun GeminiChatTabContent(
   var contextMenuExpanded by remember { mutableStateOf(false) }
   var showSaveDialog by remember { mutableStateOf(false) }
   var showHistoryDialog by remember { mutableStateOf(false) }
+  var reportingMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
   // In-app voice dictation into chat box (identical philosophy to Hiểu Đơn: never auto-sends)
   val voiceRecorder = remember(context) { MeetingAudioRecorder(context) }
@@ -434,6 +436,7 @@ fun GeminiChatTabContent(
               DeviceActionHelper.copyToClipboard(context, "Gemini AI", msg.text)
               viewModel.showInfoMessage("Đã sao chép câu trả lời.")
             },
+            onReport = { reportingMessage = msg },
           )
         }
         item(key = "save_chat_row") {
@@ -676,10 +679,50 @@ fun GeminiChatTabContent(
       onDelete = { id -> viewModel.deleteSavedChatSession(id) },
     )
   }
+  reportingMessage?.let { targetMsg ->
+    val reasons =
+      listOf(
+        "Thông tin sai lệch / không chính xác",
+        "Nội dung không phù hợp / nhạy cảm",
+        "Lỗi hiển thị / định dạng",
+      )
+    AlertDialog(
+      onDismissRequest = { reportingMessage = null },
+      title = { Text("Báo cáo nội dung AI", fontWeight = FontWeight.Bold) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text = "Chọn lý do báo cáo câu trả lời AI này:",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          reasons.forEach { reason ->
+            OutlinedButton(
+              onClick = {
+                viewModel.reportAiMessage(targetMsg.id, reason)
+                reportingMessage = null
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(reason)
+            }
+          }
+        }
+      },
+      confirmButton = {},
+      dismissButton = {
+        TextButton(onClick = { reportingMessage = null }) { Text("Đóng") }
+      },
+    )
+  }
 }
 
 @Composable
-private fun GeminiChatBubble(msg: ChatMessage, onCopy: () -> Unit) {
+private fun GeminiChatBubble(
+  msg: ChatMessage,
+  onCopy: () -> Unit,
+  onReport: () -> Unit = {},
+) {
   val alignment = if (msg.isUser) Alignment.CenterEnd else Alignment.CenterStart
   val bubbleColor =
     if (msg.isUser) MaterialTheme.colorScheme.primary
@@ -717,15 +760,31 @@ private fun GeminiChatBubble(msg: ChatMessage, onCopy: () -> Unit) {
         if (!msg.isUser) {
           Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
           ) {
-            IconButton(onClick = onCopy, modifier = Modifier.size(26.dp)) {
-              Icon(
-                Icons.Default.ContentCopy,
-                contentDescription = "Sao chép",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(15.dp),
-              )
+            Text(
+              text = "AI chỉ mang tính tham khảo",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              IconButton(onClick = onReport, modifier = Modifier.size(26.dp)) {
+                Icon(
+                  Icons.Default.Flag,
+                  contentDescription = "Báo cáo nội dung AI",
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(15.dp),
+                )
+              }
+              IconButton(onClick = onCopy, modifier = Modifier.size(26.dp)) {
+                Icon(
+                  Icons.Default.ContentCopy,
+                  contentDescription = "Sao chép",
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(15.dp),
+                )
+              }
             }
           }
         }

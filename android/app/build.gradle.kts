@@ -23,8 +23,8 @@ fun readConfig(name: String, defaultValue: String = ""): String {
   return readRawConfig(name, defaultValue).replace("\"", "\\\"")
 }
 
-val appVersionName = readConfig("APP_VERSION_NAME", "1.2.54")
-val appVersionCode = readConfig("APP_VERSION_CODE", "71").toIntOrNull() ?: 71
+val appVersionName = readConfig("APP_VERSION_NAME", "1.2.55")
+val appVersionCode = readConfig("APP_VERSION_CODE", "72").toIntOrNull() ?: 72
 
 android {
   namespace = "com.scanai.app"
@@ -32,7 +32,7 @@ android {
   defaultConfig {
     applicationId = "com.scanai.app"
     minSdk = 26
-    targetSdk = 35
+    targetSdk = 36
     versionCode = appVersionCode
     versionName = appVersionName
 
@@ -45,10 +45,30 @@ android {
     buildConfigField("String", "GEMINI_PROXY_TOKEN", "\"${readConfig("GEMINI_PROXY_TOKEN")}\"")
     buildConfigField(
       "String",
-      "GITHUB_OTA_REPO",
-      "\"${readConfig("GITHUB_OTA_REPO", "mrquynh91-cyber/scanai-pro")}\"",
+      "PRIVACY_POLICY_URL",
+      "\"${readConfig("PRIVACY_POLICY_URL", "https://github.com/mrquynh91-cyber/scanai-pro/blob/main/PRIVACY_POLICY.md")}\"",
     )
-    buildConfigField("String", "GITHUB_OTA_TOKEN", "\"${readConfig("GITHUB_OTA_TOKEN")}\"")
+  }
+
+  flavorDimensions += "distribution"
+  productFlavors {
+    create("direct") {
+      dimension = "distribution"
+      buildConfigField("boolean", "IS_PLAY_STORE_BUILD", "false")
+      buildConfigField(
+        "String",
+        "GITHUB_OTA_REPO",
+        "\"${readConfig("GITHUB_OTA_REPO", "mrquynh91-cyber/scanai-pro")}\"",
+      )
+      buildConfigField("String", "GITHUB_OTA_TOKEN", "\"${readConfig("GITHUB_OTA_TOKEN")}\"")
+    }
+    create("play") {
+      dimension = "distribution"
+      applicationId = readConfig("PLAY_APPLICATION_ID", "vn.quynh.scanaipro")
+      buildConfigField("boolean", "IS_PLAY_STORE_BUILD", "true")
+      buildConfigField("String", "GITHUB_OTA_REPO", "\"\"")
+      buildConfigField("String", "GITHUB_OTA_TOKEN", "\"\"")
+    }
   }
 
   signingConfigs {

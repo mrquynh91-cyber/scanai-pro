@@ -146,8 +146,11 @@ object LinkImageImportHelper {
         return@withContext downloadImageUrls(context, photoUrls, "Google Photos", onProgress)
       }
 
-      // 5. Facebook post / album / share link
+      // 5. Facebook post / album / share link (disabled on Google Play flavor for third-party ToS compliance)
       if (lower.contains("facebook.com") || lower.contains("fb.com") || lower.contains("fb.watch")) {
+        if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+          error("Phiên bản CH Play chỉ hỗ trợ nhập từ Google Drive, Google Photos và đường dẫn ảnh/PDF công khai trực tiếp.")
+        }
         onProgress?.invoke("Đang quét ảnh tài liệu từ bài viết Facebook...")
         val html = fetchPageHtml(url)
         val extracted = extractFacebookImages(html)

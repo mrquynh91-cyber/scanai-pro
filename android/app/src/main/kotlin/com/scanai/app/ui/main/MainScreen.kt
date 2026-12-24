@@ -579,6 +579,7 @@ fun MainScreen(
       onCancelOtaDownload = { rel -> viewModel.cancelOtaDownload(rel) },
       onOpenOtaInBrowser = { rel -> viewModel.openOtaInBrowser(rel) },
       onInstallOtaApk = { file -> viewModel.installDownloadedApk(file) },
+      onClearAllLocalData = { viewModel.clearAllLocalData() },
       onDismiss = { showSettingsDialog = false },
       onSave = { model, url, token, personalKey ->
         viewModel.updateBackendConfig(model, url, token, personalKey)
@@ -616,7 +617,7 @@ fun MainScreen(
     )
   }
 
-  if (uiState.showOtaStartupPrompt) {
+  if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD && uiState.showOtaStartupPrompt) {
     OtaStartupUpdateDialog(
       otaState = uiState.otaState,
       onDismiss = { viewModel.dismissOtaStartupPrompt() },
@@ -2378,9 +2379,12 @@ private fun BackendSettingsDialog(
   onCancelOtaDownload: (com.scanai.app.ota.OtaReleaseInfo) -> Unit,
   onOpenOtaInBrowser: (com.scanai.app.ota.OtaReleaseInfo) -> Unit,
   onInstallOtaApk: (File) -> Unit,
+  onClearAllLocalData: () -> Unit,
   onDismiss: () -> Unit,
   onSave: (String, String, String, String) -> Unit,
 ) {
+  val context = LocalContext.current
+  var showConfirmClearData by remember { mutableStateOf(false) }
   var selectedModel by remember { mutableStateOf(currentModel) }
   var apiKeyInput by remember { mutableStateOf(currentPersonalKey) }
   var proxyUrlInput by remember {
@@ -2603,22 +2607,95 @@ private fun BackendSettingsDialog(
           Text("Lưu cấu hình Gemini", fontWeight = FontWeight.SemiBold)
         }
 
+        if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+          HorizontalDivider(color = Color(0xFFE2E8F0))
+
+          // OTA Updater Section (GitHub Releases — disabled on Google Play flavor)
+          OtaSettingsSection(
+            currentSource = otaSource,
+            currentToken = otaToken,
+            autoCheck = autoCheckOta,
+            otaState = otaState,
+            onSaveOtaConfig = onSaveOtaConfig,
+            onCheckNow = onCheckOtaNow,
+            onDownloadRelease = onDownloadOta,
+            onCancelDownload = onCancelOtaDownload,
+            onOpenInBrowser = onOpenOtaInBrowser,
+            onInstallApk = onInstallOtaApk,
+          )
+        }
+
         HorizontalDivider(color = Color(0xFFE2E8F0))
 
-        // OTA Updater Section (GitHub Releases + ota-manifest.json)
-        OtaSettingsSection(
-          currentSource = otaSource,
-          currentToken = otaToken,
-          autoCheck = autoCheckOta,
-          otaState = otaState,
-          onSaveOtaConfig = onSaveOtaConfig,
-          onCheckNow = onCheckOtaNow,
-          onDownloadRelease = onDownloadOta,
-          onCancelDownload = onCancelOtaDownload,
-          onOpenInBrowser = onOpenOtaInBrowser,
-          onInstallApk = onInstallOtaApk,
-        )
+        // Privacy Policy, AI Disclaimer & Local Data Control (Google Play compliance)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text = "Quyền riêng tư & An toàn AI",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFF0F172A),
+          )
+          Text(
+            text =
+              "Kết quả từ các tính năng AI (Soi hợp đồng, Kiểm tra phép tính, Dịch thuật, Biên bản họp, Hỏi đáp) chỉ mang tính tham khảo, không thay thế tư vấn pháp lý hay chuyên môn.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xFF475569),
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedButton(
+              onClick = {
+                runCatching {
+                  val intent =
+                    android.content.Intent(
+                      android.content.Intent.ACTION_VIEW,
+                      android.net.Uri.parse(com.scanai.app.BuildConfig.PRIVACY_POLICY_URL),
+                    )
+                  context.startActivity(intent)
+                }
+              },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Text("Chính sách riêng tư", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+              onClick = { showConfirmClearData = true },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626)),
+            ) {
+              Text("Xóa dữ liệu máy", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+          }
+        }
       }
     }
+  }
+
+  if (showConfirmClearData) {
+    AlertDialog(
+      onDismissRequest = { showConfirmClearData = false },
+      title = { Text("Xóa toàn bộ dữ liệu trên máy?", fontWeight = FontWeight.Bold) },
+      text = {
+        Text("Toàn bộ ảnh scan tạm và lịch sử trò chuyện AI đã lưu cục bộ sẽ bị xóa khỏi thiết bị.")
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showConfirmClearData = false
+            onClearAllLocalData()
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+        ) {
+          Text("Xóa tất cả")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showConfirmClearData = false }) { Text("Hủy") }
+      },
+    )
   }
 }

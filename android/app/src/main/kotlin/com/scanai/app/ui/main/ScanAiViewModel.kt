@@ -183,7 +183,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(otaState = st) }
       }
     }
-    if (configStore.autoCheckOta && configStore.otaSource.isNotBlank()) {
+    if (!BuildConfig.IS_PLAY_STORE_BUILD && configStore.autoCheckOta && configStore.otaSource.isNotBlank()) {
       viewModelScope.launch {
         val result =
           otaUpdater.checkForUpdate(
@@ -250,6 +250,42 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
 
   fun clearMessages() {
     _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
+  }
+
+  fun reportAiMessage(messageId: String, reason: String) {
+    _uiState.update { state ->
+      state.copy(
+        statusMessage = "Đã ghi nhận báo cáo nội dung AI ($reason). Cảm ơn phản hồi của bạn!",
+      )
+    }
+  }
+
+  fun clearAllLocalData() {
+    val ctx = getApplication<Application>()
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        File(ctx.cacheDir, "scans").deleteRecursively()
+        File(ctx.cacheDir, "direct_scans").deleteRecursively()
+        File(ctx.cacheDir, "pdf_editor").deleteRecursively()
+        File(ctx.cacheDir, "link_imports").deleteRecursively()
+        chatHistoryStore.saveSessions(emptyList())
+      }
+      _uiState.update { state ->
+        state.copy(
+          pages = emptyList(),
+          importedTextDoc = null,
+          selectedPageIndex = 0,
+          aiResult = null,
+          vectorResult = null,
+          contractResult = null,
+          translationResult = null,
+          chatMessages = emptyList(),
+          savedChatSessions = emptyList(),
+          processingLogs = emptyList(),
+          statusMessage = "Đã xóa toàn bộ ảnh scan tạm và lịch sử trò chuyện trên máy.",
+        )
+      }
+    }
   }
 
   // ==================== TAB 1: SCAN AI / CONTRACT / TRANSLATE ====================

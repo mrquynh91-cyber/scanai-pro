@@ -97,7 +97,11 @@ fun ImportFromLinkDialog(
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
           text =
-            "Dán link bài viết Facebook, file/thư mục Google Drive, album Google Photos, hoặc nhiều link ảnh (mỗi link 1 dòng). Sau khi nạp, bạn có thể xuất PDF hoặc chuyển Word tùy ý.",
+            if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+              "Dán link file/thư mục Google Drive công khai, album Google Photos, hoặc nhiều link PDF/ảnh trực tiếp (mỗi link 1 dòng). Sau khi nạp, bạn có thể xuất PDF hoặc chuyển Word tùy ý."
+            } else {
+              "Dán link bài viết Facebook, file/thư mục Google Drive, album Google Photos, hoặc nhiều link ảnh (mỗi link 1 dòng). Sau khi nạp, bạn có thể xuất PDF hoặc chuyển Word tùy ý."
+            },
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -110,7 +114,15 @@ fun ImportFromLinkDialog(
           minLines = 3,
           maxLines = 5,
           label = { Text("Đường dẫn (URL)") },
-          placeholder = { Text("https://www.facebook.com/... hoặc https://drive.google.com/...") },
+          placeholder = {
+            Text(
+              if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                "https://drive.google.com/... hoặc link ảnh/PDF trực tiếp"
+              } else {
+                "https://www.facebook.com/... hoặc https://drive.google.com/..."
+              }
+            )
+          },
         )
 
         Row(
