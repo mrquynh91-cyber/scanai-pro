@@ -51,6 +51,7 @@ data class ScannedPage(
   val dewarpEnabled: Boolean = true,
   val strongDewarpEnabled: Boolean = false,
   val removeShadowEnabled: Boolean = true,
+  val removeFingersEnabled: Boolean = true,
   val sharpenTextEnabled: Boolean = true,
   val manualDeg: Float = 0f,
   val manualArch: Float = 0f,

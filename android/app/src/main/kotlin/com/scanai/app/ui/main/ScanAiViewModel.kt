@@ -559,6 +559,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             dewarpEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
             strongDewarpEnabled = false,
             removeShadowEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
+            removeFingersEnabled = true,
             sharpenTextEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
             skipAutoCrop = skipAutoCrop,
           )
@@ -575,6 +576,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               dewarpEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
               strongDewarpEnabled = false,
               removeShadowEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
+              removeFingersEnabled = true,
               sharpenTextEnabled = effectiveFilter != ScanFilterMode.ORIGINAL,
               straightenSummary = res.straightenSummary,
               ocrFingerprint = ocrAnalysis.fingerprint,
@@ -771,6 +773,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               dewarpEnabled = page.dewarpEnabled,
               strongDewarpEnabled = page.strongDewarpEnabled,
               removeShadowEnabled = removeShadow,
+              removeFingersEnabled = page.removeFingersEnabled,
               sharpenTextEnabled = sharpen,
               manualDeg = page.manualDeg,
               manualArch = page.manualArch,
@@ -781,6 +784,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               processedPath = res.processedPath,
               filterMode = mode,
               removeShadowEnabled = removeShadow,
+              removeFingersEnabled = page.removeFingersEnabled,
               sharpenTextEnabled = sharpen,
               straightenSummary = res.straightenSummary,
             )
@@ -843,6 +847,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     reprocessCurrentPage(page.copy(removeShadowEnabled = !page.removeShadowEnabled))
   }
 
+  fun toggleRemoveFingersCurrentPage() {
+    val state = _uiState.value
+    val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
+    reprocessCurrentPage(page.copy(removeFingersEnabled = !page.removeFingersEnabled))
+  }
+
   fun toggleSharpenCurrentPage() {
     val state = _uiState.value
     val page = state.pages.getOrNull(state.selectedPageIndex) ?: return
@@ -883,6 +893,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             dewarpEnabled = targetPage.dewarpEnabled,
             strongDewarpEnabled = targetPage.strongDewarpEnabled,
             removeShadowEnabled = targetPage.removeShadowEnabled,
+            removeFingersEnabled = targetPage.removeFingersEnabled,
             sharpenTextEnabled = targetPage.sharpenTextEnabled,
             manualDeg = targetPage.manualDeg,
             manualArch = targetPage.manualArch,
@@ -926,6 +937,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             dewarpEnabled = true,
             strongDewarpEnabled = false,
             removeShadowEnabled = true,
+            removeFingersEnabled = page.removeFingersEnabled,
             sharpenTextEnabled = true,
             manualDeg = 0f,
             manualArch = 0f,
@@ -942,7 +954,9 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             manualDeg = 0f,
             manualArch = 0f,
             manualTiltTop = 0f,
-            straightenSummary = "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)",
+            straightenSummary =
+              "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)" +
+                if (res.straightenSummary.contains("Đã xóa ngón tay")) " • Đã xóa ngón tay" else "",
           )
         _uiState.update { s ->
           val updated = s.pages.mapIndexed { idx, p -> if (idx == s.selectedPageIndex) restoredPage else p }
@@ -994,6 +1008,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 dewarpEnabled = true,
                 strongDewarpEnabled = false,
                 removeShadowEnabled = true,
+                removeFingersEnabled = curPage.removeFingersEnabled,
                 sharpenTextEnabled = true,
                 manualDeg = 0f,
                 manualArch = 0f,
@@ -1010,7 +1025,9 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 manualDeg = 0f,
                 manualArch = 0f,
                 manualTiltTop = 0f,
-                straightenSummary = "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)",
+                straightenSummary =
+                  "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)" +
+                    if (res.straightenSummary.contains("Đã xóa ngón tay")) " • Đã xóa ngón tay" else "",
               )
             workingPages = workingPages.mapIndexed { idx, p -> if (idx == curIdx) updatedCur else p }
             _uiState.update { it.copy(pages = workingPages) }
@@ -1816,6 +1833,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               filterMode = ScanFilterMode.ORIGINAL,
               dewarpEnabled = false,
               removeShadowEnabled = false,
+              removeFingersEnabled = false,
               sharpenTextEnabled = false,
             ).processedPath
           } else null

@@ -903,4 +903,85 @@ class LichAmDocScannerGuardsTest {
     assertTrue("BL.y=${c[3].y} must keep bottom half (>= 0.90), not slice at ~0.54!", c[3].y >= 0.90f)
     assertTrue("areaRatio=${res.areaRatio} must be >= 0.58", res.areaRatio >= 0.58f)
   }
+
+  @Test
+  fun borderFingerEraserRemovesThumbHoldingLeftMarginWhilePreservingText() {
+    val w = 240
+    val h = 320
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    val px = IntArray(w * h) { argb(245, 245, 245) }
+
+    // Skin thumb + glossy nail touching left border
+    for (y in 195..270) {
+      for (x in 0..42) {
+        val isNail = x in 28..40 && y in 210..236
+        px[y * w + x] = if (isNail) argb(222, 204, 194) else argb(175, 130, 95)
+      }
+    }
+    // Black printed text nearby on page
+    for (y in 100..260 step 14) {
+      for (x in 60..200) {
+        px[y * w + x] = argb(25, 25, 28)
+      }
+    }
+
+    val removed = LichAmDocScannerEngine.removeBorderFingersInPlace(px, w, h)
+    assertTrue("Expected thumb holding left margin to be detected and erased", removed)
+
+    val thumbCenter = px[235 * w + 18]
+    val thumbLuma = 0.299 * ((thumbCenter shr 16) and 0xFF) + 0.587 * ((thumbCenter shr 8) and 0xFF) + 0.114 * (thumbCenter and 0xFF)
+    assertTrue("Thumb center should be filled bright neutral white (>= 225), got $thumbLuma", thumbLuma >= 225.0)
+
+    val textPx = px[212 * w + 120]
+    val textLuma = 0.299 * ((textPx shr 16) and 0xFF) + 0.587 * ((textPx shr 8) and 0xFF) + 0.114 * (textPx and 0xFF)
+    assertTrue("Printed black text must remain crisp dark (< 60), got $textLuma", textLuma < 60.0)
+  }
+
+  @Test
+  fun borderFingerEraserIgnoresInteriorPortraitAndColoredCccdCard() {
+    val w = 240
+    val h = 320
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    // Cyan CCCD card background
+    val px = IntArray(w * h) { argb(118, 194, 202) }
+    // Interior portrait skin face
+    for (y in 120..180) {
+      for (x in 24..60) {
+        px[y * w + x] = argb(178, 132, 98)
+      }
+    }
+    // Skin patch touching border of colored cyan card
+    for (y in 220..260) {
+      for (x in 0..32) {
+        px[y * w + x] = argb(175, 130, 95)
+      }
+    }
+    val before = px.copyOf()
+
+    val removed = LichAmDocScannerEngine.removeBorderFingersInPlace(px, w, h)
+    assertFalse("Must NOT erase portrait or border skin on colored CCCD card", removed)
+    assertEquals(before[150 * w + 40], px[150 * w + 40])
+    assertEquals(before[240 * w + 15], px[240 * w + 15])
+  }
+
+  @Test
+  fun borderFingerEraserIgnoresVividRedStampAtPageEdge() {
+    val w = 240
+    val h = 320
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    val px = IntArray(w * h) { argb(248, 248, 248) }
+    // Vivid red official stamp touching right edge
+    for (y in 150..220) {
+      for (x in 195 until w) {
+        px[y * w + x] = argb(215, 40, 42)
+      }
+    }
+
+    val removed = LichAmDocScannerEngine.removeBorderFingersInPlace(px, w, h)
+    assertFalse("Must NOT erase vivid red company stamp at page edge", removed)
+    val stampPx = px[185 * w + 220]
+    val sr = (stampPx shr 16) and 0xFF
+    val sg = (stampPx shr 8) and 0xFF
+    assertTrue("Red stamp must remain vivid red (R=$sr, G=$sg)", sr - sg > 140)
+  }
 }

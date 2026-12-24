@@ -47,6 +47,7 @@ object ImageProcessor {
     dewarpEnabled: Boolean = true,
     strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
+    removeFingersEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
     skipAutoCrop: Boolean = false,
   ): ProcessedPageResult =
@@ -65,6 +66,7 @@ object ImageProcessor {
               ScanRenderOptions(
                 filterMode = filterMode,
                 removeShadow = removeShadowEnabled,
+                removeFingers = removeFingersEnabled,
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
                 strongDewarp = strongDewarpEnabled,
@@ -80,6 +82,7 @@ object ImageProcessor {
             deskewDeg = rendered.deskewDeg,
             dewarpPx = rendered.dewarpPx,
             strongDewarp = strongDewarpEnabled,
+            fingersRemoved = rendered.fingersRemoved,
           )
         ProcessedPageResult(
           processedPath = outPath,
@@ -106,6 +109,7 @@ object ImageProcessor {
     dewarpEnabled: Boolean = true,
     strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
+    removeFingersEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
     skipAutoCrop: Boolean = false,
   ): List<ProcessedPageResult> =
@@ -119,6 +123,7 @@ object ImageProcessor {
             dewarpEnabled = dewarpEnabled,
             strongDewarpEnabled = strongDewarpEnabled,
             removeShadowEnabled = removeShadowEnabled,
+            removeFingersEnabled = removeFingersEnabled,
             sharpenTextEnabled = sharpenTextEnabled,
             skipAutoCrop = skipAutoCrop,
           )
@@ -172,6 +177,7 @@ object ImageProcessor {
                 ScanRenderOptions(
                   filterMode = filterMode,
                   removeShadow = removeShadowEnabled,
+                  removeFingers = removeFingersEnabled,
                   sharpenText = sharpenTextEnabled,
                   straightenLines = dewarpEnabled,
                   strongDewarp = strongDewarpEnabled,
@@ -188,6 +194,7 @@ object ImageProcessor {
               dewarpPx = rendered.dewarpPx,
               strongDewarp = strongDewarpEnabled,
               batchStabilized = rescued,
+              fingersRemoved = rendered.fingersRemoved,
             )
           ProcessedPageResult(
             processedPath = outPath,
@@ -212,6 +219,7 @@ object ImageProcessor {
     dewarpEnabled: Boolean = true,
     strongDewarpEnabled: Boolean = false,
     removeShadowEnabled: Boolean = true,
+    removeFingersEnabled: Boolean = true,
     sharpenTextEnabled: Boolean = true,
     manualDeg: Float = 0f,
     manualArch: Float = 0f,
@@ -228,6 +236,7 @@ object ImageProcessor {
               ScanRenderOptions(
                 filterMode = filterMode,
                 removeShadow = removeShadowEnabled,
+                removeFingers = removeFingersEnabled,
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
                 strongDewarp = strongDewarpEnabled,
@@ -256,6 +265,7 @@ object ImageProcessor {
               deskewDeg = rendered.deskewDeg,
               dewarpPx = rendered.dewarpPx,
               strongDewarp = strongDewarpEnabled,
+              fingersRemoved = rendered.fingersRemoved,
             ),
         )
       } finally {
@@ -269,6 +279,7 @@ object ImageProcessor {
     dewarpPx: Int,
     strongDewarp: Boolean,
     batchStabilized: Boolean = false,
+    fingersRemoved: Boolean = false,
   ): String {
     val parts = buildList {
       when {
@@ -276,6 +287,7 @@ object ImageProcessor {
         autoCropped -> add("Tự bắt 4 góc giấy")
         else -> add("Giữ toàn khung ảnh gốc")
       }
+      if (fingersRemoved) add("Đã xóa ngón tay")
       if (abs(deskewDeg) >= 0.4f) add("Chỉnh nghiêng nhẹ ${deskewDeg}°")
       if (dewarpPx >= 6) {
         add(if (strongDewarp) "Làm phẳng mạnh ${dewarpPx}px" else "Làm phẳng nhẹ ${dewarpPx}px")

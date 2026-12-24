@@ -760,6 +760,7 @@ private fun ScanTabContent(
         selectedMode = currentPage.filterMode,
         strongDewarpEnabled = currentPage.strongDewarpEnabled,
         removeShadowEnabled = currentPage.removeShadowEnabled,
+        removeFingersEnabled = currentPage.removeFingersEnabled,
         sharpenTextEnabled = currentPage.sharpenTextEnabled,
         onSelectMode = { viewModel.applyFilterToCurrentPage(it) },
         onRotate = { viewModel.rotateCurrentPage() },
@@ -767,6 +768,7 @@ private fun ScanTabContent(
         onOpenManualStraighten = { showStraightenDialog = true },
         onToggleStrongDewarp = { viewModel.toggleStrongDewarpCurrentPage() },
         onToggleRemoveShadow = { viewModel.toggleRemoveShadowCurrentPage() },
+        onToggleRemoveFingers = { viewModel.toggleRemoveFingersCurrentPage() },
         onToggleSharpen = { viewModel.toggleSharpenCurrentPage() },
       )
 
@@ -1657,6 +1659,7 @@ private fun FilterAndRotateBar(
   selectedMode: ScanFilterMode,
   strongDewarpEnabled: Boolean,
   removeShadowEnabled: Boolean,
+  removeFingersEnabled: Boolean,
   sharpenTextEnabled: Boolean,
   onSelectMode: (ScanFilterMode) -> Unit,
   onRotate: () -> Unit,
@@ -1664,6 +1667,7 @@ private fun FilterAndRotateBar(
   onOpenManualStraighten: () -> Unit,
   onToggleStrongDewarp: () -> Unit,
   onToggleRemoveShadow: () -> Unit,
+  onToggleRemoveFingers: () -> Unit,
   onToggleSharpen: () -> Unit,
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1734,6 +1738,13 @@ private fun FilterAndRotateBar(
         onClick = onToggleRemoveShadow,
         leadingIcon = { Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(17.dp)) },
         label = { Text("Xóa bóng") },
+      )
+
+      FilterChip(
+        selected = removeFingersEnabled,
+        onClick = onToggleRemoveFingers,
+        leadingIcon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(17.dp)) },
+        label = { Text("Xóa ngón tay") },
       )
 
       FilterChip(

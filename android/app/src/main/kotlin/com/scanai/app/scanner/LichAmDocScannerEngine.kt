@@ -37,6 +37,7 @@ data class BatchCornerCandidate(
 data class ScanRenderOptions(
   val filterMode: ScanFilterMode = ScanFilterMode.COLOR_ENHANCED,
   val removeShadow: Boolean = true,
+  val removeFingers: Boolean = true,
   val sharpenText: Boolean = true,
   val straightenLines: Boolean = true,
   val strongDewarp: Boolean = false,
@@ -50,6 +51,7 @@ data class ScanRenderOutput(
   val bitmap: Bitmap,
   val deskewDeg: Float,
   val dewarpPx: Int,
+  val fingersRemoved: Boolean = false,
 )
 
 /**
@@ -2905,6 +2907,9 @@ object LichAmDocScannerEngine {
       }
     }
 
+    // Pass 1b: Automatic border finger/thumb removal (works on ORIGINAL and all enhanced filter modes!)
+    val fingersRemoved = if (opts.removeFingers) removeBorderFingersInPlace(dPixels, outW, outH) else false
+
     // Pass 2 + 3 + 4 (CIE LAB Pipeline — ZERO washed-out small text, vivid red stamps!):
     // 1. Convert RGB -> CIE LAB (keeps red stamp chrominance a*/b* completely untouched!)
     // 2. Divide L / bgL * 255 -> Gamma 1.42 -> Smooth high white floor (>= 242 -> 255)
@@ -3081,7 +3086,390 @@ object LichAmDocScannerEngine {
       appliedDewarpPx = dewarp
     }
 
-    return ScanRenderOutput(bitmap = outBmp, deskewDeg = appliedDeskew, dewarpPx = appliedDewarpPx)
+    return ScanRenderOutput(
+      bitmap = outBmp,
+      deskewDeg = appliedDeskew,
+      dewarpPx = appliedDewarpPx,
+      fingersRemoved = fingersRemoved,
+    )
+  }
+
+  /* ==================== 1b. BORDER FINGER / THUMB ERASER ("Xóa ngón tay") ==================== */
+
+  internal fun isFingerSkinPixel(r: Int, g: Int, b: Int): Boolean {
+    val y = 0.299 * r + 0.587 * g + 0.114 * b
+    if (y < 45.0 || y > 238.0) return false
+    val cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    val cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+    if (cb < 75.0 || cb > 125.0 || cr < 133.0 || cr > 172.0) return false
+    if (!(r > g && g >= b - 4 && (r - b) >= 16)) return false
+    // Strictly reject vivid red company stamps / seals
+    if (r - g > 78 && g < 105 && b < 105) return false
+    return true
+  }
+
+  private fun isNailOrSkinEdgePixel(r: Int, g: Int, b: Int): Boolean {
+    if (isFingerSkinPixel(r, g, b)) return true
+    val y = 0.299 * r + 0.587 * g + 0.114 * b
+    val cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    val cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+    val sat = max(r, max(g, b)) - min(r, min(g, b))
+    // Glossy white/pink fingernail or warm shadow rim touching skin
+    return (y in 110.0..246.0 && cb in 100.0..130.0 && cr in 127.0..146.0 && r >= b) ||
+      (y in 55.0..165.0 && sat <= 42 && r >= b - 2)
+  }
+
+  /**
+   * Automatically detects and seamlessly erases human fingers/thumbs holding the outer border
+   * of scanned white paper documents (including glossy fingernails and contact shadow rims).
+   *
+   * Safety guarantees:
+   * - Requires border contact, area 0.2%..16%, skin-seed purity >= 35%, max reach <= 38%.
+   * - Requires the surrounding 5..12px perimeter ring to be >= 55% bright neutral paper
+   *   (100% protects CCCD/ID cards, colored cards, interior portraits, and full-bleed photos).
+   * - Strictly rejects vivid red company stamps and preserves sharp black text in the feather rim.
+   */
+  internal fun removeBorderFingersInPlace(pixels: IntArray, w: Int, h: Int): Boolean {
+    if (w < 60 || h < 60 || pixels.size < w * h) return false
+
+    val maxSide = 360f
+    val sc = min(1f, maxSide / max(w, h))
+    val gw = max(60, (w * sc).roundToInt())
+    val gh = max(60, (h * sc).roundToInt())
+    val gSize = gw * gh
+    val smallPx = IntArray(gSize)
+    for (gy in 0 until gh) {
+      val sy = clampI((gy * h) / gh, 0, h - 1)
+      val srcRow = sy * w
+      val dstRow = gy * gw
+      for (gx in 0 until gw) {
+        val sx = clampI((gx * w) / gw, 0, w - 1)
+        smallPx[dstRow + gx] = pixels[srcRow + sx]
+      }
+    }
+
+    // 1. Skin seed detection (fast exit if no skin present)
+    val seed = ByteArray(gSize)
+    var totalSeeds = 0
+    for (i in 0 until gSize) {
+      val c = smallPx[i]
+      if (isFingerSkinPixel((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) {
+        seed[i] = 1
+        totalSeeds++
+      }
+    }
+    if (totalSeeds < 12) return false
+
+    // 2. Bounded BFS from skin seeds into glossy fingernails & warm shadow rims
+    val mask = seed.copyOf()
+    val dist = IntArray(gSize) { -1 }
+    val queue = IntArray(gSize)
+    var qh = 0
+    var qt = 0
+    for (i in 0 until gSize) {
+      if (seed[i].toInt() == 1) {
+        dist[i] = 0
+        queue[qt++] = i
+      }
+    }
+    val maxGrow = max(4, (min(gw, gh) * 0.035f).roundToInt())
+    while (qh < qt) {
+      val cur = queue[qh++]
+      val d = dist[cur]
+      if (d >= maxGrow) continue
+      val cy = cur / gw
+      val cx = cur - cy * gw
+      if (cx > 0 && dist[cur - 1] < 0) {
+        val c = smallPx[cur - 1]
+        if (isNailOrSkinEdgePixel((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) {
+          dist[cur - 1] = d + 1
+          mask[cur - 1] = 1
+          queue[qt++] = cur - 1
+        }
+      }
+      if (cx + 1 < gw && dist[cur + 1] < 0) {
+        val c = smallPx[cur + 1]
+        if (isNailOrSkinEdgePixel((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) {
+          dist[cur + 1] = d + 1
+          mask[cur + 1] = 1
+          queue[qt++] = cur + 1
+        }
+      }
+      if (cy > 0 && dist[cur - gw] < 0) {
+        val c = smallPx[cur - gw]
+        if (isNailOrSkinEdgePixel((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) {
+          dist[cur - gw] = d + 1
+          mask[cur - gw] = 1
+          queue[qt++] = cur - gw
+        }
+      }
+      if (cy + 1 < gh && dist[cur + gw] < 0) {
+        val c = smallPx[cur + gw]
+        if (isNailOrSkinEdgePixel((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) {
+          dist[cur + gw] = d + 1
+          mask[cur + gw] = 1
+          queue[qt++] = cur + gw
+        }
+      }
+    }
+
+    // 3. Connected components touching border + bright neutral paper perimeter ring check
+    val labels = IntArray(gSize)
+    val eraseAlpha = FloatArray(gSize)
+    val fillRgb = IntArray(gSize)
+    val hasFill = ByteArray(gSize)
+    val dilRad = clampI((min(gw, gh) * 0.014f).roundToInt(), 3, 5)
+    var nextLbl = 1
+    var erasedAny = false
+
+    for (start in 0 until gSize) {
+      if (mask[start].toInt() != 1 || labels[start] != 0) continue
+      val lbl = nextLbl++
+      qh = 0
+      qt = 0
+      queue[qt++] = start
+      labels[start] = lbl
+      var minX = gw
+      var maxX = 0
+      var minY = gh
+      var maxY = 0
+      var area = 0
+      var seedCnt = 0
+
+      while (qh < qt) {
+        val cur = queue[qh++]
+        val cy = cur / gw
+        val cx = cur - cy * gw
+        area++
+        if (seed[cur].toInt() == 1) seedCnt++
+        if (cx < minX) minX = cx
+        if (cx > maxX) maxX = cx
+        if (cy < minY) minY = cy
+        if (cy > maxY) maxY = cy
+        if (cx > 0 && mask[cur - 1].toInt() == 1 && labels[cur - 1] == 0) {
+          labels[cur - 1] = lbl
+          queue[qt++] = cur - 1
+        }
+        if (cx + 1 < gw && mask[cur + 1].toInt() == 1 && labels[cur + 1] == 0) {
+          labels[cur + 1] = lbl
+          queue[qt++] = cur + 1
+        }
+        if (cy > 0 && mask[cur - gw].toInt() == 1 && labels[cur - gw] == 0) {
+          labels[cur - gw] = lbl
+          queue[qt++] = cur - gw
+        }
+        if (cy + 1 < gh && mask[cur + gw].toInt() == 1 && labels[cur + gw] == 0) {
+          labels[cur + gw] = lbl
+          queue[qt++] = cur + gw
+        }
+      }
+
+      val touchesBorder = minX <= 3 || maxX >= gw - 4 || minY <= 3 || maxY >= gh - 4
+      if (!touchesBorder) continue
+      val areaFrac = area.toDouble() / gSize
+      if (areaFrac < 0.002 || areaFrac > 0.16) continue
+      if (seedCnt.toDouble() / max(1, area) < 0.35) continue
+      val reachX =
+        when {
+          minX <= 3 -> maxX.toDouble() / gw
+          maxX >= gw - 4 -> (gw - minX).toDouble() / gw
+          else -> 0.0
+        }
+      val reachY =
+        when {
+          minY <= 3 -> maxY.toDouble() / gh
+          maxY >= gh - 4 -> (gh - minY).toDouble() / gh
+          else -> 0.0
+        }
+      if (max(reachX, reachY) > 0.38) continue
+
+      // Perimeter ring check (5..12px outside component on working grid)
+      var ringTot = 0
+      var ringWhite = 0
+      var sumR = 0L
+      var sumG = 0L
+      var sumB = 0L
+      val yLo = max(0, minY - 12)
+      val yHi = min(gh - 1, maxY + 12)
+      val xLo = max(0, minX - 12)
+      val xHi = min(gw - 1, maxX + 12)
+      for (ry in yLo..yHi) {
+        val row = ry * gw
+        for (rx in xLo..xHi) {
+          val idx = row + rx
+          if (labels[idx] == lbl) continue
+          var tooClose = false
+          var dy = -4
+          while (dy <= 4 && !tooClose) {
+            val ny = ry + dy
+            if (ny in 0 until gh) {
+              var dx = -4
+              while (dx <= 4 && !tooClose) {
+                val nx = rx + dx
+                if (nx in 0 until gw && labels[ny * gw + nx] == lbl) tooClose = true
+                dx += 2
+              }
+            }
+            dy += 2
+          }
+          if (tooClose) continue
+          var nearOuter = false
+          dy = -12
+          while (dy <= 12 && !nearOuter) {
+            val ny = ry + dy
+            if (ny in 0 until gh) {
+              var dx = -12
+              while (dx <= 12 && !nearOuter) {
+                val nx = rx + dx
+                if (nx in 0 until gw && labels[ny * gw + nx] == lbl) nearOuter = true
+                dx += 4
+              }
+            }
+            dy += 4
+          }
+          if (!nearOuter) continue
+          val c = smallPx[idx]
+          val r = (c shr 16) and 0xFF
+          val g = (c shr 8) and 0xFF
+          val b = c and 0xFF
+          val luma = 0.299 * r + 0.587 * g + 0.114 * b
+          val sat = max(r, max(g, b)) - min(r, min(g, b))
+          ringTot++
+          if (luma >= 148.0 && sat <= 24) {
+            ringWhite++
+            sumR += r
+            sumG += g
+            sumB += b
+          }
+        }
+      }
+      if (ringTot < 16 || ringWhite == 0 || ringWhite.toDouble() / ringTot < 0.55) continue
+
+      val fR = (sumR / ringWhite).toInt().coerceIn(0, 255)
+      val fG = (sumG / ringWhite).toInt().coerceIn(0, 255)
+      val fB = (sumB / ringWhite).toInt().coerceIn(0, 255)
+      val packedFill = (0xFF shl 24) or (fR shl 16) or (fG shl 8) or fB
+      erasedAny = true
+
+      val dYLo = max(0, minY - dilRad)
+      val dYHi = min(gh - 1, maxY + dilRad)
+      val dXLo = max(0, minX - dilRad)
+      val dXHi = min(gw - 1, maxX + dilRad)
+      for (dy in dYLo..dYHi) {
+        val row = dy * gw
+        for (dx in dXLo..dXHi) {
+          var hit = false
+          var oy = -dilRad
+          while (oy <= dilRad && !hit) {
+            val ny = dy + oy
+            if (ny in 0 until gh) {
+              var ox = -dilRad
+              while (ox <= dilRad && !hit) {
+                val nx = dx + ox
+                if (nx in 0 until gw && labels[ny * gw + nx] == lbl) hit = true
+                ox++
+              }
+            }
+            oy++
+          }
+          if (hit) {
+            val outIdx = row + dx
+            eraseAlpha[outIdx] = 1f
+            fillRgb[outIdx] = packedFill
+            hasFill[outIdx] = 1
+          }
+        }
+      }
+    }
+    if (!erasedAny) return false
+
+    // 4. Light 3x3 box blur on eraseAlpha for smooth feathered blending
+    val blurAlpha = FloatArray(gSize)
+    for (gy in 0 until gh) {
+      val ym = max(0, gy - 1) * gw
+      val y0 = gy * gw
+      val yp = min(gh - 1, gy + 1) * gw
+      for (gx in 0 until gw) {
+        val xm = max(0, gx - 1)
+        val xp = min(gw - 1, gx + 1)
+        blurAlpha[y0 + gx] =
+          (eraseAlpha[ym + xm] + eraseAlpha[ym + gx] + eraseAlpha[ym + xp] +
+            eraseAlpha[y0 + xm] + eraseAlpha[y0 + gx] + eraseAlpha[y0 + xp] +
+            eraseAlpha[yp + xm] + eraseAlpha[yp + gx] + eraseAlpha[yp + xp]) / 9f
+      }
+    }
+
+    // 5. Bilinear upsample & blend onto full-resolution pixels (preserving dark printed ink on feather edge)
+    for (y in 0 until h) {
+      val fyFull = (y.toFloat() / max(1, h - 1)) * (gh - 1)
+      val y0 = fyFull.toInt().coerceIn(0, gh - 1)
+      val y1 = min(gh - 1, y0 + 1)
+      val fy = fyFull - y0
+      val rowOff = y * w
+      for (x in 0 until w) {
+        val fxFull = (x.toFloat() / max(1, w - 1)) * (gw - 1)
+        val x0 = fxFull.toInt().coerceIn(0, gw - 1)
+        val x1 = min(gw - 1, x0 + 1)
+        val fx = fxFull - x0
+        val a00 = blurAlpha[y0 * gw + x0]
+        val a10 = blurAlpha[y0 * gw + x1]
+        val a01 = blurAlpha[y1 * gw + x0]
+        val a11 = blurAlpha[y1 * gw + x1]
+        val alpha =
+          a00 * (1f - fx) * (1f - fy) +
+            a10 * fx * (1f - fy) +
+            a01 * (1f - fx) * fy +
+            a11 * fx * fy
+        if (alpha <= 0.01f) continue
+
+        val pxIdx = rowOff + x
+        val orig = pixels[pxIdx]
+        val orR = (orig shr 16) and 0xFF
+        val orG = (orig shr 8) and 0xFF
+        val orB = orig and 0xFF
+        if (alpha < 0.85f) {
+          val luma = 0.299 * orR + 0.587 * orG + 0.114 * orB
+          val sat = max(orR, max(orG, orB)) - min(orR, min(orG, orB))
+          if (luma < 90.0 && sat < 20) continue
+        }
+
+        // Lookup local paper fill color from nearest stamped cell
+        var fCol = 0
+        var found = false
+        val baseG = y0 * gw + x0
+        if (hasFill[baseG].toInt() == 1) {
+          fCol = fillRgb[baseG]
+          found = true
+        } else {
+          var oy = -2
+          while (oy <= 2 && !found) {
+            val ny = y0 + oy
+            if (ny in 0 until gh) {
+              var ox = -2
+              while (ox <= 2 && !found) {
+                val nx = x0 + ox
+                if (nx in 0 until gw && hasFill[ny * gw + nx].toInt() == 1) {
+                  fCol = fillRgb[ny * gw + nx]
+                  found = true
+                }
+                ox++
+              }
+            }
+            oy++
+          }
+        }
+        if (!found) continue
+        val fR = (fCol shr 16) and 0xFF
+        val fG = (fCol shr 8) and 0xFF
+        val fB = fCol and 0xFF
+        val inv = 1f - alpha
+        val nR = (orR * inv + fR * alpha).roundToInt().coerceIn(0, 255)
+        val nG = (orG * inv + fG * alpha).roundToInt().coerceIn(0, 255)
+        val nB = (orB * inv + fB * alpha).roundToInt().coerceIn(0, 255)
+        pixels[pxIdx] = (0xFF shl 24) or (nR shl 16) or (nG shl 8) or nB
+      }
+    }
+    return true
   }
 
   /**
