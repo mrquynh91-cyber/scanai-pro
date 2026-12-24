@@ -555,8 +555,12 @@ object LichAmDocScannerEngine {
         val minC = min(r, min(g, b))
         val sat = maxC - minC
         val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
-        val satPenalty = clampD(1.0 - sat / 85.0, 0.0, 1.0)
-        val v = (luma * brightGate * (0.20 + 0.80 * satPenalty)).toInt()
+        // Strict neutral-white selectivity: pure/slightly-warm white paper (sat <= 10..16) keeps full
+        // brightness score, while pastel blue/colored folders & desks (sat >= 22) drop sharply so
+        // Stage-1 NEVER merges a surrounding plastic folder flap into TL=(0,0)!
+        // (Genuinely colored papers/cards with sat >= 24 in center are handled by computeColorPaperScore.)
+        val satPenalty = clampD(1.0 - max(0.0, sat - 10.0) / 26.0, 0.0, 1.0)
+        val v = (luma * brightGate * (0.10 + 0.90 * satPenalty)).toInt()
         score[p] = clampI(v, 0, 255)
         if (inCy && x in cx0 until cx1) {
           centerTotal++
@@ -1660,27 +1664,52 @@ object LichAmDocScannerEngine {
     }
     if (houghResult != null) {
       val s1AreaRatio = bestCandArea.toFloat() / (w * h)
+      val s1Norm =
+        finalPadded.map { p ->
+          NormPoint(
+            clampF(((p[0] - pad) / w).toFloat(), 0f, 1f),
+            clampF(((p[1] - pad) / h).toFloat(), 0f, 1f),
+          )
+        }
+      fun countEdgeClamps(pts: List<NormPoint>): Int =
+        pts.sumOf { p ->
+          (if (p.x <= 0.015f || p.x >= 0.985f) 1 else 0) +
+            (if (p.y <= 0.015f || p.y >= 0.985f) 1 else 0)
+        }
+      fun countCornerPins(pts: List<NormPoint>): Int =
+        pts.count { p ->
+          (p.x <= 0.015f || p.x >= 0.985f) && (p.y <= 0.015f || p.y >= 0.985f)
+        }
       val s1BorderTouches =
-        finalPadded.count { p ->
-          p[0] <= pad + 4.0 || p[0] >= pad + w - 4.0 || p[1] <= pad + 4.0 || p[1] >= pad + h - 4.0
+        s1Norm.count { p ->
+          p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
         }
       val houghBorderTouches =
         houghResult.corners.count { p ->
           p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
         }
+      val s1EdgeClamps = countEdgeClamps(s1Norm)
+      val houghEdgeClamps = countEdgeClamps(houghResult.corners)
+      val s1CornerPins = countCornerPins(s1Norm)
+      val houghCornerPins = countCornerPins(houghResult.corners)
+      val s1HasMoreBorderBleed =
+        s1CornerPins > houghCornerPins ||
+          s1EdgeClamps > houghEdgeClamps ||
+          s1BorderTouches > houghBorderTouches
       // Guard: if Stage-1 already isolated a clean solid rectangular sheet (bestCandRect >= 0.86),
       // NEVER let Stage-2 Hough slice off a smaller sub-rectangle (e.g. snapping onto an internal
-      // vertical table divider inside an EMS form) — unless Stage-1 bled onto more frame borders
-      // than Hough and Hough still keeps >= 58% of Stage-1's area!
+      // vertical table divider inside an EMS form) — unless Stage-1 bled onto an image corner or
+      // more frame borders than Hough while Hough still keeps >= 55% of Stage-1's area!
       val houghIsSmallerSubcropOfCleanS1 =
         bestCandRect >= 0.86 &&
-          ((s1BorderTouches <= houghBorderTouches && houghResult.areaRatio < s1AreaRatio * 0.82f) ||
-            houghResult.areaRatio < s1AreaRatio * 0.58f)
-      // Prefer Stage-2 Hough when Stage-1 merged multiple papers into an L-shape (bestCandRect < 0.88),
-      // OR Stage-1 touches frame edges while Hough found a comparable-size complete sheet.
+          ((!s1HasMoreBorderBleed && houghResult.areaRatio < s1AreaRatio * 0.82f) ||
+            houghResult.areaRatio < s1AreaRatio * 0.55f)
+      // Prefer Stage-2 Hough when Stage-1 merged multiple papers/folder flaps (s1HasMoreBorderBleed
+      // or bestCandRect < 0.88), OR Hough has clearly higher confidence.
       val houghCleaner =
         !houghIsSmallerSubcropOfCleanS1 &&
-          ((s1BorderTouches > houghBorderTouches && houghResult.confidence >= 0.80f) ||
+          ((s1CornerPins > houghCornerPins && houghResult.confidence >= 0.76f) ||
+            (s1HasMoreBorderBleed && houghResult.confidence >= 0.80f) ||
             bestCandRect < 0.88 ||
             houghResult.confidence >= bestCandRect.toFloat() + 0.06f)
       if (houghCleaner) {

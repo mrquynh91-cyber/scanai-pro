@@ -897,7 +897,8 @@ class LichAmDocScannerGuardsTest {
     val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
     assertTrue("Expected full-pipeline detector to detect white A4 document", res != null)
     val c = res!!.corners
-    assertTrue("TL.y=${c[0].y} should be <= 0.16", c[0].y <= 0.16f)
+    assertTrue("TL.x=${c[0].x} must NOT bleed into blue folder at 0.0 (>= 0.08)", c[0].x >= 0.08f)
+    assertTrue("TL.y=${c[0].y} must NOT bleed into blue folder at 0.0 (0.06..0.16)", c[0].y in 0.06f..0.16f)
     assertTrue("BR.y=${c[2].y} must keep bottom half (>= 0.90), not slice at ~0.54!", c[2].y >= 0.90f)
     assertTrue("BL.y=${c[3].y} must keep bottom half (>= 0.90), not slice at ~0.54!", c[3].y >= 0.90f)
     assertTrue("areaRatio=${res.areaRatio} must be >= 0.58", res.areaRatio >= 0.58f)
