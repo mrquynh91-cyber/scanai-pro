@@ -1073,4 +1073,159 @@ class LichAmDocScannerGuardsTest {
     assertTrue("BR.y=${c[2].y} must keep full A4 sheet (>= 0.90), not slice at table header ~0.44!", c[2].y >= 0.90f)
     assertTrue("areaRatio=${res.areaRatio} must be >= 0.55", res.areaRatio >= 0.55f)
   }
+
+  @Test
+  fun cccdHeldInHandOverBlueDeskWithLaptop_cropsExactCardNotDesk() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    // Case A: 4:3 viewfinder (287x320) reproducing 6/8 (blue desk + black laptop + palm holding CCCD)
+    run {
+      val w = 287
+      val h = 320
+      val px = IntArray(w * h)
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val (r, g, b) =
+            when {
+              // Interior CCCD card: x=56..206 (0.195..0.718), y=110..202 (0.344..0.631)
+              x in 56..206 && y in 110..202 -> {
+                when {
+                  x in 64..92 && y in 134..186 -> Triple(82, 76, 78) // portrait
+                  x in 68..86 && y in 116..130 -> Triple(192, 48, 42) // red emblem
+                  y % 9 == 0 && x in 100..192 -> Triple(28, 34, 38) // printed text
+                  x <= 92 || x >= 174 -> Triple(88, 178, 188) // cyan borders
+                  else -> Triple(172, 192, 152) // yellow-green center
+                }
+              }
+              // Black laptop bezel on right edge
+              x >= 225 && y >= 115 -> Triple(18, 22, 26)
+              // Palm/hand behind & below card
+              x in 20..190 && y in 95..295 -> Triple(158, 118, 92)
+              // Blue glossy desk background
+              else -> Triple(8, 102, 178)
+            }
+          px[y * w + x] = argb(r, g, b)
+        }
+      }
+      val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+      assertTrue("Expected viewfinder detector to lock onto interior CCCD", res != null)
+      val c = res!!.corners
+      assertTrue("Viewfinder TL.x=${c[0].x} should be in 0.14..0.28", c[0].x in 0.14f..0.28f)
+      assertTrue("Viewfinder TR.x=${c[1].x} should be in 0.65..0.80", c[1].x in 0.65f..0.80f)
+      assertTrue("Viewfinder areaRatio=${res.areaRatio} should be < 0.25", res.areaRatio < 0.25f)
+    }
+
+    // Case B: Tall camera screenshot with black top/bottom bars (149x320)
+    run {
+      val w = 149
+      val h = 320
+      val px = IntArray(w * h)
+      val vfTop = 45
+      val vfBot = 211
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val (r, g, b) =
+            when {
+              y < vfTop || y > vfBot -> Triple(0, 0, 0) // black camera UI bars
+              x in 29..107 && y in 102..150 -> {
+                when {
+                  x in 33..48 && y in 114..142 -> Triple(82, 76, 78)
+                  x in 35..44 && y in 106..112 -> Triple(192, 48, 42)
+                  y % 5 == 0 && x in 52..100 -> Triple(28, 34, 38)
+                  x <= 48 || x >= 90 -> Triple(88, 178, 188)
+                  else -> Triple(172, 192, 152)
+                }
+              }
+              x >= 117 && y >= 105 -> Triple(18, 22, 26)
+              x in 10..98 && y in 95..200 -> Triple(158, 118, 92)
+              else -> Triple(8, 102, 178)
+            }
+          px[y * w + x] = argb(r, g, b)
+        }
+      }
+      val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+      assertTrue("Expected camera-screenshot detector to lock onto interior CCCD", res != null)
+      val c = res!!.corners
+      assertTrue("Screenshot TL.x=${c[0].x} should be in 0.14..0.28", c[0].x in 0.14f..0.28f)
+      assertTrue("Screenshot TR.x=${c[1].x} should be in 0.65..0.80", c[1].x in 0.65f..0.80f)
+      assertTrue("Screenshot areaRatio=${res.areaRatio} should be < 0.25", res.areaRatio < 0.25f)
+    }
+  }
+
+  @Test
+  fun closeUpFullWidthCccdTouchingLeftRightBorders_stillCropsTightly() {
+    val w = 194
+    val h = 320
+    val px = IntArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            y in 174..294 -> {
+              when {
+                x in 12..48 && y in 204..266 -> Triple(78, 72, 74)
+                x in 16..42 && y in 182..200 -> Triple(192, 48, 42)
+                y % 9 == 0 && x in 58..162 -> Triple(28, 34, 38)
+                x <= 52 || x >= 150 -> Triple(78, 168, 180)
+                else -> Triple(162, 184, 152)
+              }
+            }
+            y < 120 -> Triple(176, 179, 184) // bright tile floor above
+            else -> Triple(142, 92, 68) // hand/finger above & below
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected full-width close-up CCCD to still be detected", res != null)
+    val c = res!!.corners
+    assertTrue("TL.x=${c[0].x} should be <= 0.04", c[0].x <= 0.04f)
+    assertTrue("TR.x=${c[1].x} should be >= 0.96", c[1].x >= 0.96f)
+    assertTrue("TL.y=${c[0].y} should be >= 0.45", c[0].y >= 0.45f)
+  }
+
+  @Test
+  fun whiteA4SheetTouchingBottomWithRightBrochure_doesNotOvershootRightOrSliceHalf() {
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            // Left thumb touching margin
+            x in 0..34 && y in 230..286 -> Triple(170, 122, 92)
+            // White A4 sheet flush near bottom with right edge at x=206 (0.858)
+            x in 14..206 && y in 66..316 -> {
+              when {
+                x in 30..190 && y in 148..162 -> Triple(142, 144, 148) // shaded table header
+                x in 30..190 && (y == 147 || y == 163 || y == 176) -> Triple(34, 34, 38)
+                x in 34..186 && y in 86..138 && y % 9 in 0..1 -> Triple(40, 40, 44)
+                x in 118..188 && y in 204..260 && y % 10 in 0..2 -> Triple(38, 40, 44)
+                x in 38..170 && y in 290..308 && y % 6 == 0 -> Triple(44, 44, 48)
+                else -> Triple(208, 210, 212)
+              }
+            }
+            // Right-side blue/green brochure ("SỔ KHÁM BỆNH")
+            x in 214..239 && y in 108..148 -> Triple(48, 120, 165)
+            // Beige tile floor on right
+            x > 206 -> Triple(168, 158, 138)
+            // Dark/colored folder edge on top-left
+            else -> Triple(68, 92, 148)
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected white A4 touching bottom to be detected", res != null)
+    val c = res!!.corners
+    assertTrue("TR.x=${c[1].x} must exclude right brochure/floor (< 0.91)", c[1].x < 0.91f)
+    assertTrue("BR.y=${c[2].y} must keep full A4 height (>= 0.92)", c[2].y >= 0.92f)
+  }
 }

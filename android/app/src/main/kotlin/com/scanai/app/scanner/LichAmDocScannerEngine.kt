@@ -489,8 +489,75 @@ object LichAmDocScannerEngine {
     px: IntArray,
     w: Int,
     h: Int,
+  ): PaperDetectionResult? =
+    detectPaperCornersFromPixelsInternal(px, w, h, allowLetterboxTrim = true)
+
+  private fun detectPaperCornersFromPixelsInternal(
+    px: IntArray,
+    w: Int,
+    h: Int,
+    allowLetterboxTrim: Boolean,
   ): PaperDetectionResult? {
     if (w < 40 || h < 40 || px.size < w * h) return null
+
+    // 0. Trim solid-black camera-UI / screenshot letterbox bars before corner detection
+    //    so screenshots of a camera viewfinder crop straight onto the document/card inside.
+    if (allowLetterboxTrim) {
+      fun isNearBlack(c: Int): Boolean =
+        ((c shr 16) and 0xFF) < 18 && ((c shr 8) and 0xFF) < 18 && (c and 0xFF) < 18
+
+      var yTop = 0
+      while (yTop < h / 2) {
+        var blk = 0
+        val row = yTop * w
+        for (x in 0 until w) if (isNearBlack(px[row + x])) blk++
+        if (blk.toDouble() / w >= 0.92) yTop++ else break
+      }
+      var yBot = h - 1
+      while (yBot > h / 2) {
+        var blk = 0
+        val row = yBot * w
+        for (x in 0 until w) if (isNearBlack(px[row + x])) blk++
+        if (blk.toDouble() / w >= 0.92) yBot-- else break
+      }
+      var xLeft = 0
+      val rowSpan = max(1, yBot - yTop + 1)
+      while (xLeft < w / 2) {
+        var blk = 0
+        for (y in yTop..yBot) if (isNearBlack(px[y * w + xLeft])) blk++
+        if (blk.toDouble() / rowSpan >= 0.92) xLeft++ else break
+      }
+      var xRight = w - 1
+      while (xRight > w / 2) {
+        var blk = 0
+        for (y in yTop..yBot) if (isNearBlack(px[y * w + xRight])) blk++
+        if (blk.toDouble() / rowSpan >= 0.92) xRight-- else break
+      }
+      val subW = xRight - xLeft + 1
+      val subH = yBot - yTop + 1
+      val subAreaFrac = (subW.toDouble() * subH) / (w.toDouble() * h)
+      if (subW >= 60 && subH >= 60 && subAreaFrac in 0.30..0.86) {
+        val subPx = IntArray(subW * subH)
+        for (sy in 0 until subH) {
+          System.arraycopy(px, (yTop + sy) * w + xLeft, subPx, sy * subW, subW)
+        }
+        val subRes = detectPaperCornersFromPixelsInternal(subPx, subW, subH, allowLetterboxTrim = false)
+        if (subRes != null) {
+          val remapped =
+            subRes.corners.map { p ->
+              NormPoint(
+                clampF((xLeft + p.x * subW) / w, 0f, 1f),
+                clampF((yTop + p.y * subH) / h, 0f, 1f),
+              )
+            }
+          return PaperDetectionResult(
+            corners = remapped,
+            confidence = subRes.confidence,
+            areaRatio = clampF((subRes.areaRatio * subAreaFrac).toFloat(), 0f, 0.99f),
+          )
+        }
+      }
+    }
 
     // 1. Estimate dark/desk background RGB using 20th-percentile of outer 6% frame.
     //    Using 20th percentile (instead of median) ensures that even when paper touches 3 edges
@@ -608,32 +675,88 @@ object LichAmDocScannerEngine {
     // BHYT, Passport, Business Cards) held in hand or placed over bright tile floors where
     // brightness/single-color segmentation merges the hand or floor into the card!
     val curBest = bestResult
+    fun countCornerPins(pts: List<NormPoint>): Int =
+      pts.count { p ->
+        (p.x <= 0.015f || p.x >= 0.985f) && (p.y <= 0.015f || p.y >= 0.985f)
+      }
     val curBorderTouches =
       curBest?.corners?.count { p ->
         p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
       } ?: 4
+    val curCornerPins = curBest?.corners?.let { countCornerPins(it) } ?: 4
     val curSkinFrac = if (curBest != null) estimateQuadSkinFraction(px, w, h, curBest.corners) else 1.0
     val isWhiteDocument = curBest != null && centerColoredFrac < 0.18 && curSkinFrac <= 0.15
-    if (curBest == null || curBorderTouches >= 2 || curSkinFrac > 0.20 || centerColoredFrac >= 0.25) {
+    val isSmallLowConfSlice = curBest != null && curBest.areaRatio < 0.35f && curBest.confidence < 0.85f
+    if (
+      curBest == null ||
+        curBorderTouches >= 2 ||
+        curSkinFrac > 0.20 ||
+        centerColoredFrac >= 0.25 ||
+        isSmallLowConfSlice
+    ) {
       val rgbCard = detectCardCornersRgbHough(px, lumaArr, w, h)
       if (rgbCard != null) {
         val rgbBorderTouches =
           rgbCard.corners.count { p ->
             p.x <= 0.015f || p.x >= 0.985f || p.y <= 0.015f || p.y >= 0.985f
           }
+        val rgbCornerPins = countCornerPins(rgbCard.corners)
+        val rgbSkinFrac = estimateQuadSkinFraction(px, w, h, rgbCard.corners)
+        fun maxAngleErrDeg(pts: List<NormPoint>): Double {
+          var worst = 0.0
+          for (i in 0 until 4) {
+            val prev = pts[(i + 3) % 4]
+            val cur = pts[i]
+            val next = pts[(i + 1) % 4]
+            val v1x = (prev.x - cur.x) * w.toDouble()
+            val v1y = (prev.y - cur.y) * h.toDouble()
+            val v2x = (next.x - cur.x) * w.toDouble()
+            val v2y = (next.y - cur.y) * h.toDouble()
+            val denom = hypot(v1x, v1y) * hypot(v2x, v2y)
+            if (denom > 1e-3) {
+              val cosA = clampD((v1x * v2x + v1y * v2y) / denom, -1.0, 1.0)
+              val deg = Math.toDegrees(kotlin.math.acos(cosA))
+              worst = max(worst, abs(deg - 90.0))
+            }
+          }
+          return worst
+        }
         val rgbBeatsCurrent =
           when {
-            curBest == null || curSkinFrac > 0.20 -> true
+            curBest == null -> true
+            curSkinFrac > 0.20 ->
+              rgbSkinFrac < curSkinFrac - 0.05 && rgbCornerPins <= curCornerPins
             centerColoredFrac >= 0.25 ->
-              curBorderTouches >= 2 || rgbCard.confidence >= curBest.confidence + 0.03f
+              (curCornerPins > rgbCornerPins && rgbCard.confidence >= 0.88f && rgbSkinFrac <= 0.18) ||
+                (curBorderTouches >= 2 && rgbBorderTouches < curBorderTouches && rgbCornerPins <= curCornerPins) ||
+                (rgbBorderTouches == 0 &&
+                  rgbSkinFrac <= 0.18 &&
+                  rgbCard.areaRatio >= curBest.areaRatio * 1.22f &&
+                  rgbCard.confidence >= 0.85f) ||
+                (curBorderTouches == 0 &&
+                  rgbBorderTouches == 0 &&
+                  rgbSkinFrac <= 0.18 &&
+                  rgbCard.confidence >= 0.90f &&
+                  rgbCard.areaRatio in (curBest.areaRatio * 0.78f)..(curBest.areaRatio * 1.40f) &&
+                  maxAngleErrDeg(curBest.corners) > maxAngleErrDeg(rgbCard.corners) + 4.0) ||
+                (rgbBorderTouches <= curBorderTouches &&
+                  rgbCornerPins <= curCornerPins &&
+                  rgbCard.confidence >= curBest.confidence + 0.03f)
             isWhiteDocument ->
-              rgbCard.areaRatio >= curBest.areaRatio * 0.75f &&
-                rgbCard.confidence >= curBest.confidence &&
-                rgbBorderTouches < curBorderTouches
+              (rgbCard.areaRatio >= curBest.areaRatio * 1.65f &&
+                curBest.areaRatio < 0.35f &&
+                curBest.confidence < 0.85f &&
+                rgbCard.confidence >= 0.90f &&
+                rgbCornerPins == 0) ||
+                (rgbCard.areaRatio >= curBest.areaRatio * 0.75f &&
+                  rgbCard.confidence >= curBest.confidence &&
+                  rgbBorderTouches < curBorderTouches &&
+                  rgbCornerPins <= curCornerPins)
             else ->
               rgbCard.areaRatio >= curBest.areaRatio * 0.75f &&
                 rgbCard.confidence >= curBest.confidence &&
-                rgbBorderTouches < curBorderTouches
+                rgbBorderTouches < curBorderTouches &&
+                rgbCornerPins <= curCornerPins
           }
         if (rgbBeatsCurrent) {
           return rgbCard
@@ -644,7 +767,7 @@ object LichAmDocScannerEngine {
   }
 
   private fun isWarmSkinRgb(r: Int, g: Int, b: Int): Boolean =
-    r > g && g > b && (r - b) >= 42 && (r - g) >= 16 && r >= 80 && r <= 230
+    r > g && g > b && (r - b) >= 42 && (r - g) in 16..82 && g * 2 >= r && r in 80..230
 
   private fun estimateQuadSkinFraction(
     px: IntArray,
@@ -761,7 +884,7 @@ object LichAmDocScannerEngine {
 
     val sortedMags = mags.copyOf().apply { sort() }
     val p88 = sortedMags[clampI((sortedMags.size * 0.88).toInt(), 0, sortedMags.lastIndex)]
-    val thMag = clampF(p88, 26f, 65f)
+    val thMag = clampF(p88, 22f, 48f)
 
     // 3. Gradient-oriented Polar Hough voting
     val diag = hypot(w.toDouble(), h.toDouble()).toInt() + 2
@@ -801,11 +924,11 @@ object LichAmDocScannerEngine {
       val rho: Double,
       val isFrameBorder: Boolean = false,
     )
-    val peaks = ArrayList<RgbHoughLine>(40)
+    val peaks = ArrayList<RgbHoughLine>(48)
     val accWork = acc.copyOf()
-    repeat(36) {
+    repeat(44) {
       var bestIdx = -1
-      var bestVal = 12f
+      var bestVal = 7.5f
       for (i in accWork.indices) {
         if (accWork[i] > bestVal) {
           bestVal = accWork[i]
@@ -854,7 +977,7 @@ object LichAmDocScannerEngine {
     }
 
     data class LinePair(val i: Int, val j: Int, val angleDeg: Int)
-    val minSep = min(w, h) * 0.12
+    val minSep = min(w, h) * 0.10
     val pairs = ArrayList<LinePair>()
     for (i in peaks.indices) {
       for (j in i + 1 until peaks.size) {
@@ -890,6 +1013,9 @@ object LichAmDocScannerEngine {
             (if (peaks[pair2.i].isFrameBorder) 1 else 0) +
             (if (peaks[pair2.j].isFrameBorder) 1 else 0)
         if (borderLineCount > 2) continue
+        val p1HasBorder = peaks[pair1.i].isFrameBorder || peaks[pair1.j].isFrameBorder
+        val p2HasBorder = peaks[pair2.i].isFrameBorder || peaks[pair2.j].isFrameBorder
+        if (p1HasBorder && p2HasBorder) continue
 
         val c0 = intersectPolar(peaks[pair1.i], peaks[pair2.i]) ?: continue
         val c1 = intersectPolar(peaks[pair1.i], peaks[pair2.j]) ?: continue
@@ -919,18 +1045,10 @@ object LichAmDocScannerEngine {
         var minEdgeGrad = Double.POSITIVE_INFINITY
         var edgeInSkinCnt = 0
         var borderEdgeCount = 0
+        var borderEdgeInvalid = false
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
-          val isBorderEdge =
-            (a[0] <= 4.0 && b[0] <= 4.0) ||
-              (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
-              (a[1] <= 4.0 && b[1] <= 4.0) ||
-              (a[1] >= h - 5.0 && b[1] >= h - 5.0)
-          if (isBorderEdge) {
-            borderEdgeCount++
-            continue
-          }
           val dx = b[0] - a[0]
           val dy = b[1] - a[1]
           val elen = max(1.0, hypot(dx, dy))
@@ -939,6 +1057,41 @@ object LichAmDocScannerEngine {
           if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
             nx = -nx
             ny = -ny
+          }
+          val isBorderEdge =
+            (a[0] <= 4.0 && b[0] <= 4.0) ||
+              (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
+              (a[1] <= 4.0 && b[1] <= 4.0) ||
+              (a[1] >= h - 5.0 && b[1] >= h - 5.0)
+          if (isBorderEdge) {
+            borderEdgeCount++
+            var bDark = 0
+            var bSkin = 0
+            var bLumaSum = 0.0
+            val bSamples = 12
+            for (si in 0 until bSamples) {
+              val t = 0.12 + 0.76 * si / (bSamples - 1)
+              val ex = a[0] + t * dx
+              val ey = a[1] + t * dy
+              val ix = clampI((ex - nx * 4.0).roundToInt(), 0, w - 1)
+              val iy = clampI((ey - ny * 4.0).roundToInt(), 0, h - 1)
+              val idxIn = iy * w + ix
+              val rr = rB[idxIn]
+              val gg = gB[idxIn]
+              val bb = bB[idxIn]
+              val bLuma = 0.299 * rr + 0.587 * gg + 0.114 * bb
+              bLumaSum += bLuma
+              if (bLuma < 92.0) bDark++
+              if (isWarmSkinRgb(rr.toInt(), gg.toInt(), bb.toInt())) {
+                bSkin++
+                edgeInSkinCnt++
+              }
+            }
+            if (bDark > 4 || bSkin > 3 || (bLumaSum / bSamples) < 105.0) {
+              borderEdgeInvalid = true
+              break
+            }
+            continue
           }
           var rgbDiffSum = 0.0
           var gradSum = 0.0
@@ -969,6 +1122,7 @@ object LichAmDocScannerEngine {
           if (avgRgbDiff < minEdgeRgbDiff) minEdgeRgbDiff = avgRgbDiff
           if (avgGrad < minEdgeGrad) minEdgeGrad = avgGrad
         }
+        if (borderEdgeInvalid) continue
         val nonBorderEdges = 4 - borderEdgeCount
         if (nonBorderEdges < 2 || minEdgeRgbDiff < 36.0 || minEdgeGrad < 26.0) continue
 
@@ -1083,7 +1237,7 @@ object LichAmDocScannerEngine {
         if (meanL < 95.0 || stdL < 16.0 || skinFrac > 0.25) continue
 
         val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
-        if (centerDist > 0.32) continue
+        if (centerDist > 0.36) continue
 
         // Penalize parallelogram shear & asymmetric trapezoid distortion (prevents mixing wavy clear
         // plastic lamination pouch edges with the crisp factory-cut inner card border!)
@@ -1108,14 +1262,14 @@ object LichAmDocScannerEngine {
           if (err > maxAngleErrDeg) maxAngleErrDeg = err
         }
 
-        val edgeInSkinFrac = edgeInSkinCnt.toDouble() / (nonBorderEdges * 12.0)
+        val edgeInSkinFrac = edgeInSkinCnt.toDouble() / 48.0
         val qScore =
           (sumEdgeRgbDiff / (nonBorderEdges * 140.0)) * 2.6 +
             (minEdgeRgbDiff / 120.0) * 1.8 +
             min(1.0, minEdgeGrad / 75.0) * 1.2 +
             min(1.0, stdL / 32.0) * 0.9 +
-            min(ar, 0.55) * 1.2 -
-            borderEdgeCount * 0.22 -
+            min(ar, 0.55) * 1.8 -
+            borderEdgeCount * 0.15 -
             skinFrac * 2.5 -
             edgeInSkinFrac * 4.5 -
             centerDist * 1.6 -
@@ -1677,7 +1831,7 @@ object LichAmDocScannerEngine {
           // middle of a continuous slightly-shaded white A4 sheet (both near 10..18px and deep
           // 28..44px past an edge remain >= 86% identical-brightness white paper!).
           val unpaddedPts = candidatePadded.map { doubleArrayOf(it[0] - pad, it[1] - pad) }
-          if (quadSlicesContinuousPaper(unpaddedPts, score, lumaArr, w, h)) continue
+          if (quadSlicesContinuousPaper(unpaddedPts, score, paperOrInkMask, lumaArr, w, h)) continue
 
           val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
           val borderTouches =
@@ -1816,6 +1970,7 @@ object LichAmDocScannerEngine {
   private fun quadSlicesContinuousPaper(
     ordered: List<DoubleArray>,
     score: IntArray,
+    paperOrInkMask: ByteArray,
     lumaArr: FloatArray,
     w: Int,
     h: Int,
@@ -1862,8 +2017,10 @@ object LichAmDocScannerEngine {
           if (ox in 0 until w && oy in 0 until h) {
             val oIdx = oy * w + ox
             nearCnt++
-            if (score[oIdx] >= 125) {
+            if (paperOrInkMask[oIdx].toInt() == 1 || score[oIdx] >= 125) {
               nearWhite++
+            }
+            if (score[oIdx] >= 125) {
               outL += lumaArr[oIdx]
               outWC++
             }
@@ -1875,20 +2032,22 @@ object LichAmDocScannerEngine {
           if (ox in 0 until w && oy in 0 until h) {
             val oIdx = oy * w + ox
             deepCnt++
-            if (score[oIdx] >= 125) {
+            if (paperOrInkMask[oIdx].toInt() == 1 || score[oIdx] >= 125) {
               deepWhite++
+            }
+            if (score[oIdx] >= 125) {
               deepL += lumaArr[oIdx]
               deepWC++
             }
           }
         }
       }
-      if (nearCnt >= 8 && deepCnt >= 8 && inWC >= 4 && outWC >= 8 && deepWC >= 8) {
+      if (nearCnt >= 8 && deepCnt >= 8 && inWC >= 4 && outWC >= 5 && deepWC >= 5) {
         val nearFrac = nearWhite.toDouble() / nearCnt
         val deepFrac = deepWhite.toDouble() / deepCnt
         val dNear = abs(inL / inWC - outL / outWC)
         val dDeep = abs(inL / inWC - deepL / deepWC)
-        if (nearFrac >= 0.86 && deepFrac >= 0.80 && dNear <= 28.0 && dDeep <= 32.0) {
+        if (nearFrac >= 0.82 && deepFrac >= 0.78 && dNear <= 28.0 && dDeep <= 32.0) {
           return true
         }
       }
