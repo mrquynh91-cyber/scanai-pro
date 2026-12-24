@@ -795,8 +795,13 @@ object LichAmDocScannerEngine {
       }
     }
 
-    data class RgbHoughLine(val votes: Float, val angleDeg: Int, val rho: Double)
-    val peaks = ArrayList<RgbHoughLine>(36)
+    data class RgbHoughLine(
+      val votes: Float,
+      val angleDeg: Int,
+      val rho: Double,
+      val isFrameBorder: Boolean = false,
+    )
+    val peaks = ArrayList<RgbHoughLine>(40)
     val accWork = acc.copyOf()
     repeat(36) {
       var bestIdx = -1
@@ -823,7 +828,13 @@ object LichAmDocScannerEngine {
         for (rIdx in rLo..rHi) accWork[rowOff + rIdx] = 0f
       }
     }
-    if (peaks.size < 4) return null
+    if (peaks.size < 2) return null
+    // Add synthetic frame-border lines so close-up ID cards touching left/right (or top/bottom)
+    // frame edges can still form clean 4-corner quads instead of returning null!
+    peaks.add(RgbHoughLine(0f, 0, 1.0, isFrameBorder = true))
+    peaks.add(RgbHoughLine(0f, 0, (w - 2).toDouble(), isFrameBorder = true))
+    peaks.add(RgbHoughLine(0f, 90, 1.0, isFrameBorder = true))
+    peaks.add(RgbHoughLine(0f, 90, (h - 2).toDouble(), isFrameBorder = true))
 
     fun angDiff(a1: Int, a2: Int): Int {
       val d = abs(a1 - a2) % 180
@@ -873,12 +884,19 @@ object LichAmDocScannerEngine {
         val pair2 = pairs[p2]
         if (abs(angDiff(pair1.angleDeg, pair2.angleDeg) - 90) > 16) continue
 
+        val borderLineCount =
+          (if (peaks[pair1.i].isFrameBorder) 1 else 0) +
+            (if (peaks[pair1.j].isFrameBorder) 1 else 0) +
+            (if (peaks[pair2.i].isFrameBorder) 1 else 0) +
+            (if (peaks[pair2.j].isFrameBorder) 1 else 0)
+        if (borderLineCount > 2) continue
+
         val c0 = intersectPolar(peaks[pair1.i], peaks[pair2.i]) ?: continue
         val c1 = intersectPolar(peaks[pair1.i], peaks[pair2.j]) ?: continue
         val c2 = intersectPolar(peaks[pair1.j], peaks[pair2.j]) ?: continue
         val c3 = intersectPolar(peaks[pair1.j], peaks[pair2.i]) ?: continue
         val rawPts = listOf(c0, c1, c2, c3)
-        if (rawPts.any { !it[0].isFinite() || !it[1].isFinite() || it[0] < 2.0 || it[0] > w - 3.0 || it[1] < 2.0 || it[1] > h - 3.0 }) {
+        if (rawPts.any { !it[0].isFinite() || !it[1].isFinite() || it[0] < -6.0 || it[0] > w + 6.0 || it[1] < -6.0 || it[1] > h + 6.0 }) {
           continue
         }
 
@@ -893,16 +911,26 @@ object LichAmDocScannerEngine {
           }
         if (!isSafeAutoCropQuad(normPts, w, h, ar.toFloat())) continue
 
-        // Require all 4 edges to have strong RGB color step & crisp boundary gradient
+        // Require all non-border edges (>= 2) to have strong RGB color step & crisp boundary gradient
         val mx = ordered.sumOf { it[0] } * 0.25
         val my = ordered.sumOf { it[1] } * 0.25
         var minEdgeRgbDiff = Double.POSITIVE_INFINITY
         var sumEdgeRgbDiff = 0.0
         var minEdgeGrad = Double.POSITIVE_INFINITY
         var edgeInSkinCnt = 0
+        var borderEdgeCount = 0
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
+          val isBorderEdge =
+            (a[0] <= 4.0 && b[0] <= 4.0) ||
+              (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
+              (a[1] <= 4.0 && b[1] <= 4.0) ||
+              (a[1] >= h - 5.0 && b[1] >= h - 5.0)
+          if (isBorderEdge) {
+            borderEdgeCount++
+            continue
+          }
           val dx = b[0] - a[0]
           val dy = b[1] - a[1]
           val elen = max(1.0, hypot(dx, dy))
@@ -941,7 +969,8 @@ object LichAmDocScannerEngine {
           if (avgRgbDiff < minEdgeRgbDiff) minEdgeRgbDiff = avgRgbDiff
           if (avgGrad < minEdgeGrad) minEdgeGrad = avgGrad
         }
-        if (minEdgeRgbDiff < 36.0 || minEdgeGrad < 26.0) continue
+        val nonBorderEdges = 4 - borderEdgeCount
+        if (nonBorderEdges < 2 || minEdgeRgbDiff < 36.0 || minEdgeGrad < 26.0) continue
 
         // Reject candidate edges that slice straight through the middle of a continuous white paper sheet
         // (e.g. blank gap between a text block and signature/footer on an A4 document).
@@ -950,6 +979,12 @@ object LichAmDocScannerEngine {
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
+          val isBorderEdge =
+            (a[0] <= 4.0 && b[0] <= 4.0) ||
+              (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
+              (a[1] <= 4.0 && b[1] <= 4.0) ||
+              (a[1] >= h - 5.0 && b[1] >= h - 5.0)
+          if (isBorderEdge) continue
           val dx = b[0] - a[0]
           val dy = b[1] - a[1]
           val elen = max(1.0, hypot(dx, dy))
@@ -1073,13 +1108,14 @@ object LichAmDocScannerEngine {
           if (err > maxAngleErrDeg) maxAngleErrDeg = err
         }
 
-        val edgeInSkinFrac = edgeInSkinCnt.toDouble() / 48.0
+        val edgeInSkinFrac = edgeInSkinCnt.toDouble() / (nonBorderEdges * 12.0)
         val qScore =
-          (sumEdgeRgbDiff / (4.0 * 140.0)) * 2.6 +
+          (sumEdgeRgbDiff / (nonBorderEdges * 140.0)) * 2.6 +
             (minEdgeRgbDiff / 120.0) * 1.8 +
             min(1.0, minEdgeGrad / 75.0) * 1.2 +
             min(1.0, stdL / 32.0) * 0.9 +
             min(ar, 0.55) * 1.2 -
+            borderEdgeCount * 0.22 -
             skinFrac * 2.5 -
             edgeInSkinFrac * 4.5 -
             centerDist * 1.6 -
@@ -1148,6 +1184,15 @@ object LichAmDocScannerEngine {
     for (k in 0 until 4) {
       val a = quad[k]
       val b = quad[(k + 1) % 4]
+      val isBorderEdge =
+        (a[0] <= 4.0 && b[0] <= 4.0) ||
+          (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
+          (a[1] <= 4.0 && b[1] <= 4.0) ||
+          (a[1] >= h - 5.0 && b[1] >= h - 5.0)
+      if (isBorderEdge) {
+        lines[k] = fitRobustLine(emptyList(), a, b)
+        continue
+      }
       val dx = b[0] - a[0]
       val dy = b[1] - a[1]
       val elen = max(1.0, hypot(dx, dy))
@@ -1628,6 +1673,12 @@ object LichAmDocScannerEngine {
           val quadRawBright = qInRawBright.toDouble() / (qGridN * qGridN)
           if (quadPurity < 0.78 || quadRawBright < 0.45) continue
 
+          // Reject Stage-1 high-threshold sub-blobs (e.g. p70/p80) that cut straight through the
+          // middle of a continuous slightly-shaded white A4 sheet (both near 10..18px and deep
+          // 28..44px past an edge remain >= 86% identical-brightness white paper!).
+          val unpaddedPts = candidatePadded.map { doubleArrayOf(it[0] - pad, it[1] - pad) }
+          if (quadSlicesContinuousPaper(unpaddedPts, score, lumaArr, w, h)) continue
+
           val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
           val borderTouches =
             candidatePadded.count { p ->
@@ -1702,10 +1753,16 @@ object LichAmDocScannerEngine {
       // NEVER let Stage-2 Hough slice off a smaller sub-rectangle (e.g. snapping onto an internal
       // vertical table divider inside an EMS form) — unless Stage-1 bled onto an image corner or
       // more frame borders than Hough while Hough still keeps >= 55% of Stage-1's area!
+      // Also never let Stage-2 collapse a non-corner-pinned full-page Stage-1 sheet (>= 45% area,
+      // rect >= 0.78, e.g. with a small thumb notch) down to a tiny < 50% sub-slice!
       val houghIsSmallerSubcropOfCleanS1 =
-        bestCandRect >= 0.86 &&
+        (bestCandRect >= 0.86 &&
           ((!s1HasMoreBorderBleed && houghResult.areaRatio < s1AreaRatio * 0.82f) ||
-            houghResult.areaRatio < s1AreaRatio * 0.55f)
+            houghResult.areaRatio < s1AreaRatio * 0.55f)) ||
+          (s1AreaRatio >= 0.45f &&
+            bestCandRect >= 0.78 &&
+            s1CornerPins == 0 &&
+            houghResult.areaRatio < s1AreaRatio * 0.50f)
       // Prefer Stage-2 Hough when Stage-1 merged multiple papers/folder flaps (s1HasMoreBorderBleed
       // or bestCandRect < 0.88), OR Hough has clearly higher confidence.
       val houghCleaner =
@@ -1749,6 +1806,94 @@ object LichAmDocScannerEngine {
     val confidence = clampF((bestCandRect * 0.65 + contrastSignal * 0.35).toFloat(), 0f, 1f)
 
     return PaperDetectionResult(corners = trimmed, confidence = confidence, areaRatio = areaRatio)
+  }
+
+  /**
+   * Returns true if any edge of [ordered] (in unpadded pixel coords) slices directly through the
+   * middle of a continuous white/neutral paper region (i.e. both 10..18px and 28..44px beyond that
+   * edge remain >= 86% / >= 80% matching-luminance paper).
+   */
+  private fun quadSlicesContinuousPaper(
+    ordered: List<DoubleArray>,
+    score: IntArray,
+    lumaArr: FloatArray,
+    w: Int,
+    h: Int,
+  ): Boolean {
+    if (ordered.size != 4) return false
+    val mx = ordered.sumOf { it[0] } * 0.25
+    val my = ordered.sumOf { it[1] } * 0.25
+    for (k in 0 until 4) {
+      val a = ordered[k]
+      val b = ordered[(k + 1) % 4]
+      val dx = b[0] - a[0]
+      val dy = b[1] - a[1]
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+      var nearCnt = 0
+      var nearWhite = 0
+      var deepCnt = 0
+      var deepWhite = 0
+      var inL = 0.0
+      var inWC = 0
+      var outL = 0.0
+      var outWC = 0
+      var deepL = 0.0
+      var deepWC = 0
+      for (si in 0 until 8) {
+        val t = 0.14 + 0.72 * si / 7.0
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        val ix = clampI((ex - nx * 8.0).roundToInt(), 0, w - 1)
+        val iy = clampI((ey - ny * 8.0).roundToInt(), 0, h - 1)
+        val iIdx = iy * w + ix
+        if (score[iIdx] >= 125) {
+          inL += lumaArr[iIdx]
+          inWC++
+        }
+        for (d in doubleArrayOf(10.0, 18.0)) {
+          val ox = (ex + nx * d).roundToInt()
+          val oy = (ey + ny * d).roundToInt()
+          if (ox in 0 until w && oy in 0 until h) {
+            val oIdx = oy * w + ox
+            nearCnt++
+            if (score[oIdx] >= 125) {
+              nearWhite++
+              outL += lumaArr[oIdx]
+              outWC++
+            }
+          }
+        }
+        for (d in doubleArrayOf(28.0, 44.0)) {
+          val ox = (ex + nx * d).roundToInt()
+          val oy = (ey + ny * d).roundToInt()
+          if (ox in 0 until w && oy in 0 until h) {
+            val oIdx = oy * w + ox
+            deepCnt++
+            if (score[oIdx] >= 125) {
+              deepWhite++
+              deepL += lumaArr[oIdx]
+              deepWC++
+            }
+          }
+        }
+      }
+      if (nearCnt >= 8 && deepCnt >= 8 && inWC >= 4 && outWC >= 8 && deepWC >= 8) {
+        val nearFrac = nearWhite.toDouble() / nearCnt
+        val deepFrac = deepWhite.toDouble() / deepCnt
+        val dNear = abs(inL / inWC - outL / outWC)
+        val dDeep = abs(inL / inWC - deepL / deepWC)
+        if (nearFrac >= 0.86 && deepFrac >= 0.80 && dNear <= 28.0 && dDeep <= 32.0) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /**
@@ -2020,6 +2165,7 @@ object LichAmDocScannerEngine {
         val edgeSeamGrads = DoubleArray(4)
         var minEdgeInBright = 1.0
         var interiorSliceCount = 0
+        var hardInteriorWhiteSlice = false
         for (k in 0 until 4) {
           val a = ordered[k]
           val b = ordered[(k + 1) % 4]
@@ -2067,17 +2213,21 @@ object LichAmDocScannerEngine {
           edgeSeamGrads[k] = seamGradSum / samples
 
           // Internal table/column border detector:
-          // If an edge has bright white paper on BOTH sides (edgeContrast < 50), verify whether the
-          // SAME white sheet continues seamlessly past this edge (with dark desk continuing past both
-          // ends of the edge). Printed vertical/horizontal table lines inside EMS forms fail this
-          // check cleanly, whereas adjacent/misaligned stacked sheets do not!
-          if (edgeContrasts[k] < 50.0) {
+          // If an edge has moderate/low outward contrast (edgeContrast < 72), verify whether the
+          // SAME white sheet continues past this edge — either immediately (10..18px) OR past a
+          // shaded printed table header row (28..44px). Printed horizontal/vertical table borders
+          // inside forms fail this check cleanly, whereas adjacent/misaligned stacked sheets do not!
+          if (edgeContrasts[k] < 95.0) {
             var outBandCnt = 0
             var outBandPaper = 0
+            var deepCnt = 0
+            var deepPaper = 0
             var inWhiteLumaSum = 0.0
             var inWhiteCnt = 0
             var outWhiteLumaSum = 0.0
             var outWhiteCnt = 0
+            var deepWhiteLumaSum = 0.0
+            var deepWhiteCnt = 0
             val bandSamples = 8
             for (si in 0 until bandSamples) {
               val t = 0.14 + 0.72 * si / (bandSamples - 1)
@@ -2103,6 +2253,19 @@ object LichAmDocScannerEngine {
                   }
                 }
               }
+              for (dDeep in doubleArrayOf(28.0, 44.0)) {
+                val ox = (ex + nx * dDeep).roundToInt()
+                val oy = (ey + ny * dDeep).roundToInt()
+                if (ox in 0 until w && oy in 0 until h) {
+                  val oIdx = oy * w + ox
+                  deepCnt++
+                  if (paperOrInkMask[oIdx].toInt() == 1 || score[oIdx] >= 125) deepPaper++
+                  if (score[oIdx] >= 130) {
+                    deepWhiteLumaSum += lumaArr[oIdx]
+                    deepWhiteCnt++
+                  }
+                }
+              }
             }
             var flankCnt = 0
             var flankDark = 0
@@ -2116,7 +2279,8 @@ object LichAmDocScannerEngine {
                 }
               }
             }
-            val outPaperFrac = if (outBandCnt > 0) outBandPaper.toDouble() / outBandCnt else 0.0
+            val nearOutPaperFrac = if (outBandCnt > 0) outBandPaper.toDouble() / outBandCnt else 0.0
+            val deepOutPaperFrac = if (deepCnt > 0) deepPaper.toDouble() / deepCnt else 0.0
             val flankDarkFrac = if (flankCnt > 0) flankDark.toDouble() / flankCnt else 0.0
             val lumaMatch =
               if (inWhiteCnt > 0 && outWhiteCnt > 0) {
@@ -2124,16 +2288,35 @@ object LichAmDocScannerEngine {
               } else {
                 true
               }
+            val deepLumaMatch =
+              if (inWhiteCnt > 0 && deepWhiteCnt > 0) {
+                abs(inWhiteLumaSum / inWhiteCnt - deepWhiteLumaSum / deepWhiteCnt) <= 28.0
+              } else {
+                true
+              }
             val flankConfirmsSameSheet =
-              (flankCnt > 0 && flankDarkFrac >= 0.50) || (flankCnt == 0 && outPaperFrac >= 0.88)
-            if (outBandCnt >= 8 && outPaperFrac >= 0.78 && flankConfirmsSameSheet && lumaMatch) {
+              (flankCnt > 0 && flankDarkFrac >= 0.50) || (flankCnt == 0 && nearOutPaperFrac >= 0.88)
+            val nearContinuation =
+              outBandCnt >= 8 && nearOutPaperFrac >= 0.78 && flankConfirmsSameSheet && lumaMatch
+            val deepContinuation =
+              deepCnt >= 8 && deepOutPaperFrac >= 0.80 && flankConfirmsSameSheet && deepLumaMatch
+            val overwhelminglySameSheet =
+              outBandCnt >= 8 &&
+                deepCnt >= 8 &&
+                nearOutPaperFrac >= 0.86 &&
+                deepOutPaperFrac >= 0.80 &&
+                lumaMatch &&
+                deepLumaMatch &&
+                edgeContrasts[k] < 95.0
+            if (nearContinuation || deepContinuation || overwhelminglySameSheet) {
               interiorSliceCount++
               // Printed black table borders inside a sheet must NOT earn paper-seam credit
               edgeSeamGrads[k] = 0.0
+              if (overwhelminglySameSheet) hardInteriorWhiteSlice = true
             }
           }
         }
-        if (minEdgeInBright < 0.55) continue
+        if (hardInteriorWhiteSlice || minEdgeInBright < 0.55) continue
         val sortedEc = edgeContrasts.sortedArray()
         val minSeamGrad = edgeSeamGrads.minOrNull() ?: 0.0
         // Accept either:

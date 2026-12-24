@@ -984,4 +984,93 @@ class LichAmDocScannerGuardsTest {
     val sg = (stampPx shr 8) and 0xFF
     assertTrue("Red stamp must remain vivid red (R=$sr, G=$sg)", sr - sg > 140)
   }
+
+  @Test
+  fun rgbHoughDetectsFullWidthCloseupCccdHeldInHandOverBrightTileFloor() {
+    val w = 194
+    val h = 320
+    val px = IntArray(w * h)
+    val luma = FloatArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            // Full-width close-up CCCD card spanning x=0..193, y=155..272
+            y in 155..272 -> {
+              when {
+                x in 12..48 && y in 188..248 -> Triple(78, 72, 74) // portrait
+                x in 16..42 && y in 162..182 -> Triple(192, 48, 42) // red emblem
+                y % 9 == 0 && x in 58..162 -> Triple(28, 34, 38) // printed text
+                x <= 52 || x >= 150 -> Triple(78, 168, 180) // cyan borders
+                else -> Triple(162, 184, 152) // yellow-green center
+              }
+            }
+            // Bright tile floor at top
+            y < 118 -> Triple(182, 185, 188)
+            // Warm hand behind card (above & below card edges)
+            else -> Triple(142, 92, 68)
+          }
+        px[y * w + x] = argb(r, g, b)
+        luma[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      }
+    }
+
+    val rgbRes = LichAmDocScannerEngine.detectCardCornersRgbHough(px, luma, w, h)
+    assertTrue("Expected RGB-Hough to detect full-width close-up CCCD", rgbRes != null)
+    val rc = rgbRes!!.corners
+    assertTrue("RGB-Hough TL.y=${rc[0].y} should cut out tile floor/hand (0.44..0.54)", rc[0].y in 0.44f..0.54f)
+    assertTrue("RGB-Hough BL.y=${rc[3].y} should match bottom of card (0.80..0.90)", rc[3].y in 0.80f..0.90f)
+
+    val fullRes = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected full pipeline to detect full-width close-up CCCD", fullRes != null)
+    val fc = fullRes!!.corners
+    assertTrue("Full pipeline TL.y=${fc[0].y} should cut out tile floor/hand (0.44..0.54)", fc[0].y in 0.44f..0.54f)
+    assertTrue("Full pipeline BL.y=${fc[3].y} should match bottom of card (0.80..0.90)", fc[3].y in 0.80f..0.90f)
+  }
+
+  @Test
+  fun fullPipelineDoesNotSliceWhiteA4AtShadedTableHeaderWhenThumbTouchesLeftMargin() {
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val (r, g, b) =
+          when {
+            // Warm thumb holding left margin of paper
+            x in 0..38 && y in 220..280 -> Triple(168, 118, 86)
+            // Full white A4 sheet
+            x in 14..224 && y in 64..314 -> {
+              when {
+                // Shaded gray table header band around y=142..156
+                x in 30..208 && y in 142..156 -> Triple(138, 140, 144)
+                // Dark printed horizontal border above/below table header
+                x in 30..208 && (y == 141 || y == 157 || y == 170) -> Triple(35, 35, 38)
+                // Upper text lines
+                x in 34..198 && y in 86..132 && y % 9 in 0..1 -> Triple(42, 42, 46)
+                // Lower signature & footer lines
+                x in 130..200 && y in 205..250 && y % 11 in 0..1 -> Triple(40, 42, 46)
+                x in 42..180 && y in 292..306 && y % 6 == 0 -> Triple(45, 45, 48)
+                else -> Triple(208, 210, 212)
+              }
+            }
+            // Blue folder border on left/top
+            x in 6..226 && y in 56..318 -> Triple(74, 102, 168)
+            // Bright hospital tile floor background
+            else -> Triple(160, 154, 142)
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected full pipeline to detect full A4 sheet", res != null)
+    val c = res!!.corners
+    assertTrue("BR.y=${c[2].y} must keep full A4 sheet (>= 0.90), not slice at table header ~0.44!", c[2].y >= 0.90f)
+    assertTrue("areaRatio=${res.areaRatio} must be >= 0.55", res.areaRatio >= 0.55f)
+  }
 }
