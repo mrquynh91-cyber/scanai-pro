@@ -1917,10 +1917,33 @@ object LichAmDocScannerEngine {
             bestCandRect >= 0.78 &&
             s1CornerPins == 0 &&
             houghResult.areaRatio < s1AreaRatio * 0.50f)
+      fun maxCornerAngleErr(pts: List<NormPoint>): Double {
+        var worst = 0.0
+        for (i in 0 until 4) {
+          val prev = pts[(i + 3) % 4]
+          val cur = pts[i]
+          val next = pts[(i + 1) % 4]
+          val v1x = (prev.x - cur.x) * w.toDouble()
+          val v1y = (prev.y - cur.y) * h.toDouble()
+          val v2x = (next.x - cur.x) * w.toDouble()
+          val v2y = (next.y - cur.y) * h.toDouble()
+          val denom = hypot(v1x, v1y) * hypot(v2x, v2y)
+          if (denom > 1e-3) {
+            val cosA = clampD((v1x * v2x + v1y * v2y) / denom, -1.0, 1.0)
+            worst = max(worst, abs(Math.toDegrees(kotlin.math.acos(cosA)) - 90.0))
+          }
+        }
+        return worst
+      }
+      val s1Skew = maxCornerAngleErr(s1Norm)
+      val houghSkew = maxCornerAngleErr(houghResult.corners)
+      val houghMoreSkewedThanCleanS1 =
+        !s1HasMoreBorderBleed && bestCandRect >= 0.80 && houghSkew > s1Skew + 4.5
       // Prefer Stage-2 Hough when Stage-1 merged multiple papers/folder flaps (s1HasMoreBorderBleed
-      // or bestCandRect < 0.88), OR Hough has clearly higher confidence.
+      // or bestCandRect < 0.88), OR Hough has clearly higher confidence (and is not more skewed!).
       val houghCleaner =
         !houghIsSmallerSubcropOfCleanS1 &&
+          !houghMoreSkewedThanCleanS1 &&
           ((s1CornerPins > houghCornerPins && houghResult.confidence >= 0.76f) ||
             (s1HasMoreBorderBleed && houghResult.confidence >= 0.80f) ||
             bestCandRect < 0.88 ||
@@ -2491,6 +2514,30 @@ object LichAmDocScannerEngine {
         val inkBonus = min(1.0, inLumaStd / 28.0) * 0.85
         // Seam bonus rewards the TOP sheet (crisp shadow seam on all 4 sides) over an occluded bottom sheet!
         val seamBonus = min(1.0, minSeamGrad / 45.0) * 0.75
+        val topW = hypot(ordered[1][0] - ordered[0][0], ordered[1][1] - ordered[0][1])
+        val botW = hypot(ordered[2][0] - ordered[3][0], ordered[2][1] - ordered[3][1])
+        val leftH = hypot(ordered[3][0] - ordered[0][0], ordered[3][1] - ordered[0][1])
+        val rightH = hypot(ordered[2][0] - ordered[1][0], ordered[2][1] - ordered[1][1])
+        val minSym =
+          min(
+            min(topW, botW) / max(1.0, max(topW, botW)),
+            min(leftH, rightH) / max(1.0, max(leftH, rightH)),
+          )
+        var maxAngleErrDeg = 0.0
+        for (k in 0 until 4) {
+          val prev = ordered[(k + 3) % 4]
+          val curr = ordered[k]
+          val next = ordered[(k + 1) % 4]
+          val v1x = prev[0] - curr[0]
+          val v1y = prev[1] - curr[1]
+          val v2x = next[0] - curr[0]
+          val v2y = next[1] - curr[1]
+          val l1 = max(1.0, hypot(v1x, v1y))
+          val l2 = max(1.0, hypot(v2x, v2y))
+          val cosA = clampD((v1x * v2x + v1y * v2y) / (l1 * l2), -1.0, 1.0)
+          val err = abs(kotlin.math.acos(cosA) * 180.0 / PI - 90.0)
+          if (err > maxAngleErrDeg) maxAngleErrDeg = err
+        }
         val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
         val qScore =
           brightFrac * 3.0 +
@@ -2502,7 +2549,9 @@ object LichAmDocScannerEngine {
             seamBonus -
             interiorSliceCount * 2.8 -
             borderClips * 0.25 -
-            centerDist * 0.85
+            centerDist * 0.85 -
+            (maxAngleErrDeg / 10.0) * 1.10 -
+            (1.0 - minSym) * 1.25
 
         if (qScore > bestScore) {
           bestScore = qScore

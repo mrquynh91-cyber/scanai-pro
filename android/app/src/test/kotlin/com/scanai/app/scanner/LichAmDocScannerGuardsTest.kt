@@ -1228,4 +1228,64 @@ class LichAmDocScannerGuardsTest {
     assertTrue("TR.x=${c[1].x} must exclude right brochure/floor (< 0.91)", c[1].x < 0.91f)
     assertTrue("BR.y=${c[2].y} must keep full A4 height (>= 0.92)", c[2].y >= 0.92f)
   }
+
+  @Test
+  fun rotatedWhiteEmsReceiptWithDeskGlareSpot_locksSquareWithoutShear() {
+    val w = 240
+    val h = 320
+    val px = IntArray(w * h)
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    val cx = 120.0
+    val cy = 148.0
+    val rad = Math.toRadians(-35.0)
+    val cosA = kotlin.math.cos(rad)
+    val sinA = kotlin.math.sin(rad)
+    val halfW = 84.0
+    val halfH = 60.0
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val dx = x - cx
+        val dy = y - cy
+        val rx = dx * cosA + dy * sinA
+        val ry = -dx * sinA + dy * cosA
+        val inReceipt = kotlin.math.abs(rx) <= halfW && kotlin.math.abs(ry) <= halfH
+        val glareSpot = kotlin.math.hypot(x - 196.0, y - 92.0) <= 9.0
+        val (r, g, b) =
+          when {
+            inReceipt -> {
+              val isBarcodeOrText =
+                (ry in -48.0..-30.0 && rx in -30.0..48.0 && (rx.toInt() and 3) == 0) ||
+                  (ry in -20.0..46.0 && kotlin.math.abs(ry.toInt() % 11) <= 1 && rx in -72.0..72.0)
+              if (isBarcodeOrText) Triple(34, 38, 42) else Triple(228, 232, 236)
+            }
+            glareSpot -> Triple(248, 250, 252)
+            else -> Triple(24, 98, 168) // glossy blue desk
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected rotated EMS receipt to be detected", res != null)
+    val c = res!!.corners
+    for (i in 0 until 4) {
+      val prev = c[(i + 3) % 4]
+      val cur = c[i]
+      val next = c[(i + 1) % 4]
+      val v1x = (prev.x - cur.x) * w.toDouble()
+      val v1y = (prev.y - cur.y) * h.toDouble()
+      val v2x = (next.x - cur.x) * w.toDouble()
+      val v2y = (next.y - cur.y) * h.toDouble()
+      val cosAng =
+        ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+          .coerceIn(-1.0, 1.0)
+      val angleDeg = Math.toDegrees(kotlin.math.acos(cosAng))
+      assertTrue(
+        "Corner $i angle=${"%.1f".format(angleDeg)}° must be within 83°..97° (no shear!)",
+        angleDeg in 83.0..97.0,
+      )
+    }
+  }
 }
