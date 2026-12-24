@@ -1838,9 +1838,22 @@ $sheetTags
       zip.putXml(
         "word/settings.xml",
         """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="${WordMathOmmlConverter.MATH_NS}">
   <w:zoom w:percent="100"/>
   <w:defaultTabStop w:val="720"/>
+  <m:mathPr>
+    <m:mathFont m:val="Cambria Math"/>
+    <m:brkBin m:val="before"/>
+    <m:brkBinSub m:val="--"/>
+    <m:smallFrac m:val="0"/>
+    <m:dispDef/>
+    <m:lMargin m:val="0"/>
+    <m:rMargin m:val="0"/>
+    <m:defJc m:val="centerGroup"/>
+    <m:wrapIndent m:val="1440"/>
+    <m:intLim m:val="subSup"/>
+    <m:naryLim m:val="undOvr"/>
+  </m:mathPr>
   <w:compat>
     <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
   </w:compat>
@@ -1853,6 +1866,11 @@ $sheetTags
 <w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:font w:name="Times New Roman">
     <w:charset w:val="A3"/>
+    <w:family w:val="roman"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+  <w:font w:name="Cambria Math">
+    <w:charset w:val="00"/>
     <w:family w:val="roman"/>
     <w:pitch w:val="variable"/>
   </w:font>
@@ -1879,7 +1897,7 @@ $sheetTags
       val documentXml = buildString {
         append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
         append("\n")
-        append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">""")
+        append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:m="${WordMathOmmlConverter.MATH_NS}">""")
         append("\n<w:body>\n")
         append(bodyContentXml)
         append("\n$sectPr\n")
@@ -1999,7 +2017,18 @@ $sheetTags
     firstLineIndentDxa: Int = 0,
   ): String {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
-    val jcVal = wordAlignVal(align)
+    val trimmedForAlign = text.trim()
+    val rawJcVal = wordAlignVal(align)
+    // Prevent short lines (e.g. "Chọn đáp án", "Lời giải.") from stretching across the full page width
+    val jcVal =
+      if (
+        rawJcVal == "both" &&
+          (trimmedForAlign.length < 48 || trimmedForAlign.split(Regex("\\s+")).size <= 5)
+      ) {
+        "left"
+      } else {
+        rawJcVal
+      }
     val indTag =
       when {
         indentLeftDxa > 0 && firstLineIndentDxa > 0 ->
@@ -2008,16 +2037,42 @@ $sheetTags
         firstLineIndentDxa > 0 -> "<w:ind w:firstLine=\"$firstLineIndentDxa\"/>"
         else -> ""
       }
-    val runs = parseInlineFormattedRuns(text, bold, italic, underline)
+    val segments = WordMathOmmlConverter.splitTextAndMath(text)
+    val isStandaloneDisplayMath =
+      segments.size == 1 && (segments[0] as? WordMathOmmlConverter.Segment.MathExpr)?.display == true
     val runsXml = buildString {
-      runs.forEach { r ->
-        val bTag = if (r.bold) "<w:b/><w:bCs/>" else ""
-        val iTag = if (r.italic) "<w:i/><w:iCs/>" else ""
-        val uTag = if (r.underline) "<w:u w:val=\"single\"/>" else ""
-        val clean = escapeXml(r.text)
+      if (segments.isEmpty()) {
+        val bTag = if (bold) "<w:b/><w:bCs/>" else ""
+        val iTag = if (italic) "<w:i/><w:iCs/>" else ""
+        val uTag = if (underline) "<w:u w:val=\"single\"/>" else ""
         append(
-          "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r>"
+          "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\"></w:t></w:r>"
         )
+      } else {
+        segments.forEach { seg ->
+          when (seg) {
+            is WordMathOmmlConverter.Segment.PlainText -> {
+              val runs = parseInlineFormattedRuns(seg.text, bold, italic, underline)
+              runs.forEach { r ->
+                val bTag = if (r.bold) "<w:b/><w:bCs/>" else ""
+                val iTag = if (r.italic) "<w:i/><w:iCs/>" else ""
+                val uTag = if (r.underline) "<w:u w:val=\"single\"/>" else ""
+                val clean = escapeXml(r.text)
+                append(
+                  "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r>"
+                )
+              }
+            }
+            is WordMathOmmlConverter.Segment.MathExpr -> {
+              val omath = WordMathOmmlConverter.latexToOmml(seg.latex, sizeHalfPt = sizeHalfPt, bold = bold)
+              if (isStandaloneDisplayMath) {
+                append("<m:oMathPara>$omath</m:oMathPara>")
+              } else {
+                append(omath)
+              }
+            }
+          }
+        }
       }
     }
     return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr>$runsXml</w:p>\n"
