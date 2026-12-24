@@ -121,4 +121,95 @@ class SmartPdfEditorMathTest {
     assertEquals(56, g)
     assertEquals(56, b)
   }
+
+  @Test
+  fun partialEditPlanPreservesOriginalLinePixelsWhenAppendingOrEditingTail() {
+    val origLine = "Thí sinh trả lời từ câu 1 đến câu 20, mỗi câu hỏi thí sinh chỉ chọn một phương án."
+    val base =
+      PdfTextOverlay(
+        pageIndex = 0,
+        text = origLine,
+        originalText = origLine,
+        leftNorm = 0.06f,
+        topNorm = 0.25f,
+        widthNorm = 0.72f,
+        heightNorm = 0.020f,
+        fontSizeRatio = 0.014f,
+        inkRightNorm = 0.778f,
+        wordBoxes =
+          listOf(
+            DetectedWordBox("Thí", 0.060f, 0.095f),
+            DetectedWordBox("sinh", 0.100f, 0.145f),
+            DetectedWordBox("chọn", 0.560f, 0.610f),
+            DetectedWordBox("phương", 0.650f, 0.720f),
+            DetectedWordBox("án.", 0.726f, 0.778f),
+          ),
+      )
+
+    // 1. Unchanged -> NoOp (zero whiteout, zero redraw!)
+    val noOp = SmartPdfEditorEngine.computePartialEditPlan(base)
+    assertTrue("Unchanged text must be NoOp", noOp is SmartPdfEditorEngine.PartialEditPlan.NoOp)
+
+    // 2. Pure suffix append (" đúng") -> AppendOnly right at inkRightNorm (zero whiteout on original line!)
+    val appended = SmartPdfEditorEngine.computePartialEditPlan(base.copy(text = "$origLine đúng"))
+    assertTrue("Appending at end must use AppendOnly", appended is SmartPdfEditorEngine.PartialEditPlan.AppendOnly)
+    val app = appended as SmartPdfEditorEngine.PartialEditPlan.AppendOnly
+    assertEquals(0.778f, app.startXNorm, 0.001f)
+    assertEquals(" đúng", app.drawText)
+
+    // 3. Replacing only the trailing word while keeping leading words -> TailReplace
+    val tailEdit =
+      SmartPdfEditorEngine.computePartialEditPlan(
+        base.copy(
+          originalText = "Thí sinh chọn phương án.",
+          text = "Thí sinh chọn đáp án đúng.",
+        )
+      )
+    assertTrue("Editing trailing words must use TailReplace", tailEdit is SmartPdfEditorEngine.PartialEditPlan.TailReplace)
+    val tr = tailEdit as SmartPdfEditorEngine.PartialEditPlan.TailReplace
+    assertTrue("Whiteout must start strictly after 'chọn' (0.610)", tr.whiteoutLeftNorm > 0.610f)
+    assertEquals(" đáp án đúng.", tr.drawText)
+
+    // 4. Moved overlay -> FullReplace
+    val moved = SmartPdfEditorEngine.computePartialEditPlan(base.copy(text = "$origLine đúng", wasMoved = true))
+    assertTrue("Moved overlay must use FullReplace", moved is SmartPdfEditorEngine.PartialEditPlan.FullReplace)
+  }
+
+  @Test
+  fun detectsLatexComputerModernAndVnrSerifPdfFonts() {
+    val latexMeta = "/BaseFont /ABCDEF+VNR10 /BaseFont /GHIJKL+VNTI10 /BaseFont /MNOPQR+CMR10"
+    assertEquals(
+      PdfFontFamily.SERIF,
+      SmartPdfEditorEngine.detectDominantPdfFontFamilyFromMetadata(latexMeta),
+    )
+  }
+
+  @Test
+  fun detectsItalicForwardSlantVsUprightStrokes() {
+    val bw = 120
+    val bh = 32
+    val upright = BooleanArray(bw * bh)
+    val italic = BooleanArray(bw * bh)
+
+    // Draw 6 vertical upright stems (width 2px) vs 6 forward-slanted italic stems (~14 deg: dx = +0.25 * (bot - y))
+    for (stem in 0 until 6) {
+      val baseX = 12 + stem * 16
+      for (y in 4..26) {
+        for (t in 0..1) {
+          upright[y * bw + (baseX + t)] = true
+          val shift = ((26 - y) * 0.25f).toInt()
+          italic[y * bw + (baseX + shift + t)] = true
+        }
+      }
+    }
+
+    assertTrue(
+      "Expected upright strokes to NOT be classified as italic",
+      !SmartPdfEditorEngine.detectItalicSlantFromInk(upright, bw, bh, 4, 26, 8, 112),
+    )
+    assertTrue(
+      "Expected 14-degree forward-slanted strokes to be classified as italic",
+      SmartPdfEditorEngine.detectItalicSlantFromInk(italic, bw, bh, 4, 26, 8, 115),
+    )
+  }
 }

@@ -48,6 +48,12 @@ enum class PdfFontFamily(val labelVi: String) {
   }
 }
 
+data class DetectedWordBox(
+  val text: String,
+  val leftNorm: Float,
+  val rightNorm: Float,
+)
+
 /**
  * Pixel-exact typography properties measured directly from the original PDF line bitmap before whiteout.
  */
@@ -56,10 +62,12 @@ data class SampledLineStyle(
   val fontSizeRatio: Float,
   val matchedScaleX: Float,
   val isBold: Boolean,
+  val isItalic: Boolean = false,
   val textColorArgb: Int,
   val bgColorArgb: Int,
   val baselineOffsetNorm: Float?,
   val maxRightNorm: Float?,
+  val inkRightNorm: Float? = null,
 )
 
 /**
@@ -73,6 +81,7 @@ data class DetectedTextLine(
   val topNorm: Float,
   val widthNorm: Float,
   val heightNorm: Float,
+  val wordBoxes: List<DetectedWordBox> = emptyList(),
 )
 
 /**
@@ -91,10 +100,14 @@ data class PdfTextOverlay(
   val fontSizeRatio: Float, // textSizePx / pageHeightPx
   val matchedScaleX: Float = 1f, // Horizontal width ratio matched to original PDF font (Arial/Calibri/Times)
   val isBold: Boolean = false,
+  val isItalic: Boolean = false,
   val fontFamily: PdfFontFamily = PdfFontFamily.SANS_CLASSIC,
   val autoFitWidth: Boolean = true,
   val baselineOffsetNorm: Float? = null,
   val maxRightNorm: Float? = null,
+  val inkRightNorm: Float? = null,
+  val wordBoxes: List<DetectedWordBox> = emptyList(),
+  val wasMoved: Boolean = false,
   val textColorArgb: Int = PdfTextColorPreset.SCAN_INK.argb,
   val sampledInkColorArgb: Int? = null,
   val fillBackground: Boolean = true,
@@ -156,15 +169,24 @@ object SmartPdfEditorEngine {
     }
   }
 
-  private fun resolveTypeface(fontFamily: PdfFontFamily, isBold: Boolean): Typeface {
-    val style = if (isBold) Typeface.BOLD else Typeface.NORMAL
+  private fun resolveTypeface(fontFamily: PdfFontFamily, isBold: Boolean, isItalic: Boolean = false): Typeface {
+    val style =
+      when {
+        isBold && isItalic -> Typeface.BOLD_ITALIC
+        isBold -> Typeface.BOLD
+        isItalic -> Typeface.ITALIC
+        else -> Typeface.NORMAL
+      }
     return when (fontFamily) {
       PdfFontFamily.SANS_CLASSIC -> Typeface.create(Typeface.SANS_SERIF, style)
       PdfFontFamily.SERIF -> Typeface.create(Typeface.SERIF, style)
       PdfFontFamily.MONOSPACE -> Typeface.create(Typeface.MONOSPACE, style)
-      PdfFontFamily.BE_VIETNAM ->
-        if (isBold) (cachedBoldTypeface ?: Typeface.DEFAULT_BOLD)
-        else (cachedRegularTypeface ?: Typeface.SANS_SERIF)
+      PdfFontFamily.BE_VIETNAM -> {
+        val base =
+          if (isBold) (cachedBoldTypeface ?: Typeface.DEFAULT_BOLD)
+          else (cachedRegularTypeface ?: Typeface.SANS_SERIF)
+        if (isItalic) Typeface.create(base, style) else base
+      }
     }
   }
 
@@ -200,12 +222,28 @@ object SmartPdfEditorEngine {
       val name = m.groupValues[1].lowercase()
       when {
         name.contains("times") ||
-          name.contains("serif") && !name.contains("sans") ||
+          (name.contains("serif") && !name.contains("sans")) ||
           name.contains("georgia") ||
           name.contains("cambria") ||
           name.contains("garamond") ||
           name.contains("palatino") ||
-          name.contains("minion") -> serifVotes++
+          name.contains("minion") ||
+          name.contains("cmr") ||
+          name.contains("cmti") ||
+          name.contains("cmbx") ||
+          name.contains("cmsl") ||
+          name.contains("vnr") ||
+          name.contains("vnti") ||
+          name.contains("vnbx") ||
+          name.contains("vnsl") ||
+          name.contains("lmroman") ||
+          name.contains("computer") ||
+          name.contains("nimbusrom") ||
+          name.contains("charter") ||
+          name.contains("utopia") ||
+          name.contains("roman") ||
+          name.contains("century") ||
+          name.contains("book") -> serifVotes++
         name.contains("courier") || name.contains("consolas") || name.contains("mono") -> monoVotes++
         name.contains("bevietnam") || name.contains("montserrat") || name.contains("quicksand") -> beVnVotes++
         name.contains("arial") ||
@@ -338,6 +376,15 @@ object SmartPdfEditorEngine {
           val widthNorm = right - left
           val heightNorm = bottom - top
           if (widthNorm < 0.006f || heightNorm < 0.004f) continue
+          val wordBoxes =
+            line.elements.mapNotNull { el ->
+              val eb = el.boundingBox ?: return@mapNotNull null
+              val elText = el.text.trim()
+              if (elText.isEmpty()) return@mapNotNull null
+              val elL = (eb.left / w).coerceIn(0f, 0.995f)
+              val elR = (eb.right / w).coerceIn(elL + 0.002f, 1f)
+              DetectedWordBox(text = elText, leftNorm = elL, rightNorm = elR)
+            }
           lines.add(
             DetectedTextLine(
               id = UUID.randomUUID().toString(),
@@ -346,6 +393,7 @@ object SmartPdfEditorEngine {
               topNorm = top,
               widthNorm = widthNorm,
               heightNorm = heightNorm,
+              wordBoxes = wordBoxes,
             )
           )
         }
@@ -601,6 +649,10 @@ object SmartPdfEditorEngine {
       }
     }
 
+    // Detect Italic forward slant (~11°–17°) by correlating upper-band vs lower-band ink positions
+    val isItalic = detectItalicSlantFromInk(isInk, bw, bh, inkTop, inkBottom, inkLeft, inkRight)
+    val inkRightNorm = ((x0 + inkRight + 1).toFloat() / w.toFloat()).coerceIn(line.leftNorm + 0.005f, 1f)
+
     // Match exact font size & horizontal width ratio against the actual original glyph ink pixels!
     var matchedSizeRatio = fallbackSizeRatio
     var matchedScaleX = 1f
@@ -610,9 +662,10 @@ object SmartPdfEditorEngine {
       val refSize = 100f
       val refPaint =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-          typeface = resolveTypeface(defaultFontFamily, isBold)
+          typeface = resolveTypeface(defaultFontFamily, isBold, isItalic)
           textSize = refSize
           textScaleX = 1f
+          if (defaultFontFamily == PdfFontFamily.BE_VIETNAM && isItalic) textSkewX = -0.22f
         }
       val refBounds = Rect()
       refPaint.getTextBounds(line.text, 0, line.text.length, refBounds)
@@ -642,11 +695,68 @@ object SmartPdfEditorEngine {
       fontSizeRatio = matchedSizeRatio,
       matchedScaleX = matchedScaleX,
       isBold = isBold,
+      isItalic = isItalic,
       textColorArgb = sampledInkColor,
       bgColorArgb = bgColor,
       baselineOffsetNorm = baselineOffsetNorm,
       maxRightNorm = maxRightNorm,
+      inkRightNorm = inkRightNorm,
     )
+  }
+
+  /**
+   * Pure-JVM forward-slant detector for Italic vs Upright glyphs:
+   * Correlates ink pixels in the upper glyph band against pixels [dy] rows lower across horizontal
+   * shifts `dx`. Italic text slanted ~11°–17° right peaks sharply at `dx >= 1` (`dx/dy >= 0.12`),
+   * whereas upright text peaks at `dx = 0`.
+   */
+  internal fun detectItalicSlantFromInk(
+    isInk: BooleanArray,
+    bw: Int,
+    bh: Int,
+    inkTop: Int,
+    inkBottom: Int,
+    inkLeft: Int,
+    inkRight: Int,
+  ): Boolean {
+    val inkH = inkBottom - inkTop + 1
+    val inkW = inkRight - inkLeft + 1
+    if (inkH < 12 || inkW < 18 || isInk.size < bw * bh) return false
+
+    val dy = (inkH * 0.40f).roundToInt().coerceIn(4, max(4, inkH / 2))
+    val yStart = (inkTop + inkH * 0.20f).roundToInt().coerceIn(0, bh - dy - 1)
+    val yEnd = (inkTop + inkH * 0.44f).roundToInt().coerceIn(yStart, bh - dy - 1)
+
+    fun overlapForDx(dx: Int): Int {
+      var hits = 0
+      for (y in yStart..yEnd) {
+        val topRow = y * bw
+        val botRow = (y + dy) * bw
+        for (x in inkLeft..inkRight) {
+          val tx = x + dx
+          if (tx in 0 until bw && isInk[botRow + x] && isInk[topRow + tx]) {
+            hits++
+          }
+        }
+      }
+      return hits
+    }
+
+    val zeroHits = overlapForDx(0)
+    var bestPosDx = 0
+    var bestPosHits = 0
+    val maxDx = (dy * 0.45f).roundToInt().coerceIn(2, 6)
+    for (dx in 1..maxDx) {
+      if (dx.toFloat() / dy.toFloat() < 0.12f) continue
+      val hVal = overlapForDx(dx)
+      if (hVal > bestPosHits) {
+        bestPosHits = hVal
+        bestPosDx = dx
+      }
+    }
+    if (bestPosDx <= 0 || bestPosHits < 18) return false
+    val negHits = overlapForDx(-bestPosDx)
+    return bestPosHits > zeroHits * 1.15f && bestPosHits > negHits * 1.20f
   }
 
   private fun detectCellRightBorderNorm(
@@ -756,6 +866,67 @@ object SmartPdfEditorEngine {
     return nx to ny
   }
 
+  internal sealed interface PartialEditPlan {
+    data object NoOp : PartialEditPlan
+    data class AppendOnly(val startXNorm: Float, val drawText: String) : PartialEditPlan
+    data class TailReplace(val whiteoutLeftNorm: Float, val drawText: String) : PartialEditPlan
+    data object FullReplace : PartialEditPlan
+  }
+
+  /**
+   * Preserves 100% of untouched original PDF glyph pixels when the user only appends text at the
+   * end of an OCR line or edits only the trailing words — eliminating font shifts & OCR typos on
+   * the untouched prefix!
+   */
+  internal fun computePartialEditPlan(overlay: PdfTextOverlay): PartialEditPlan {
+    if (
+      overlay.isWhiteoutOnly ||
+        overlay.originalText.isEmpty() ||
+        overlay.wasMoved ||
+        !overlay.fillBackground ||
+        overlay.text.contains('\n')
+    ) {
+      return PartialEditPlan.FullReplace
+    }
+    if (overlay.text == overlay.originalText) {
+      return PartialEditPlan.NoOp
+    }
+    if (overlay.text.startsWith(overlay.originalText) && overlay.text.length > overlay.originalText.length) {
+      val suffix = overlay.text.substring(overlay.originalText.length)
+      val startX = overlay.inkRightNorm ?: (overlay.leftNorm + overlay.widthNorm)
+      return PartialEditPlan.AppendOnly(startXNorm = startX, drawText = suffix)
+    }
+    if (overlay.wordBoxes.size >= 2) {
+      var cursor = 0
+      var matchedCount = 0
+      val newText = overlay.text
+      while (matchedCount < overlay.wordBoxes.size) {
+        val beforeSpaces = cursor
+        while (cursor < newText.length && newText[cursor].isWhitespace()) cursor++
+        val word = overlay.wordBoxes[matchedCount].text
+        if (
+          cursor + word.length <= newText.length &&
+            newText.regionMatches(cursor, word, 0, word.length) &&
+            (cursor + word.length == newText.length || newText[cursor + word.length].isWhitespace())
+        ) {
+          cursor += word.length
+          matchedCount++
+        } else {
+          cursor = beforeSpaces
+          break
+        }
+      }
+      if (matchedCount >= 1 && matchedCount < overlay.wordBoxes.size) {
+        val lastBox = overlay.wordBoxes[matchedCount - 1]
+        val tail = newText.substring(cursor)
+        val whiteoutLeft =
+          (lastBox.rightNorm + 0.0015f).coerceAtMost(overlay.leftNorm + overlay.widthNorm)
+        return PartialEditPlan.TailReplace(whiteoutLeftNorm = whiteoutLeft, drawText = tail)
+      }
+    }
+    return PartialEditPlan.FullReplace
+  }
+
   /**
    * Draws a single [PdfTextOverlay] onto ANY Android [Canvas] (both live Preview Canvas AND
    * exported [PdfDocument.Page.canvas]) using identical normalized geometry so Preview & PDF match 100%!
@@ -768,41 +939,62 @@ object SmartPdfEditorEngine {
     pageWidthPx: Float,
     pageHeightPx: Float,
   ) {
+    val plan = computePartialEditPlan(overlay)
+    if (plan is PartialEditPlan.NoOp) return
+
     val boxLeft = pageLeftPx + overlay.leftNorm * pageWidthPx
     val boxTop = pageTopPx + overlay.topNorm * pageHeightPx
     val boxRight = boxLeft + overlay.widthNorm * pageWidthPx
     val boxBottom = boxTop + overlay.heightNorm * pageHeightPx
 
-    if (overlay.fillBackground) {
-      // Slight 1.5px bleed pad ensures old ink antialiasing edges are 100% masked cleanly
-      val pad = max(1.2f, pageHeightPx * 0.0018f)
+    val (drawStartX, textToDraw, shouldWhiteout, whiteoutLeftPx) =
+      when (plan) {
+        is PartialEditPlan.AppendOnly -> {
+          val startX = pageLeftPx + plan.startXNorm * pageWidthPx
+          QuadDrawSpec(startX, plan.drawText, false, startX)
+        }
+        is PartialEditPlan.TailReplace -> {
+          val startX = pageLeftPx + plan.whiteoutLeftNorm * pageWidthPx
+          QuadDrawSpec(startX, plan.drawText, true, startX)
+        }
+        else -> QuadDrawSpec(boxLeft, overlay.text, overlay.fillBackground, boxLeft)
+      }
+
+    if (shouldWhiteout) {
+      // Slightly wider horizontal pad on FullReplace masks italic overhangs (e.g. capital 'T') cleanly
+      val padY = max(1.4f, pageHeightPx * 0.0018f)
+      val padLeft = if (plan is PartialEditPlan.FullReplace) max(2.2f, pageHeightPx * 0.0028f) else 0.5f
+      val padRight = max(2.2f, pageHeightPx * 0.0028f)
       val bgPaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
           style = Paint.Style.FILL
           color = overlay.bgColorArgb
         }
       canvas.drawRect(
-        RectF(boxLeft - pad, boxTop - pad, boxRight + pad, boxBottom + pad),
+        RectF(whiteoutLeftPx - padLeft, boxTop - padY, boxRight + padRight, boxBottom + padY),
         bgPaint,
       )
     }
 
-    if (!overlay.isWhiteoutOnly && overlay.text.isNotEmpty()) {
+    if (!overlay.isWhiteoutOnly && textToDraw.isNotEmpty()) {
       val baseTextSize = (overlay.fontSizeRatio * pageHeightPx).coerceAtLeast(5.5f)
       val baseScaleX = overlay.matchedScaleX.coerceIn(0.80f, 1.20f)
       val textPaint =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
           color = overlay.textColorArgb
-          typeface = resolveTypeface(overlay.fontFamily, overlay.isBold)
+          typeface = resolveTypeface(overlay.fontFamily, overlay.isBold, overlay.isItalic)
           textSize = baseTextSize
           textScaleX = baseScaleX
+          if (overlay.fontFamily == PdfFontFamily.BE_VIETNAM && overlay.isItalic) {
+            textSkewX = -0.22f
+          }
         }
-      val lines = overlay.text.split("\n")
-      val boxWidth = (boxRight - boxLeft).coerceAtLeast(12f)
-      val maxLineRightBound = (pageLeftPx + pageWidthPx * 0.975f - boxLeft).coerceAtLeast(boxWidth)
+      val lines = textToDraw.split("\n")
+      val boxWidth = (boxRight - drawStartX).coerceAtLeast(12f)
+      val maxLineRightBound = (pageLeftPx + pageWidthPx * 0.975f - drawStartX).coerceAtLeast(boxWidth)
       val cellAvailWidth =
         overlay.maxRightNorm?.let { maxR ->
-          (pageLeftPx + maxR * pageWidthPx - boxLeft).coerceAtLeast(boxWidth)
+          (pageLeftPx + maxR * pageWidthPx - drawStartX).coerceAtLeast(boxWidth)
         } ?: maxLineRightBound
       val targetAvailWidth = if (overlay.autoFitWidth) cellAvailWidth else maxLineRightBound
 
@@ -826,10 +1018,17 @@ object SmartPdfEditorEngine {
           boxTop - fm.ascent
         }
       lines.forEachIndexed { idx, line ->
-        canvas.drawText(line, boxLeft, baselineY + idx * lineHeight, textPaint)
+        canvas.drawText(line, drawStartX, baselineY + idx * lineHeight, textPaint)
       }
     }
   }
+
+  private data class QuadDrawSpec(
+    val drawStartX: Float,
+    val textToDraw: String,
+    val shouldWhiteout: Boolean,
+    val whiteoutLeftPx: Float,
+  )
 
   /**
    * Exports the entire multi-page PDF with all edits applied:

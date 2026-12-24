@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FormatBold
+import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextIncrease
@@ -592,6 +593,7 @@ fun SmartPdfEditorDialog(
                                 cur.copy(
                                   leftNorm = (cur.leftNorm + dNx).coerceIn(0f, (1f - cur.widthNorm).coerceAtLeast(0f)),
                                   topNorm = (cur.topNorm + dNy).coerceIn(0f, (1f - cur.heightNorm).coerceAtLeast(0f)),
+                                  wasMoved = true,
                                 )
                               activeDragOverlay = moved
                               updateOverlay(moved, recordUndo = false)
@@ -686,9 +688,12 @@ fun SmartPdfEditorDialog(
                                       fontSizeRatio = sampledStyle.fontSizeRatio,
                                       matchedScaleX = sampledStyle.matchedScaleX,
                                       isBold = sampledStyle.isBold,
+                                      isItalic = sampledStyle.isItalic,
                                       fontFamily = sampledStyle.fontFamily,
                                       baselineOffsetNorm = sampledStyle.baselineOffsetNorm,
                                       maxRightNorm = sampledStyle.maxRightNorm,
+                                      inkRightNorm = sampledStyle.inkRightNorm,
+                                      wordBoxes = hitLine.wordBoxes,
                                       textColorArgb = sampledStyle.textColorArgb,
                                       sampledInkColorArgb = sampledStyle.textColorArgb,
                                       fillBackground = true,
@@ -902,6 +907,12 @@ fun SmartPdfEditorDialog(
                   label = "Đậm",
                   selected = sel.isBold,
                   onClick = { updateOverlay(sel.copy(isBold = !sel.isBold), recordUndo = true) },
+                )
+                SmallEditorActionBtn(
+                  icon = Icons.Default.FormatItalic,
+                  label = "Nghiêng",
+                  selected = sel.isItalic,
+                  onClick = { updateOverlay(sel.copy(isItalic = !sel.isItalic), recordUndo = true) },
                 )
                 SmallEditorActionBtn(
                   icon = null,

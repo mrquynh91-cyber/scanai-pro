@@ -25,6 +25,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -487,7 +488,7 @@ fun MainScreen(
     },
   ) { innerPadding ->
     if (uiState.currentTab == AppBottomTab.GEMINI) {
-      Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+      Box(modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
         GeminiChatTabContent(
           uiState = uiState,
           viewModel = viewModel,
