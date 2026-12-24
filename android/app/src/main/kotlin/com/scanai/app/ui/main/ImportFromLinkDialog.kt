@@ -179,7 +179,11 @@ fun ImportFromLinkDialog(
           ) {
             Text(
               text =
-                "Trang này yêu cầu trình duyệt hoặc đăng nhập (ví dụ Facebook / Drive riêng tư). Bấm \"Mở trình duyệt lấy ảnh\" bên dưới để xem trang và nạp toàn bộ ảnh!",
+                if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                  "Đường dẫn này yêu cầu đăng nhập hoặc không công khai. Vui lòng dùng link công khai (Google Drive / ảnh / PDF trực tiếp) hoặc tải file về máy rồi chọn từ thư viện."
+                } else {
+                  "Trang này yêu cầu trình duyệt hoặc đăng nhập (ví dụ Facebook / Drive riêng tư). Bấm \"Mở trình duyệt lấy ảnh\" bên dưới để xem trang và nạp toàn bộ ảnh!"
+                },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurface,
               modifier = Modifier.padding(10.dp),
@@ -187,15 +191,17 @@ fun ImportFromLinkDialog(
           }
         }
 
-        OutlinedButton(
-          onClick = { firstUrl?.let { onOpenWebView(it) } },
-          enabled = !isBusy && firstUrl != null,
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(12.dp),
-        ) {
-          Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(6.dp))
-          Text("Mở trình duyệt lấy ảnh (FB / Riêng tư)")
+        if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+          OutlinedButton(
+            onClick = { firstUrl?.let { onOpenWebView(it) } },
+            enabled = !isBusy && firstUrl != null,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Mở trình duyệt lấy ảnh (FB / Riêng tư)")
+          }
         }
       }
     },

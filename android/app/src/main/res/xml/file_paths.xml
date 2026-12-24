@@ -2,5 +2,4 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="scan_cache" path="." />
     <files-path name="exported_docs" path="exports/" />
-    <external-files-path name="ota_updates" path="Download/updates/" />
 </paths>

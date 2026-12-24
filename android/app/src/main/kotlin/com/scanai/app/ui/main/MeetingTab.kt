@@ -319,6 +319,12 @@ private fun MeetingResultView(
           val accent = branchColors[idx % branchColors.size]
           StructureBranchNode(branch = branch, index = idx + 1, accentColor = accent)
         }
+
+        Text(
+          text = "Nội dung tóm tắt do AI tạo tự động, vui lòng kiểm tra lại trước khi sử dụng.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
     }
 

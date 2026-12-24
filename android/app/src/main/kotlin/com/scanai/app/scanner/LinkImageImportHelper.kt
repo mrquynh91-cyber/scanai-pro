@@ -224,7 +224,18 @@ object LinkImageImportHelper {
     cookieHeader: String? = null,
   ): LinkImportResult.Images =
     withContext(Dispatchers.IO) {
-      val cleanUrls = urls.map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct().take(MAX_IMAGES_PER_IMPORT)
+      val cleanUrls =
+        urls
+          .map { it.trim() }
+          .filter { url ->
+            if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+              url.startsWith("https://", ignoreCase = true)
+            } else {
+              url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+            }
+          }
+          .distinct()
+          .take(MAX_IMAGES_PER_IMPORT)
       if (cleanUrls.isEmpty()) {
         error("Không có đường dẫn ảnh hợp lệ để tải.")
       }

@@ -388,8 +388,18 @@ fun MainScreen(
               )
               Text(
                 when (uiState.currentTab) {
-                  AppBottomTab.SCAN -> "Quét phẳng tài liệu & Kiểm lỗi Gemini AI"
-                  AppBottomTab.GEMINI -> "Hỏi đáp Gemini AI"
+                  AppBottomTab.SCAN ->
+                    if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                      "Quét phẳng tài liệu & Hỗ trợ AI"
+                    } else {
+                      "Quét phẳng tài liệu & Kiểm lỗi Gemini AI"
+                    }
+                  AppBottomTab.GEMINI ->
+                    if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                      "Trợ lý Hỏi đáp AI"
+                    } else {
+                      "Hỏi đáp Gemini AI"
+                    }
                   AppBottomTab.MEETING -> "Ghi âm Cuộc họp & Sơ đồ cấu trúc AI"
                   AppBottomTab.CARD -> "Quét Danh thiếp → 1 chạm Lưu Danh bạ"
                   AppBottomTab.TOOLS -> "Công cụ PDF & 1 chạm Soạn Email AI"
@@ -477,11 +487,17 @@ fun MainScreen(
               AppBottomTab.CARD -> Icons.Default.ContactPage
               AppBottomTab.TOOLS -> Icons.Default.Build
             }
+          val tabLabel =
+            if (tab == AppBottomTab.GEMINI && com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+              "Trợ lý AI"
+            } else {
+              tab.labelVi
+            }
           NavigationBarItem(
             selected = uiState.currentTab == tab,
             onClick = { viewModel.selectTab(tab) },
-            icon = { Icon(icon, contentDescription = tab.labelVi) },
-            label = { Text(tab.labelVi, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            icon = { Icon(icon, contentDescription = tabLabel) },
+            label = { Text(tabLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
           )
         }
       }
@@ -659,19 +675,21 @@ fun MainScreen(
     )
   }
 
-  webViewExtractUrl?.let { targetUrl ->
-    WebViewLinkImageExtractorDialog(
-      initialUrl = targetUrl,
-      onDismiss = { webViewExtractUrl = null },
-      onImagesExtracted = { urls, sourceLabel, cookies ->
-        webViewExtractUrl = null
-        viewModel.importImageUrlsFromWebView(
-          urls = urls,
-          sourceLabel = sourceLabel,
-          cookieHeader = cookies,
-        )
-      },
-    )
+  if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+    webViewExtractUrl?.let { targetUrl ->
+      WebViewLinkImageExtractorDialog(
+        initialUrl = targetUrl,
+        onDismiss = { webViewExtractUrl = null },
+        onImagesExtracted = { urls, sourceLabel, cookies ->
+          webViewExtractUrl = null
+          viewModel.importImageUrlsFromWebView(
+            urls = urls,
+            sourceLabel = sourceLabel,
+            cookieHeader = cookies,
+          )
+        },
+      )
+    }
   }
 }
 
