@@ -87,7 +87,7 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run unit tests & Build Signed Direct OTA APK + Google Play AAB
+      - name: Run unit tests & Build Direct APK + Google Play Test APK + Google Play AAB
         env:
           APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
           APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -100,7 +100,7 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          if ! ./gradlew testDirectDebugUnitTest assembleDirectRelease bundlePlayRelease --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
+          if ! ./gradlew testDirectDebugUnitTest testPlayDebugUnitTest assembleDirectRelease assemblePlayRelease bundlePlayRelease --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
             TEST_FAILS=$(grep -E -A 4 " > .* FAILED" gradle-build.log | head -n 40 | tr '\n' ' ')
             SUMMARY=$(grep -E -A 6 "FAILURE:|What went wrong:|Caused by:|OutOfMemoryError" gradle-build.log | head -n 30 | tr '\n' ' ')
             echo "::error::Failed tests: ${TEST_FAILS}"
@@ -108,9 +108,10 @@ jobs:
             exit 1
           fi
 
-      - name: Rename Signed OTA APK & Google Play AAB
+      - name: Rename Signed Direct APK, Google Play Test APK & Google Play AAB
         run: |
           cp app/build/outputs/apk/direct/release/app-direct-release.apk "../ScanAIPro-${{ steps.version.outputs.tag }}-Android.apk"
+          cp app/build/outputs/apk/play/release/app-play-release.apk "../ScanAIPro-${{ steps.version.outputs.tag }}-GooglePlay-Test.apk"
           cp app/build/outputs/bundle/playRelease/app-play-release.aab "../ScanAIPro-${{ steps.version.outputs.tag }}-GooglePlay.aab"
 
       - name: Publish GitHub Release for OTA Updater & Play Store Bundle
@@ -121,4 +122,5 @@ jobs:
           generate_release_notes: true
           files: |
             ScanAIPro-${{ steps.version.outputs.tag }}-Android.apk
+            ScanAIPro-${{ steps.version.outputs.tag }}-GooglePlay-Test.apk
             ScanAIPro-${{ steps.version.outputs.tag }}-GooglePlay.aab

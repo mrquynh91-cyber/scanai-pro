@@ -404,12 +404,19 @@ class OtaUpdater(
     val publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
     val htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
 
-    val apkAsset =
+    val apkAssets =
       obj["assets"]?.jsonArray
         ?.map { it.jsonObject }
-        ?.firstOrNull { asset ->
+        ?.filter { asset ->
           asset["name"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", ignoreCase = true) == true
         }
+        .orEmpty()
+    val apkAsset =
+      apkAssets.firstOrNull { asset ->
+        val name = asset["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        name.endsWith("-Android.apk", ignoreCase = true) ||
+          !name.contains("GooglePlay", ignoreCase = true)
+      } ?: apkAssets.firstOrNull()
 
     return OtaReleaseInfo(
       tagName = tagName,
