@@ -177,10 +177,12 @@ fun MainScreen(
 
   LaunchedEffect(sharedLinkText) {
     if (!sharedLinkText.isNullOrBlank()) {
-      viewModel.selectTab(AppBottomTab.SCAN)
-      importLinkInitialText = sharedLinkText
-      browserFallbackHintUrl = null
-      showImportLinkDialog = true
+      if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+        viewModel.selectTab(AppBottomTab.SCAN)
+        importLinkInitialText = sharedLinkText
+        browserFallbackHintUrl = null
+        showImportLinkDialog = true
+      }
       onSharedLinkConsumed()
     }
   }
@@ -425,16 +427,18 @@ fun MainScreen(
                   expanded = showMoreToolsMenu,
                   onDismissRequest = { showMoreToolsMenu = false },
                 ) {
-                  DropdownMenuItem(
-                    text = { Text("Nhập ảnh từ Link (FB / Drive / Photos)") },
-                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
-                    onClick = {
-                      showMoreToolsMenu = false
-                      importLinkInitialText = ""
-                      browserFallbackHintUrl = null
-                      showImportLinkDialog = true
-                    },
-                  )
+                  if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                    DropdownMenuItem(
+                      text = { Text("Nhập ảnh từ Link (FB / Drive / Photos)") },
+                      leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+                      onClick = {
+                        showMoreToolsMenu = false
+                        importLinkInitialText = ""
+                        browserFallbackHintUrl = null
+                        showImportLinkDialog = true
+                      },
+                    )
+                  }
                   DropdownMenuItem(
                     text = { Text("Mở file PDF / Word") },
                     leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
@@ -457,7 +461,7 @@ fun MainScreen(
               IconButton(onClick = { quickEditPdfLauncher.launch(arrayOf("application/pdf")) }) {
                 Icon(Icons.Default.Edit, contentDescription = "Sửa PDF")
               }
-              if (uiState.currentTab == AppBottomTab.SCAN) {
+              if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD && uiState.currentTab == AppBottomTab.SCAN) {
                 IconButton(
                   onClick = {
                     importLinkInitialText = ""
@@ -644,7 +648,7 @@ fun MainScreen(
     )
   }
 
-  if (showImportLinkDialog) {
+  if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD && showImportLinkDialog) {
     ImportFromLinkDialog(
       initialText = importLinkInitialText,
       isBusy = uiState.isProcessingImage,
@@ -1177,37 +1181,29 @@ private fun EmptyScanHero(
             Text("Nhiều trang", maxLines = 1, softWrap = false)
           }
         }
-        OutlinedButton(
-          onClick = onImportLinkClick,
-          modifier = Modifier.fillMaxWidth().height(48.dp),
-          shape = RoundedCornerShape(14.dp),
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-          Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
+        if (!com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+          OutlinedButton(
+            onClick = onImportLinkClick,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          ) {
+            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+              text = "Nhập từ Link (FB / Drive / Photos)",
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              softWrap = false,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
           Text(
-            text =
-              if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
-                "Nhập từ Link (Drive / Photos / URL)"
-              } else {
-                "Nhập từ Link (FB / Drive / Photos)"
-              },
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
+            text = "Mẹo: Dán link bài viết Facebook, Google Drive, Google Photos để tự nạp ảnh văn bản và xuất PDF / Word.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        Text(
-          text =
-            if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
-              "Mẹo: Dán link Google Drive công khai, Google Photos hoặc link ảnh/PDF trực tiếp để tự nạp tài liệu và xuất PDF / Word."
-            } else {
-              "Mẹo: Dán link bài viết Facebook, Google Drive, Google Photos để tự nạp ảnh văn bản và xuất PDF / Word."
-            },
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
       }
     }
 

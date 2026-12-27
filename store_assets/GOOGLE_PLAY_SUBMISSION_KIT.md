@@ -1,6 +1,6 @@
 # Bộ Hồ Sơ Đăng Ứng Dụng **ScanAI Pro** Lên Google Play Store (CH Play)
 
-> Tài liệu này tổng hợp **đầy đủ file, nội dung copy-paste và hướng dẫn tích chọn từng biểu mẫu** trên Google Play Console cho phiên bản **`v1.2.57`** (`vn.quynh.scanaipro`).
+> Tài liệu này tổng hợp **đầy đủ file, nội dung copy-paste và hướng dẫn tích chọn từng biểu mẫu** trên Google Play Console cho phiên bản **`v1.2.59`** (`vn.quynh.scanaipro`).
 
 ---
 
@@ -8,11 +8,11 @@
 
 | Mục trên Play Console | File / URL sẵn sàng | Trạng thái |
 |---|---|---|
-| **App Bundle (`.aab`)** | `store_assets/ScanAIPro-v1.2.57-GooglePlay.aab` hoặc tải từ [GitHub Release v1.2.57](https://github.com/mrquynh91-cyber/scanai-pro/releases/download/v1.2.57/ScanAIPro-v1.2.57-GooglePlay.aab) (`25.08 MB`, `vn.quynh.scanaipro`, `targetSdk=36`, 16 KB aligned) | Đã ký & kiểm duyệt |
+| **App Bundle (`.aab`)** | `store_assets/ScanAIPro-v1.2.59-GooglePlay.aab` hoặc tải từ [GitHub Release v1.2.59](https://github.com/mrquynh91-cyber/scanai-pro/releases/download/v1.2.59/ScanAIPro-v1.2.59-GooglePlay.aab) (`vn.quynh.scanaipro`, `targetSdk=36`, 16 KB aligned) | Đã ký & kiểm duyệt |
 | **App Icon (`512 × 512 px`)** | `store_assets/play_store_icon_512x512.png` (PNG 32-bit, < 1 MB) | Đạt chuẩn |
 | **Feature Graphic (`1024 × 500 px`)** | `store_assets/feature_graphic_1024x500.png` (PNG 32-bit, < 15 MB) | Đạt chuẩn |
 | **Privacy Policy URL** | `https://github.com/mrquynh91-cyber/scanai-pro/blob/main/PRIVACY_POLICY.md` | Công khai (HTTP 200) |
-| **Phone Screenshots** | Chụp **4–6 ảnh màn hình** từ bản `ScanAIPro-v1.2.57-GooglePlay-Test.apk` (màn hình Scan tự bắt 4 góc, kết quả scan sắc nét, xuất PDF/Word, tab Trợ lý AI, tab Cuộc họp, tab Danh thiếp) | Bạn chụp trực tiếp trên máy test |
+| **Phone Screenshots** | Chụp **4–6 ảnh màn hình** từ bản `ScanAIPro-v1.2.59-GooglePlay-Test.apk` (màn hình Scan tự bắt 4 góc, kết quả scan sắc nét, xuất PDF/Word, tab Trợ lý AI, tab Cuộc họp, tab Danh thiếp) | Bạn chụp trực tiếp trên máy test |
 
 ---
 
@@ -49,7 +49,6 @@
     - Ghi âm cuộc họp & tự động tóm tắt nội dung, đầu việc và sơ đồ cấu trúc cuộc họp.
     - Quét danh thiếp và lưu nhanh vào danh bạ điện thoại.
     - Bộ công cụ ghép/tách PDF và soạn nhanh nội dung email chuyên nghiệp.
-    - Tải ảnh/PDF nhanh từ các đường dẫn công khai (Google Drive, liên kết tệp trực tiếp).
 
   • Riêng tư & An toàn dữ liệu
     - Không yêu cầu đăng ký tài khoản.
@@ -75,7 +74,6 @@
   • Flexible Export: Save high-resolution PDF (full or selected pages) and export editable Word (.docx) documents preserving layout, tables, and math formulas.
   • Offline PDF Text Edit: Quickly edit text on scanned PDF pages directly on your device.
   • Built-in AI Productivity Tools: Ask questions about documents, check typos and calculations, translate text, summarize meetings with structured outlines, and scan business cards to contacts.
-  • Public Link Import: Import images or PDFs directly from public HTTPS links.
   • Privacy-First: No account required. Core scanning and PDF/Word export work on-device. Data is only transmitted over HTTPS when you explicitly invoke AI analysis, and all local data can be cleared anytime in Settings.
   ```
 
