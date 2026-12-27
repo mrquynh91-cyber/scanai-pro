@@ -1385,7 +1385,7 @@ $sheetTags
     return buildString {
       var lastEmittedTable = false
       blocks.forEach { block ->
-        val szHalf = (block.fontSizePt.coerceIn(8, 28)) * 2
+        val szHalf = (block.fontSizePt.coerceIn(8, 36)) * 2
         // Skip standalone page-number paragraphs ("2", "3", ..., "9") from multi-page PDF headers
         if (
           (block.type.equals("PARAGRAPH", ignoreCase = true) || block.type.equals("HEADING", ignoreCase = true)) &&
@@ -1395,6 +1395,7 @@ $sheetTags
         }
         val isTableBlock =
           block.type.equals("TWO_COLUMN", ignoreCase = true) ||
+            block.type.equals("MULTI_COLUMN", ignoreCase = true) ||
             (block.type.equals("TABLE", ignoreCase = true) && block.tableTitle.isBlank())
         // OOXML rule: two consecutive <w:tbl> elements without a <w:p> between them get merged
         // into ONE single table by Microsoft Word (causing borderless TWO_COLUMN headers to inherit
@@ -1416,6 +1417,9 @@ $sheetTags
                   fontFamily = fontFamily,
                   spaceBefore = 120,
                   spaceAfter = 120,
+                  textColor = block.textColor,
+                  borderColor = block.borderColor,
+                  fillColor = block.fillColor,
                 )
               )
             }
@@ -1433,6 +1437,9 @@ $sheetTags
                   fontFamily = fontFamily,
                   spaceBefore = 140,
                   spaceAfter = 60,
+                  textColor = block.textColor,
+                  borderColor = block.borderColor,
+                  fillColor = block.fillColor,
                 )
               )
             }
@@ -1450,6 +1457,9 @@ $sheetTags
                   fontFamily = fontFamily,
                   spaceBefore = 80,
                   spaceAfter = 40,
+                  textColor = block.textColor,
+                  borderColor = block.borderColor,
+                  fillColor = block.fillColor,
                 )
               )
             }
@@ -1464,6 +1474,7 @@ $sheetTags
                 colWidthDxa = colWidthDxa,
                 imageResolver = imageResolver,
                 embeddedImages = embeddedImages,
+                isSignatureStamp = block.leftLines.isNotEmpty(),
               )
             val rightImgXml =
               resolveColumnImageXml(
@@ -1473,6 +1484,7 @@ $sheetTags
                 colWidthDxa = colWidthDxa,
                 imageResolver = imageResolver,
                 embeddedImages = embeddedImages,
+                isSignatureStamp = block.rightLines.isNotEmpty(),
               )
             append(
               docxTwoColumn(
@@ -1487,6 +1499,45 @@ $sheetTags
                 tableWidthDxa = contentWidthDxa,
                 leftImageXml = leftImgXml,
                 rightImageXml = rightImgXml,
+                textColor = block.textColor,
+                borderColor = block.borderColor,
+                fillColor = block.fillColor,
+                columnWidthsPct = block.columnWidthsPct,
+              )
+            )
+          }
+          "MULTI_COLUMN" -> {
+            val colCount = max(block.columns.size, block.columnImageBboxes.size).coerceIn(1, 5)
+            val colWidths = computeProportionalColumnWidths(colCount, block.columnWidthsPct, contentWidthDxa)
+            val colImages =
+              List(colCount) { idx ->
+                val bbox = block.columnImageBboxes.getOrNull(idx).orEmpty()
+                val align = block.columnAligns.getOrNull(idx).orEmpty().ifBlank { "LEFT" }
+                resolveColumnImageXml(
+                  bbox = bbox,
+                  pageIndex = block.pageIndex,
+                  align = align,
+                  colWidthDxa = colWidths[idx],
+                  imageResolver = imageResolver,
+                  embeddedImages = embeddedImages,
+                  isSignatureStamp = false,
+                )
+              }
+            append(
+              docxMultiColumn(
+                columns = List(colCount) { idx -> block.columns.getOrNull(idx).orEmpty() },
+                columnWidthsDxa = colWidths,
+                columnAligns = block.columnAligns,
+                columnImagesXml = colImages,
+                columnBorderColors = block.columnBorderColors,
+                bold = block.bold,
+                italic = block.italic,
+                sizeHalfPt = szHalf,
+                fontFamily = fontFamily,
+                tableWidthDxa = contentWidthDxa,
+                textColor = block.textColor,
+                borderColor = block.borderColor,
+                fillColor = block.fillColor,
               )
             )
           }
@@ -1499,6 +1550,7 @@ $sheetTags
                 align = block.align,
                 sizeHalfPt = szHalf,
                 fontFamily = fontFamily,
+                textColor = block.textColor,
               )
             )
           }
@@ -1513,6 +1565,7 @@ $sheetTags
                   fontFamily = fontFamily,
                   spaceBefore = 100,
                   spaceAfter = 40,
+                  textColor = block.textColor,
                 )
               )
             }
@@ -1524,6 +1577,11 @@ $sheetTags
                 columnAligns = block.columnAligns,
                 fontFamily = fontFamily,
                 tableWidthDxa = contentWidthDxa,
+                borderless = block.borderless,
+                borderColor = block.borderColor,
+                fillColor = block.fillColor,
+                textColor = block.textColor,
+                sizeHalfPt = if (block.fontSizePt != 11) szHalf else 20,
               )
             )
           }
@@ -1547,6 +1605,7 @@ $sheetTags
                   fontFamily = fontFamily,
                   indentLeftDxa = 320,
                   spaceAfter = 60,
+                  textColor = block.textColor,
                 )
               )
             }
@@ -1644,6 +1703,9 @@ $sheetTags
                     fontFamily = fontFamily,
                     spaceAfter = 80,
                     firstLineIndentDxa = if (block.firstLineIndent) 567 else 0,
+                    textColor = block.textColor,
+                    borderColor = block.borderColor,
+                    fillColor = block.fillColor,
                   )
                 )
               }
@@ -1652,6 +1714,7 @@ $sheetTags
         }
         lastEmittedTable =
           block.type.equals("TWO_COLUMN", ignoreCase = true) ||
+            block.type.equals("MULTI_COLUMN", ignoreCase = true) ||
             block.type.equals("TABLE", ignoreCase = true)
       }
     }
@@ -2003,6 +2066,29 @@ $sheetTags
       "<w:r>$rPr<w:t>${escapeXml(pageNum)}</w:t></w:r></w:p>\n"
   }
 
+  private val hexColorRegex = Regex("""^#?([0-9A-Fa-f]{6})$""")
+  private val inlineColorSpanRegex = Regex("""\[#([0-9A-Fa-f]{6})\](.*?)\[/#\]""", RegexOption.DOT_MATCHES_ALL)
+
+  private fun normalizeHexColor(raw: String): String? =
+    hexColorRegex.matchEntire(raw.trim())?.groupValues?.getOrNull(1)?.uppercase()
+
+  private fun splitInlineColorSpans(text: String, defaultColor: String?): List<Pair<String, String?>> {
+    if (!text.contains("[#")) return listOf(text to defaultColor)
+    val out = mutableListOf<Pair<String, String?>>()
+    var cursor = 0
+    for (m in inlineColorSpanRegex.findAll(text)) {
+      if (m.range.first > cursor) {
+        out.add(text.substring(cursor, m.range.first) to defaultColor)
+      }
+      out.add(m.groupValues[2] to m.groupValues[1].uppercase())
+      cursor = m.range.last + 1
+    }
+    if (cursor < text.length) {
+      out.add(text.substring(cursor) to defaultColor)
+    }
+    return if (out.isEmpty()) listOf(text to defaultColor) else out
+  }
+
   internal fun docxParagraph(
     text: String,
     bold: Boolean,
@@ -2015,8 +2101,14 @@ $sheetTags
     spaceAfter: Int = 80,
     indentLeftDxa: Int = 0,
     firstLineIndentDxa: Int = 0,
+    textColor: String = "",
+    borderColor: String = "",
+    fillColor: String = "",
   ): String {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
+    val baseColor = normalizeHexColor(textColor)
+    val bdrColor = normalizeHexColor(borderColor)
+    val bgColor = normalizeHexColor(fillColor)
     val trimmedForAlign = text.trim()
     val rawJcVal = wordAlignVal(align)
     // Prevent short lines (e.g. "Chọn đáp án", "Lời giải.") from stretching across the full page width
@@ -2037,6 +2129,18 @@ $sheetTags
         firstLineIndentDxa > 0 -> "<w:ind w:firstLine=\"$firstLineIndentDxa\"/>"
         else -> ""
       }
+    val pBdrTag =
+      if (bdrColor != null) {
+        "<w:pBdr>" +
+          "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"4\" w:color=\"$bdrColor\"/>" +
+          "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"6\" w:color=\"$bdrColor\"/>" +
+          "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"4\" w:color=\"$bdrColor\"/>" +
+          "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"6\" w:color=\"$bdrColor\"/>" +
+          "</w:pBdr>"
+      } else {
+        ""
+      }
+    val pShdTag = if (bgColor != null) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgColor\"/>" else ""
     val segments = WordMathOmmlConverter.splitTextAndMath(text)
     val isStandaloneDisplayMath =
       segments.size == 1 && (segments[0] as? WordMathOmmlConverter.Segment.MathExpr)?.display == true
@@ -2045,22 +2149,26 @@ $sheetTags
         val bTag = if (bold) "<w:b/><w:bCs/>" else ""
         val iTag = if (italic) "<w:i/><w:iCs/>" else ""
         val uTag = if (underline) "<w:u w:val=\"single\"/>" else ""
+        val cTag = if (baseColor != null) "<w:color w:val=\"$baseColor\"/>" else ""
         append(
-          "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\"></w:t></w:r>"
+          "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag$cTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\"></w:t></w:r>"
         )
       } else {
         segments.forEach { seg ->
           when (seg) {
             is WordMathOmmlConverter.Segment.PlainText -> {
-              val runs = parseInlineFormattedRuns(seg.text, bold, italic, underline)
-              runs.forEach { r ->
-                val bTag = if (r.bold) "<w:b/><w:bCs/>" else ""
-                val iTag = if (r.italic) "<w:i/><w:iCs/>" else ""
-                val uTag = if (r.underline) "<w:u w:val=\"single\"/>" else ""
-                val clean = escapeXml(r.text)
-                append(
-                  "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r>"
-                )
+              splitInlineColorSpans(seg.text, baseColor).forEach { (spanText, spanColor) ->
+                val runs = parseInlineFormattedRuns(spanText, bold, italic, underline)
+                runs.forEach { r ->
+                  val bTag = if (r.bold) "<w:b/><w:bCs/>" else ""
+                  val iTag = if (r.italic) "<w:i/><w:iCs/>" else ""
+                  val uTag = if (r.underline) "<w:u w:val=\"single\"/>" else ""
+                  val cTag = if (spanColor != null) "<w:color w:val=\"$spanColor\"/>" else ""
+                  val clean = escapeXml(r.text)
+                  append(
+                    "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:eastAsia=\"$safeFont\" w:cs=\"$safeFont\"/>$bTag$iTag$uTag$cTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$clean</w:t></w:r>"
+                  )
+                }
               }
             }
             is WordMathOmmlConverter.Segment.MathExpr -> {
@@ -2075,7 +2183,7 @@ $sheetTags
         }
       }
     }
-    return "<w:p><w:pPr><w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr>$runsXml</w:p>\n"
+    return "<w:p><w:pPr>$pBdrTag$pShdTag<w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>$indTag<w:jc w:val=\"$jcVal\"/></w:pPr>$runsXml</w:p>\n"
   }
 
   private fun docxKeyValueParagraph(
@@ -2085,15 +2193,17 @@ $sheetTags
     align: String,
     sizeHalfPt: Int,
     fontFamily: String,
+    textColor: String = "",
   ): String {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val jcVal = wordAlignVal(align)
     val valBTag = if (valueBold) "<w:b/><w:bCs/>" else ""
+    val cTag = normalizeHexColor(textColor)?.let { "<w:color w:val=\"$it\"/>" }.orEmpty()
     val lblClean = escapeXml(label.trimEnd() + if (value.isNotBlank()) " " else "")
     val valClean = escapeXml(value)
     return "<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"60\"/><w:jc w:val=\"$jcVal\"/></w:pPr>" +
       "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/><w:b/><w:bCs/><w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$lblClean</w:t></w:r>" +
-      "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$valBTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$valClean</w:t></w:r></w:p>\n"
+      "<w:r><w:rPr><w:rFonts w:ascii=\"$safeFont\" w:hAnsi=\"$safeFont\" w:cs=\"$safeFont\"/>$valBTag$cTag<w:sz w:val=\"$sizeHalfPt\"/><w:szCs w:val=\"$sizeHalfPt\"/></w:rPr><w:t xml:space=\"preserve\">$valClean</w:t></w:r></w:p>\n"
   }
 
   private fun resolveColumnImageXml(
@@ -2103,9 +2213,16 @@ $sheetTags
     colWidthDxa: Int,
     imageResolver: ((DocumentBlock) -> Triple<ByteArray, Int, Int>?)?,
     embeddedImages: MutableList<DocxEmbeddedImage>?,
+    isSignatureStamp: Boolean = true,
   ): String? {
     if (bbox.size != 4 || imageResolver == null || embeddedImages == null) return null
-    val syntheticBlock = DocumentBlock(type = "STAMP", pageIndex = pageIndex, bbox = bbox, align = align)
+    val syntheticBlock =
+      DocumentBlock(
+        type = if (isSignatureStamp) "STAMP" else "IMAGE",
+        pageIndex = pageIndex,
+        bbox = bbox,
+        align = align,
+      )
     val resolved = imageResolver.invoke(syntheticBlock) ?: return null
     val (pngBytes, cropW, cropH) = resolved
     val imgIdx = embeddedImages.size + 1
@@ -2157,6 +2274,7 @@ $sheetTags
     sizeHalfPt: Int,
     fontFamily: String,
     imageXml: String?,
+    textColor: String = "",
   ) {
     if (lines.isEmpty() && imageXml == null) {
       sb.append(docxParagraph("", false, sizeHalfPt, align, fontFamily = fontFamily, spaceAfter = 20))
@@ -2205,6 +2323,7 @@ $sheetTags
           italic = lineItalic,
           fontFamily = fontFamily,
           spaceAfter = lineSpaceAfter,
+          textColor = textColor,
         )
       )
     }
@@ -2225,31 +2344,138 @@ $sheetTags
     tableWidthDxa: Int,
     leftImageXml: String? = null,
     rightImageXml: String? = null,
+    textColor: String = "",
+    borderColor: String = "",
+    fillColor: String = "",
+    columnWidthsPct: List<Int> = emptyList(),
   ): String {
-    val halfW = tableWidthDxa / 2
-    val rightW = tableWidthDxa - halfW
+    val widths = computeProportionalColumnWidths(2, columnWidthsPct, tableWidthDxa)
+    val halfW = widths[0]
+    val rightW = widths[1]
+    val bdrHex = normalizeHexColor(borderColor)
+    val bgHex = normalizeHexColor(fillColor)
+    val shdTag = if (bgHex != null) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgHex\"/>" else ""
+    val outerBdr =
+      if (bdrHex != null) {
+        "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+          "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+          "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+          "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>"
+      } else {
+        "<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+      }
+    val padH = if (bdrHex != null) 120 else 40
+    val padV = if (bdrHex != null) 80 else 20
     return buildString {
       append("<w:tbl>")
       append("<w:tblPr>")
       append("<w:tblW w:w=\"$tableWidthDxa\" w:type=\"dxa\"/>")
-      append("<w:tblBorders>")
-      append("<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
-      append("<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
-      append("<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
-      append("<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:tblBorders>$outerBdr")
       append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
       append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
       append("</w:tblBorders>")
-      append("<w:tblCellMar><w:top w:w=\"20\" w:type=\"dxa\"/><w:left w:w=\"40\" w:type=\"dxa\"/><w:bottom w:w=\"20\" w:type=\"dxa\"/><w:right w:w=\"40\" w:type=\"dxa\"/></w:tblCellMar>")
+      append("<w:tblCellMar><w:top w:w=\"$padV\" w:type=\"dxa\"/><w:left w:w=\"$padH\" w:type=\"dxa\"/><w:bottom w:w=\"$padV\" w:type=\"dxa\"/><w:right w:w=\"$padH\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid><w:gridCol w:w=\"$halfW\"/><w:gridCol w:w=\"$rightW\"/></w:tblGrid>")
       append("<w:tr><w:trPr><w:cantSplit/></w:trPr>")
-      append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
-      appendTwoColumnCellContent(this, leftLines, leftAlign, bold, italic, sizeHalfPt, fontFamily, leftImageXml)
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/>$shdTag<w:vAlign w:val=\"top\"/></w:tcPr>")
+      appendTwoColumnCellContent(this, leftLines, leftAlign, bold, italic, sizeHalfPt, fontFamily, leftImageXml, textColor)
       append("</w:tc>")
-      append("<w:tc><w:tcPr><w:tcW w:w=\"$rightW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>")
-      appendTwoColumnCellContent(this, rightLines, rightAlign, bold, italic, sizeHalfPt, fontFamily, rightImageXml)
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$rightW\" w:type=\"dxa\"/>$shdTag<w:vAlign w:val=\"top\"/></w:tcPr>")
+      appendTwoColumnCellContent(this, rightLines, rightAlign, bold, italic, sizeHalfPt, fontFamily, rightImageXml, textColor)
       append("</w:tc></w:tr></w:tbl>\n")
+    }
+  }
+
+  private fun docxMultiColumn(
+    columns: List<List<String>>,
+    columnWidthsDxa: List<Int>,
+    columnAligns: List<String>,
+    columnImagesXml: List<String?>,
+    columnBorderColors: List<String>,
+    bold: Boolean,
+    italic: Boolean,
+    sizeHalfPt: Int,
+    fontFamily: String,
+    tableWidthDxa: Int,
+    textColor: String = "",
+    borderColor: String = "",
+    fillColor: String = "",
+  ): String {
+    if (columns.isEmpty()) return ""
+    val outerBdrHex = normalizeHexColor(borderColor)
+    val bgHex = normalizeHexColor(fillColor)
+    val shdTag = if (bgHex != null) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgHex\"/>" else ""
+    val outerBdr =
+      if (outerBdrHex != null) {
+        "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$outerBdrHex\"/>" +
+          "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$outerBdrHex\"/>" +
+          "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$outerBdrHex\"/>" +
+          "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$outerBdrHex\"/>"
+      } else {
+        "<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+          "<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+      }
+    return buildString {
+      append("<w:tbl>")
+      append("<w:tblPr>")
+      append("<w:tblW w:w=\"$tableWidthDxa\" w:type=\"dxa\"/>")
+      append("<w:tblBorders>$outerBdr")
+      append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("</w:tblBorders>")
+      append("<w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/></w:tblCellMar>")
+      append("</w:tblPr>")
+      append("<w:tblGrid>")
+      columnWidthsDxa.forEach { w -> append("<w:gridCol w:w=\"$w\"/>") }
+      append("</w:tblGrid>")
+      append("<w:tr><w:trPr><w:cantSplit/></w:trPr>")
+      columns.forEachIndexed { idx, lines ->
+        val w = columnWidthsDxa[idx]
+        val align = columnAligns.getOrNull(idx).orEmpty().ifBlank { "LEFT" }
+        val colBdrHex = normalizeHexColor(columnBorderColors.getOrNull(idx).orEmpty())
+        val tcBorders =
+          if (colBdrHex != null) {
+            "<w:tcBorders>" +
+              "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$colBdrHex\"/>" +
+              "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$colBdrHex\"/>" +
+              "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$colBdrHex\"/>" +
+              "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$colBdrHex\"/>" +
+              "</w:tcBorders>"
+          } else {
+            ""
+          }
+        append("<w:tc><w:tcPr><w:tcW w:w=\"$w\" w:type=\"dxa\"/>$tcBorders$shdTag<w:vAlign w:val=\"top\"/></w:tcPr>")
+        val imgXml = columnImagesXml.getOrNull(idx)
+        if (imgXml != null) {
+          append(imgXml)
+        }
+        if (lines.isEmpty() && imgXml == null) {
+          append(docxParagraph("", false, sizeHalfPt, align, fontFamily = fontFamily, spaceAfter = 20))
+        } else {
+          lines.forEach { line ->
+            append(
+              docxParagraph(
+                text = line,
+                bold = bold,
+                sizeHalfPt = sizeHalfPt,
+                align = align,
+                italic = italic,
+                fontFamily = fontFamily,
+                spaceAfter = 40,
+                textColor = textColor,
+              )
+            )
+          }
+        }
+        append("</w:tc>")
+      }
+      append("</w:tr></w:tbl>\n")
     }
   }
 
@@ -2274,6 +2500,11 @@ $sheetTags
     columnAligns: List<String> = emptyList(),
     fontFamily: String = "Times New Roman",
     tableWidthDxa: Int = 9355,
+    borderless: Boolean = false,
+    borderColor: String = "",
+    fillColor: String = "",
+    textColor: String = "",
+    sizeHalfPt: Int = 20,
   ): String {
     val allRows = buildList {
       if (headers.isNotEmpty()) add(headers to true)
@@ -2282,18 +2513,40 @@ $sheetTags
     if (allRows.isEmpty()) return ""
     val colCount = allRows.maxOf { it.first.size }.coerceAtLeast(1)
     val colWidths = computeProportionalColumnWidths(colCount, columnWidthsPct, tableWidthDxa)
+    val bdrHex = normalizeHexColor(borderColor)
+    val bgHex = normalizeHexColor(fillColor)
 
     return buildString {
       append("<w:tbl>")
       append("<w:tblPr>")
       append("<w:tblW w:w=\"$tableWidthDxa\" w:type=\"dxa\"/>")
       append("<w:tblBorders>")
-      append("<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
-      append("<w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
-      append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
-      append("<w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"475569\"/>")
-      append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"94A3B8\"/>")
-      append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"94A3B8\"/>")
+      if (borderless) {
+        val outer =
+          if (bdrHex != null) {
+            "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+              "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+              "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>" +
+              "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$bdrHex\"/>"
+          } else {
+            "<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+              "<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+              "<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>" +
+              "<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>"
+          }
+        append(outer)
+        append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+        append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      } else {
+        val outerColor = bdrHex ?: "475569"
+        val innerColor = bdrHex ?: "94A3B8"
+        append("<w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"$outerColor\"/>")
+        append("<w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"$outerColor\"/>")
+        append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"$outerColor\"/>")
+        append("<w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"$outerColor\"/>")
+        append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$innerColor\"/>")
+        append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$innerColor\"/>")
+      }
       append("</w:tblBorders>")
       append("<w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
@@ -2312,14 +2565,16 @@ $sheetTags
           val w = colWidths[c]
           val shd =
             when {
+              bgHex != null -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgHex\"/>"
+              borderless -> ""
               isHeader -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>"
               isSummaryRow -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/>"
               else -> ""
             }
           val align =
             when {
-              isHeader -> "CENTER"
               c < columnAligns.size && columnAligns[c].isNotBlank() -> columnAligns[c]
+              isHeader -> if (borderless) "LEFT" else "CENTER"
               looksRightAlignedValue(cellText) -> "RIGHT"
               else -> "LEFT"
             }
@@ -2328,10 +2583,11 @@ $sheetTags
             docxParagraph(
               text = cellText,
               bold = isHeader || isSummaryRow,
-              sizeHalfPt = 20,
+              sizeHalfPt = sizeHalfPt,
               align = align,
               fontFamily = fontFamily,
               spaceAfter = 20,
+              textColor = if (isHeader && borderless) "" else textColor,
             )
           )
           append("</w:tc>")

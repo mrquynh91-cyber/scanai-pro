@@ -119,6 +119,13 @@ data class DocumentBlock(
   val bbox: List<Int> = emptyList(), // [ymin, xmin, ymax, xmax] normalized 0..1000
   val caption: String = "",
   val widthPercent: Int = 60,
+  val textColor: String = "", // Optional 6-digit hex color (e.g. "8B1A2B")
+  val borderColor: String = "", // Optional 6-digit hex border color for boxed cards/tables
+  val fillColor: String = "", // Optional 6-digit hex background fill color
+  val borderless: Boolean = false, // Optional borderless grid for TABLE blocks
+  val columns: List<List<String>> = emptyList(), // For MULTI_COLUMN (2..4 side-by-side columns)
+  val columnImageBboxes: List<List<Int>> = emptyList(), // Optional [ymin,xmin,ymax,xmax] per column in MULTI_COLUMN
+  val columnBorderColors: List<String> = emptyList(), // Optional border hex per column in MULTI_COLUMN
 )
 
 @Serializable
