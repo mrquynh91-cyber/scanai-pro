@@ -991,7 +991,11 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             manualArch = 0f,
             manualTiltTop = 0f,
             straightenSummary =
-              "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)" +
+              (if (BuildConfig.IS_PLAY_STORE_BUILD) {
+                "Chuẩn Scan AI Pro (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)"
+              } else {
+                "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)"
+              }) +
                 if (res.straightenSummary.contains("Đã xóa ngón tay")) " • Đã xóa ngón tay" else "",
           )
         _uiState.update { s ->
@@ -999,7 +1003,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
           s.copy(
             pages = updated,
             isProcessingImage = false,
-            statusMessage = "Đã làm sạch nền trắng & tăng nét chuẩn OPPO Find X9!",
+            statusMessage =
+              if (BuildConfig.IS_PLAY_STORE_BUILD) {
+                "Đã làm sạch nền trắng & tăng nét chuẩn máy Scan!"
+              } else {
+                "Đã làm sạch nền trắng & tăng nét chuẩn OPPO Find X9!"
+              },
           )
         }
       } catch (e: Exception) {
@@ -1062,7 +1071,11 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 manualArch = 0f,
                 manualTiltTop = 0f,
                 straightenSummary =
-                  "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)" +
+                  (if (BuildConfig.IS_PLAY_STORE_BUILD) {
+                    "Chuẩn Scan AI Pro (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)"
+                  } else {
+                    "Chuẩn OPPO Scan AI (Nền trắng sạch, giữ nguyên dấu mộc & chữ ký)"
+                  }) +
                     if (res.straightenSummary.contains("Đã xóa ngón tay")) " • Đã xóa ngón tay" else "",
               )
             workingPages = workingPages.mapIndexed { idx, p -> if (idx == curIdx) updatedCur else p }
@@ -1084,7 +1097,12 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                   appendProcessingLog(msg)
                 },
               )
-            val doneMsg = "✅ Scan AI hoàn tất: ảnh chuẩn OPPO & đã kiểm lỗi xong!"
+            val doneMsg =
+              if (BuildConfig.IS_PLAY_STORE_BUILD) {
+                "✅ Scan AI hoàn tất: đã làm sạch nền trắng & kiểm lỗi xong!"
+              } else {
+                "✅ Scan AI hoàn tất: ảnh chuẩn OPPO & đã kiểm lỗi xong!"
+              }
             _uiState.update {
               it.copy(
                 isAnalyzingAi = false,

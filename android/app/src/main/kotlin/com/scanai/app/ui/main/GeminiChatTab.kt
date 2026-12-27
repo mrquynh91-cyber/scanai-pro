@@ -293,7 +293,7 @@ fun GeminiChatTabContent(
           Spacer(Modifier.width(10.dp))
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = "Hỏi đáp Gemini AI",
+              text = if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) "Trợ lý Hỏi đáp AI" else "Hỏi đáp Gemini AI",
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.Bold,
               maxLines = 1,
@@ -405,7 +405,7 @@ fun GeminiChatTabContent(
           ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
               Text(
-                text = "Trợ lý Gemini AI — Scan AI",
+                text = if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) "Trợ lý AI — ScanAI Pro" else "Trợ lý Gemini AI — Scan AI",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary,
@@ -470,7 +470,11 @@ fun GeminiChatTabContent(
             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
             Spacer(Modifier.width(10.dp))
             Text(
-              "Gemini AI (${uiState.geminiModelName}) đang trả lời...",
+              if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                "Trợ lý AI đang trả lời..."
+              } else {
+                "Gemini AI (${uiState.geminiModelName}) đang trả lời..."
+              },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -623,7 +627,9 @@ fun GeminiChatTabContent(
             value = inputText,
             onValueChange = { inputText = it },
             modifier = Modifier.weight(1f),
-            placeholder = { Text("Hỏi Gemini AI...") },
+            placeholder = {
+              Text(if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) "Hỏi Trợ lý AI..." else "Hỏi Gemini AI...")
+            },
             maxLines = 4,
             shape = RoundedCornerShape(22.dp),
           )
@@ -642,7 +648,8 @@ fun GeminiChatTabContent(
   if (showSaveDialog) {
     var sessionTitle by remember {
       mutableStateOf(
-        uiState.chatMessages.firstOrNull { it.isUser }?.text?.take(42) ?: "Hội thoại Gemini AI"
+        uiState.chatMessages.firstOrNull { it.isUser }?.text?.take(42)
+          ?: if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) "Hội thoại Trợ lý AI" else "Hội thoại Gemini AI"
       )
     }
     AlertDialog(
@@ -827,7 +834,15 @@ private fun SavedChatHistoryDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("Lịch sử Gemini AI đã lưu (${sessions.size})") },
+    title = {
+      Text(
+        if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+          "Lịch sử Trợ lý AI đã lưu (${sessions.size})"
+        } else {
+          "Lịch sử Gemini AI đã lưu (${sessions.size})"
+        }
+      )
+    },
     text = {
       if (sessions.isEmpty()) {
         Text("Chưa có cuộc trò chuyện nào được lưu.")

@@ -488,10 +488,10 @@ fun MainScreen(
               AppBottomTab.TOOLS -> Icons.Default.Build
             }
           val tabLabel =
-            if (tab == AppBottomTab.GEMINI && com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
-              "Trợ lý AI"
-            } else {
-              tab.labelVi
+            when {
+              tab == AppBottomTab.GEMINI && com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD -> "Trợ lý AI"
+              tab == AppBottomTab.TOOLS -> "Công cụ"
+              else -> tab.labelVi
             }
           NavigationBarItem(
             selected = uiState.currentTab == tab,
@@ -878,11 +878,14 @@ private fun ScanTabContent(
       }
     }
 
+    val isPlay = com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD
     val actionLabel =
       when (uiState.activeMode) {
-        AiWorkspaceMode.AUDIT -> "Scan AI 1 chạm (Chuẩn OPPO + Kiểm lỗi)"
+        AiWorkspaceMode.AUDIT ->
+          if (isPlay) "Scan AI 1 chạm (Nền trắng nét + Kiểm lỗi)" else "Scan AI 1 chạm (Chuẩn OPPO + Kiểm lỗi)"
         AiWorkspaceMode.FAST_WORD -> "Chuyển Word nhanh (Sửa được chữ • Không kiểm lỗi)"
-        AiWorkspaceMode.VECTOR_PDF -> "Tái tạo PDF Vector bằng Gemini AI"
+        AiWorkspaceMode.VECTOR_PDF ->
+          if (isPlay) "Tái tạo PDF Vector bằng AI" else "Tái tạo PDF Vector bằng Gemini AI"
         AiWorkspaceMode.CONTRACT -> "Soi Hợp đồng & Cảnh báo Rủi ro"
         AiWorkspaceMode.TRANSLATE -> "Dịch Song ngữ (${uiState.translationDirection.labelVi})"
       }
@@ -894,13 +897,14 @@ private fun ScanTabContent(
         AiWorkspaceMode.CONTRACT -> Icons.Default.Gavel
         AiWorkspaceMode.TRANSLATE -> Icons.Default.Translate
       }
+    val aiBrand = if (isPlay) "Trợ lý AI" else "Gemini AI"
     val loadingLabel =
       when (uiState.activeMode) {
-        AiWorkspaceMode.AUDIT -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "Gemini AI đang đọc & kiểm lỗi..."
-        AiWorkspaceMode.FAST_WORD -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "Gemini AI đang chuyển sang Word nhanh..."
+        AiWorkspaceMode.AUDIT -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "$aiBrand đang đọc & kiểm lỗi..."
+        AiWorkspaceMode.FAST_WORD -> uiState.statusMessage?.takeIf { it.isNotBlank() } ?: "$aiBrand đang chuyển sang Word nhanh..."
         AiWorkspaceMode.VECTOR_PDF -> uiState.vectorProgressStage ?: "Đang đọc tài liệu & dựng bảng biểu..."
-        AiWorkspaceMode.CONTRACT -> "Gemini AI đang soi điều khoản hợp đồng..."
-        AiWorkspaceMode.TRANSLATE -> "Gemini AI đang dịch song ngữ..."
+        AiWorkspaceMode.CONTRACT -> "$aiBrand đang soi điều khoản hợp đồng..."
+        AiWorkspaceMode.TRANSLATE -> "$aiBrand đang dịch song ngữ..."
       }
 
     Button(
@@ -1134,7 +1138,11 @@ private fun EmptyScanHero(
           fontWeight = FontWeight.Bold,
         )
         Text(
-          "Tự bắt 4 góc giấy, xóa sạch nếp gấp & bóng mờ nền trắng tinh, giữ nguyên chữ ký tay & dấu mộc đỏ như Oppo Find X9, kèm kiểm lỗi chính tả & phép tính bằng Gemini AI.",
+          if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+            "Tự bắt 4 góc giấy, xóa sạch nếp gấp & bóng mờ nền trắng tinh, giữ nguyên chữ ký tay & dấu mộc đỏ, kèm kiểm lỗi chính tả & phép tính bằng AI."
+          } else {
+            "Tự bắt 4 góc giấy, xóa sạch nếp gấp & bóng mờ nền trắng tinh, giữ nguyên chữ ký tay & dấu mộc đỏ như Oppo Find X9, kèm kiểm lỗi chính tả & phép tính bằng Gemini AI."
+          },
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1173,13 +1181,30 @@ private fun EmptyScanHero(
           onClick = onImportLinkClick,
           modifier = Modifier.fillMaxWidth().height(48.dp),
           shape = RoundedCornerShape(14.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         ) {
           Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(8.dp))
-          Text("Nhập từ Link (Facebook / Drive / Photos)", fontWeight = FontWeight.Medium)
+          Text(
+            text =
+              if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+                "Nhập từ Link (Drive / Photos / URL)"
+              } else {
+                "Nhập từ Link (FB / Drive / Photos)"
+              },
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+          )
         }
         Text(
-          text = "Mẹo: Dán link bài viết Facebook, Google Drive, Google Photos để tự nạp ảnh văn bản và xuất PDF / Word.",
+          text =
+            if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+              "Mẹo: Dán link Google Drive công khai, Google Photos hoặc link ảnh/PDF trực tiếp để tự nạp tài liệu và xuất PDF / Word."
+            } else {
+              "Mẹo: Dán link bài viết Facebook, Google Drive, Google Photos để tự nạp ảnh văn bản và xuất PDF / Word."
+            },
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1834,7 +1859,11 @@ private fun ExportFormatsSection(
       }
       if (!hasAiResult) {
         Text(
-          "Có thể xuất thẳng PDF & Word từ ảnh scan ngay; bấm Gemini AI để mở khóa Excel, PowerPoint & kiểm lỗi.",
+          if (com.scanai.app.BuildConfig.IS_PLAY_STORE_BUILD) {
+            "Có thể xuất thẳng PDF & Word từ ảnh scan ngay; bấm Scan AI để mở khóa Excel, PowerPoint & kiểm lỗi."
+          } else {
+            "Có thể xuất thẳng PDF & Word từ ảnh scan ngay; bấm Gemini AI để mở khóa Excel, PowerPoint & kiểm lỗi."
+          },
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
