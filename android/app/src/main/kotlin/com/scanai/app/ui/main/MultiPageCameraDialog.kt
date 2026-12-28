@@ -51,7 +51,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
@@ -80,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -100,6 +100,8 @@ import com.scanai.app.scanner.AutoCaptureFrameMetrics
 import com.scanai.app.scanner.AutoCapturePhase
 import com.scanai.app.scanner.AutoCaptureStateMachine
 import com.scanai.app.scanner.DuplicatePageDetector
+import com.scanai.app.scanner.LichAmDocScannerEngine
+import com.scanai.app.scanner.NormPoint
 import com.scanai.app.scanner.PageContentFingerprint
 import java.io.File
 import java.io.FileOutputStream
@@ -143,7 +145,6 @@ fun MultiPageCameraDialog(
   onDismiss: () -> Unit,
   onFallbackSystemCamera: () -> Unit,
   onPickFromGallery: (() -> Unit)? = null,
-  onSwitchToAiDocScanner: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -164,6 +165,8 @@ fun MultiPageCameraDialog(
   var autoPhase by remember { mutableStateOf(AutoCapturePhase.SEARCHING) }
   var focusPoint by remember { mutableStateOf<Offset?>(null) }
   var showLastPreviewMenu by remember { mutableStateOf(false) }
+  var liveCorners by remember { mutableStateOf<List<NormPoint>?>(null) }
+  var cornerMissCount by remember { mutableIntStateOf(0) }
 
   val captureBusyFlag = remember { AtomicBoolean(false) }
   val autoCaptureEnabledFlag = remember { AtomicBoolean(initialAutoCapture) }
@@ -360,6 +363,7 @@ fun MultiPageCameraDialog(
                   imageCaptureRef = imageCapture
 
                   var lastAnalyzedMs = 0L
+                  var lastCornerMs = 0L
                   val imageAnalysis =
                     ImageAnalysis.Builder()
                       .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -368,7 +372,10 @@ fun MultiPageCameraDialog(
                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                           try {
                             val nowMs = SystemClock.elapsedRealtime()
-                            if (autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 120L) {
+                            val shouldRunAuto = autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 120L
+                            val shouldRunCorners = !captureBusyFlag.get() && nowMs - lastCornerMs >= 180L
+
+                            if (shouldRunAuto) {
                               lastAnalyzedMs = nowMs
                               val metrics = extractFrameMetrics(imageProxy)
                               val decision =
@@ -395,6 +402,54 @@ fun MultiPageCameraDialog(
                                   }
                                   if (decision.shouldCapture) {
                                     captureOnePage(fromAuto = true)
+                                  }
+                                }
+                              }
+                            }
+
+                            if (shouldRunCorners) {
+                              lastCornerMs = nowMs
+                              val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 180)
+                              val detected =
+                                if (rgbData != null) {
+                                  val (rgb, rw, rh) = rgbData
+                                  runCatching {
+                                    LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh)?.corners
+                                  }.getOrNull()
+                                } else {
+                                  null
+                                }
+                              mainExecutor.execute {
+                                if (detected != null && detected.size == 4) {
+                                  cornerMissCount = 0
+                                  val prev = liveCorners
+                                  liveCorners =
+                                    if (prev == null || prev.size != 4) {
+                                      detected
+                                    } else {
+                                      val maxJump =
+                                        (0..3).maxOf { i ->
+                                          hypot(
+                                            (detected[i].x - prev[i].x).toDouble(),
+                                            (detected[i].y - prev[i].y).toDouble(),
+                                          ).toFloat()
+                                        }
+                                      if (maxJump > 0.15f) {
+                                        detected
+                                      } else {
+                                        val alpha = 0.45f
+                                        (0..3).map { i ->
+                                          NormPoint(
+                                            x = prev[i].x + (detected[i].x - prev[i].x) * alpha,
+                                            y = prev[i].y + (detected[i].y - prev[i].y) * alpha,
+                                          )
+                                        }
+                                      }
+                                    }
+                                } else {
+                                  cornerMissCount++
+                                  if (cornerMissCount >= 3) {
+                                    liveCorners = null
                                   }
                                 }
                               }
@@ -501,8 +556,42 @@ fun MultiPageCameraDialog(
         }
       }
 
-      // Subtle corner framing guide (turns bright green when auto-capture is locking on!)
+      // Live AI 4-corner polygon overlay + subtle framing brackets
       Canvas(modifier = Modifier.fillMaxSize()) {
+        val corners = liveCorners
+        val hasLiveQuad = corners != null && corners.size == 4
+        val quadColor =
+          when {
+            isAutoCapture && autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
+            else -> Color(0xFF38BDF8)
+          }
+
+        if (hasLiveQuad && corners != null) {
+          val p0 = Offset(corners[0].x.coerceIn(0f, 1f) * size.width, corners[0].y.coerceIn(0f, 1f) * size.height)
+          val p1 = Offset(corners[1].x.coerceIn(0f, 1f) * size.width, corners[1].y.coerceIn(0f, 1f) * size.height)
+          val p2 = Offset(corners[2].x.coerceIn(0f, 1f) * size.width, corners[2].y.coerceIn(0f, 1f) * size.height)
+          val p3 = Offset(corners[3].x.coerceIn(0f, 1f) * size.width, corners[3].y.coerceIn(0f, 1f) * size.height)
+          val poly =
+            Path().apply {
+              moveTo(p0.x, p0.y)
+              lineTo(p1.x, p1.y)
+              lineTo(p2.x, p2.y)
+              lineTo(p3.x, p3.y)
+              close()
+            }
+          drawPath(path = poly, color = quadColor.copy(alpha = 0.16f))
+          drawPath(
+            path = poly,
+            color = quadColor,
+            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+          )
+          val dotR = 6.dp.toPx()
+          listOf(p0, p1, p2, p3).forEach { pt ->
+            drawCircle(color = Color.White, radius = dotR + 1.5.dp.toPx(), center = pt)
+            drawCircle(color = quadColor, radius = dotR, center = pt)
+          }
+        }
+
         val marginX = size.width * 0.08f
         val marginTop = size.height * 0.16f
         val marginBottom = size.height * 0.28f
@@ -515,6 +604,7 @@ fun MultiPageCameraDialog(
 
         val frameColor =
           when {
+            hasLiveQuad -> Color.White.copy(alpha = 0.35f)
             !isAutoCapture -> Color.White.copy(alpha = 0.55f)
             autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
             autoPhase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE -> Color(0xFF38BDF8)
@@ -964,70 +1054,132 @@ fun MultiPageCameraDialog(
             }
           }
 
-          // Right: Done / Xong (N) Button — or AI 4-corner quick switch before first capture
+          // Right: Done / Xong (N) Button
           Box(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.CenterEnd,
           ) {
-            if (capturedUris.isEmpty() && onSwitchToAiDocScanner != null) {
-              Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.clickable(enabled = !isCapturing) { onSwitchToAiDocScanner() },
-              ) {
-                Box(
-                  modifier =
-                    Modifier.size(48.dp)
-                      .clip(CircleShape)
-                      .background(Color(0xAA1E293B))
-                      .border(1.dp, Color(0x55FFFFFF), CircleShape),
-                  contentAlignment = Alignment.Center,
-                ) {
-                  Icon(
-                    Icons.Default.DocumentScanner,
-                    contentDescription = "Quét AI 4 góc",
-                    tint = Color(0xFF38BDF8),
-                    modifier = Modifier.size(22.dp),
-                  )
-                }
-                Text(
-                  text = "AI 4 góc",
-                  color = Color(0xFFE2E8F0),
-                  style = MaterialTheme.typography.labelSmall,
-                  maxLines = 1,
-                  softWrap = false,
-                )
-              }
-            } else {
-              Button(
-                onClick = { onDone(capturedUris.toList()) },
-                enabled = capturedUris.isNotEmpty() && !isCapturing,
-                shape = RoundedCornerShape(22.dp),
-                colors =
-                  ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF2563EB),
-                    contentColor = Color.White,
-                    disabledContainerColor = Color(0xFF334155),
-                    disabledContentColor = Color(0xFF94A3B8),
-                  ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              ) {
-                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(
-                  text = if (capturedUris.isEmpty()) "Xong" else "Xong (${capturedUris.size})",
-                  style = MaterialTheme.typography.labelMedium,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1,
-                  softWrap = false,
-                )
-              }
+            Button(
+              onClick = { onDone(capturedUris.toList()) },
+              enabled = capturedUris.isNotEmpty() && !isCapturing,
+              shape = RoundedCornerShape(22.dp),
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = Color(0xFF2563EB),
+                  contentColor = Color.White,
+                  disabledContainerColor = Color(0xFF334155),
+                  disabledContentColor = Color(0xFF94A3B8),
+                ),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+              Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(
+                text = if (capturedUris.isEmpty()) "Xong" else "Xong (${capturedUris.size})",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+              )
             }
           }
         }
       }
     }
   }
+}
+
+/**
+ * Fast downsampled YUV_420_888 -> upright ARGB IntArray (<= maxDim longest side) for live
+ * AI 4-corner detection with zero full-size Bitmap allocations.
+ */
+private fun extractDownsampledRgbForCorners(
+  image: ImageProxy,
+  maxDim: Int = 180,
+): Triple<IntArray, Int, Int>? {
+  val planes = image.planes
+  if (planes.size < 3) return null
+  val rawW = image.width
+  val rawH = image.height
+  if (rawW <= 0 || rawH <= 0) return null
+
+  val crop = image.cropRect
+  val cLeft = if (crop.width() > 0 && crop.height() > 0) crop.left.coerceIn(0, rawW - 1) else 0
+  val cTop = if (crop.width() > 0 && crop.height() > 0) crop.top.coerceIn(0, rawH - 1) else 0
+  val cWidth = if (crop.width() > 0 && crop.height() > 0) crop.width().coerceIn(1, rawW - cLeft) else rawW
+  val cHeight = if (crop.width() > 0 && crop.height() > 0) crop.height().coerceIn(1, rawH - cTop) else rawH
+
+  val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
+  val isQuarter = rot == 90 || rot == 270
+  val dispW = if (isQuarter) cHeight else cWidth
+  val dispH = if (isQuarter) cWidth else cHeight
+  val scale = min(1f, maxDim.toFloat() / max(dispW, dispH).toFloat())
+  val outW = (dispW * scale).roundToInt().coerceAtLeast(32)
+  val outH = (dispH * scale).roundToInt().coerceAtLeast(32)
+
+  val yPlane = planes[0]
+  val uPlane = planes[1]
+  val vPlane = planes[2]
+  val yBuf = yPlane.buffer
+  val uBuf = uPlane.buffer
+  val vBuf = vPlane.buffer
+  val yRowStride = yPlane.rowStride
+  val yPixStride = yPlane.pixelStride
+  val uRowStride = uPlane.rowStride
+  val uPixStride = uPlane.pixelStride
+  val vRowStride = vPlane.rowStride
+  val vPixStride = vPlane.pixelStride
+  val yLim = yBuf.limit()
+  val uLim = uBuf.limit()
+  val vLim = vBuf.limit()
+
+  val out = IntArray(outW * outH)
+  for (oy in 0 until outH) {
+    val ny = if (outH > 1) oy.toFloat() / (outH - 1) else 0f
+    val rowOff = oy * outW
+    for (ox in 0 until outW) {
+      val nx = if (outW > 1) ox.toFloat() / (outW - 1) else 0f
+      // Map normalized upright screen coord -> unrotated crop coord
+      val ux: Float
+      val uy: Float
+      when (rot) {
+        90 -> {
+          ux = ny
+          uy = 1f - nx
+        }
+        180 -> {
+          ux = 1f - nx
+          uy = 1f - ny
+        }
+        270 -> {
+          ux = 1f - ny
+          uy = nx
+        }
+        else -> {
+          ux = nx
+          uy = ny
+        }
+      }
+      val sx = (cLeft + ux * (cWidth - 1)).toInt().coerceIn(0, rawW - 1)
+      val sy = (cTop + uy * (cHeight - 1)).toInt().coerceIn(0, rawH - 1)
+
+      val yIdx = sy * yRowStride + sx * yPixStride
+      val uIdx = (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
+      val vIdx = (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
+      if (yIdx >= yLim || uIdx >= uLim || vIdx >= vLim) {
+        out[rowOff + ox] = 0xFF000000.toInt()
+        continue
+      }
+      val yVal = yBuf.get(yIdx).toInt() and 0xFF
+      val uVal = (uBuf.get(uIdx).toInt() and 0xFF) - 128
+      val vVal = (vBuf.get(vIdx).toInt() and 0xFF) - 128
+      val r = (yVal + (1.370705f * vVal)).toInt().coerceIn(0, 255)
+      val g = (yVal - (0.337633f * uVal) - (0.698001f * vVal)).toInt().coerceIn(0, 255)
+      val b = (yVal + (1.732446f * uVal)).toInt().coerceIn(0, 255)
+      out[rowOff + ox] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+  }
+  return Triple(out, outW, outH)
 }
 
 /**

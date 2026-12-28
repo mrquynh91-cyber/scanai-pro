@@ -416,7 +416,7 @@ fun MainScreen(
           colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
           actions = {
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
-              IconButton(onClick = { launchGoogleAiDocScanner() }) {
+              IconButton(onClick = { openMultiPageScanner() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Quét thêm trang bằng AI")
               }
               Box {
@@ -627,10 +627,6 @@ fun MainScreen(
         galleryLauncher.launch(
           PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
-      },
-      onSwitchToAiDocScanner = {
-        showMultiPageCamera = false
-        launchGoogleAiDocScanner()
       },
     )
   }
