@@ -51,9 +51,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -140,6 +142,8 @@ fun MultiPageCameraDialog(
   onDone: (List<Uri>) -> Unit,
   onDismiss: () -> Unit,
   onFallbackSystemCamera: () -> Unit,
+  onPickFromGallery: (() -> Unit)? = null,
+  onSwitchToAiDocScanner: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -879,6 +883,35 @@ fun MultiPageCameraDialog(
                   }
                 }
               }
+            } else if (onPickFromGallery != null) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.clickable(enabled = !isCapturing) { onPickFromGallery() },
+              ) {
+                Box(
+                  modifier =
+                    Modifier.size(48.dp)
+                      .clip(CircleShape)
+                      .background(Color(0xAA1E293B))
+                      .border(1.dp, Color(0x55FFFFFF), CircleShape),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    Icons.Default.PhotoLibrary,
+                    contentDescription = "Chọn từ Thư viện",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
+                  )
+                }
+                Text(
+                  text = "Thư viện",
+                  color = Color(0xFFE2E8F0),
+                  style = MaterialTheme.typography.labelSmall,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
             } else {
               Spacer(Modifier.size(56.dp))
             }
@@ -931,33 +964,64 @@ fun MultiPageCameraDialog(
             }
           }
 
-          // Right: Done / Xong (N) Button
+          // Right: Done / Xong (N) Button — or AI 4-corner quick switch before first capture
           Box(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.CenterEnd,
           ) {
-            Button(
-              onClick = { onDone(capturedUris.toList()) },
-              enabled = capturedUris.isNotEmpty() && !isCapturing,
-              shape = RoundedCornerShape(22.dp),
-              colors =
-                ButtonDefaults.buttonColors(
-                  containerColor = Color(0xFF2563EB),
-                  contentColor = Color.White,
-                  disabledContainerColor = Color(0xFF334155),
-                  disabledContentColor = Color(0xFF94A3B8),
-                ),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-              Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(Modifier.width(4.dp))
-              Text(
-                text = if (capturedUris.isEmpty()) "Xong" else "Xong (${capturedUris.size})",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-              )
+            if (capturedUris.isEmpty() && onSwitchToAiDocScanner != null) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.clickable(enabled = !isCapturing) { onSwitchToAiDocScanner() },
+              ) {
+                Box(
+                  modifier =
+                    Modifier.size(48.dp)
+                      .clip(CircleShape)
+                      .background(Color(0xAA1E293B))
+                      .border(1.dp, Color(0x55FFFFFF), CircleShape),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    Icons.Default.DocumentScanner,
+                    contentDescription = "Quét AI 4 góc",
+                    tint = Color(0xFF38BDF8),
+                    modifier = Modifier.size(22.dp),
+                  )
+                }
+                Text(
+                  text = "AI 4 góc",
+                  color = Color(0xFFE2E8F0),
+                  style = MaterialTheme.typography.labelSmall,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+            } else {
+              Button(
+                onClick = { onDone(capturedUris.toList()) },
+                enabled = capturedUris.isNotEmpty() && !isCapturing,
+                shape = RoundedCornerShape(22.dp),
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF2563EB),
+                    contentColor = Color.White,
+                    disabledContainerColor = Color(0xFF334155),
+                    disabledContentColor = Color(0xFF94A3B8),
+                  ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              ) {
+                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                  text = if (capturedUris.isEmpty()) "Xong" else "Xong (${capturedUris.size})",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
             }
           }
         }
