@@ -92,7 +92,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
@@ -105,7 +104,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -169,7 +167,6 @@ fun MainScreen(
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
   var showSettingsDialog by remember { mutableStateOf(false) }
-  var showScanSourceSheet by remember { mutableStateOf(false) }
   var showMoreToolsMenu by remember { mutableStateOf(false) }
   var smartPdfEditorUri by remember { mutableStateOf<android.net.Uri?>(null) }
   var smartPdfEditorFile by remember { mutableStateOf<File?>(null) }
@@ -532,7 +529,7 @@ fun MainScreen(
             ScanTabContent(
               uiState = uiState,
               viewModel = viewModel,
-              onDirectCameraClick = { showScanSourceSheet = true },
+              onDirectCameraClick = { openMultiPageScanner() },
               onGoogleAiScanClick = { launchGoogleAiDocScanner() },
               onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
@@ -611,139 +608,9 @@ fun MainScreen(
     )
   }
 
-  if (showScanSourceSheet) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-      onDismissRequest = { showScanSourceSheet = false },
-      sheetState = sheetState,
-    ) {
-      Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        Text(
-          text = "Chọn cách quét tài liệu",
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.Bold,
-        )
-        Text(
-          text = "Tất cả chế độ đều tự bắt 4 góc giấy, làm sạch bóng mờ & xuất PDF / Word sắc nét.",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(2.dp))
-        Surface(
-          onClick = {
-            showScanSourceSheet = false
-            launchGoogleAiDocScanner()
-          },
-          shape = RoundedCornerShape(14.dp),
-          color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-          ) {
-            Icon(
-              Icons.Default.DocumentScanner,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(28.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                "Quét AI tự bắt 4 góc",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-              )
-              Text(
-                "Tự nhận diện mép giấy, căn phẳng & hỗ trợ đến 20 trang",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-        Surface(
-          onClick = {
-            showScanSourceSheet = false
-            openMultiPageScanner()
-          },
-          shape = RoundedCornerShape(14.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-          ) {
-            Icon(
-              Icons.Default.AddAPhoto,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(28.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                "Chụp nhiều trang liên tiếp",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-              )
-              Text(
-                "Chụp tay / tự động chụp • Cảnh báo trùng trang & ngược giấy",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-        Surface(
-          onClick = {
-            showScanSourceSheet = false
-            galleryLauncher.launch(
-              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-            )
-          },
-          shape = RoundedCornerShape(14.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-          ) {
-            Icon(
-              Icons.Default.PhotoLibrary,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(28.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                "Chọn ảnh từ Thư viện",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-              )
-              Text(
-                "Chọn nhiều ảnh có sẵn trong máy (tối đa 30 ảnh)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-      }
-    }
-  }
-
   if (showMultiPageCamera) {
     MultiPageCameraDialog(
-      initialAutoCapture = false,
+      initialAutoCapture = true,
       onDone = { uris ->
         showMultiPageCamera = false
         if (uris.isNotEmpty()) {
