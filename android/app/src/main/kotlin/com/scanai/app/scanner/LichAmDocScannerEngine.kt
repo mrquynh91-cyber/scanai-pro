@@ -561,7 +561,23 @@ object LichAmDocScannerEngine {
       }
     }
 
-    // 1. Estimate dark/desk background RGB using 20th-percentile of outer 6% frame.
+    // 1. Precompute luminance, saturation & 3x3 local range BEFORE border check
+    //    so light speckled/crackled tables (bgLuma > 148, bgSat < 32) are distinguished
+    //    from smooth already-cropped white documents!
+    val totalPx = w * h
+    val lumaArr = FloatArray(totalPx)
+    val satArr = IntArray(totalPx)
+    for (p in 0 until totalPx) {
+      val c = px[p]
+      val r = (c shr 16) and 0xFF
+      val g = (c shr 8) and 0xFF
+      val b = c and 0xFF
+      lumaArr[p] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      satArr[p] = max(r, max(g, b)) - min(r, min(g, b))
+    }
+    val localRange = computeLocalLumaRange3x3(lumaArr, w, h)
+
+    // 2. Estimate dark/desk background RGB using 20th-percentile of outer 6% frame.
     //    Using 20th percentile (instead of median) ensures that even when paper touches 3 edges
     //    and only 2 top corners show dark desk, background is still accurately detected as dark!
     val brR = ArrayList<Int>(w * h / 4)
@@ -569,14 +585,22 @@ object LichAmDocScannerEngine {
     val brB = ArrayList<Int>(w * h / 4)
     val bw = max(4, (w * 0.06f).roundToInt())
     val bh = max(4, (h * 0.06f).roundToInt())
+    var borderTexCnt = 0
+    var borderTexTot = 0
     for (y in 0 until h) {
       val row = y * w
+      val notRimY = y > 0 && y < h - 1
       for (x in 0 until w) {
         if (x < bw || x >= w - bw || y < bh || y >= h - bh) {
-          val c = px[row + x]
+          val p = row + x
+          val c = px[p]
           brR.add((c shr 16) and 0xFF)
           brG.add((c shr 8) and 0xFF)
           brB.add(c and 0xFF)
+          if (notRimY && x > 0 && x < w - 1) {
+            borderTexTot++
+            if (localRange[p] >= 16f) borderTexCnt++
+          }
         }
       }
     }
@@ -591,20 +615,57 @@ object LichAmDocScannerEngine {
     val bgB = percentileOf(brB, 0.20)
     val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
     val bgSat = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
+    val borderTexturedFrac = if (borderTexTot > 0) borderTexCnt.toDouble() / borderTexTot else 0.0
 
-    // Guard against double-cropping an ALREADY-cropped white document (e.g. from ML Kit or tight photo):
-    // If even the darkest 20% of the outer frame is already light neutral paper, there is NO desk border
-    // to crop — running Otsu would split the paper along a gray fold crease and chop off text!
-    if (bgLuma > 148.0 && bgSat < 32) return null
+    // Sample center 50%x50% smooth neutral pixels to estimate true white paper luminance
+    val cMinX = (w * 0.25f).roundToInt()
+    val cMaxX = (w * 0.75f).roundToInt()
+    val cMinY = (h * 0.25f).roundToInt()
+    val cMaxY = (h * 0.75f).roundToInt()
+    val smoothCenterLumas = ArrayList<Int>((cMaxX - cMinX) * (cMaxY - cMinY) / 2 + 16)
+    val allCenterLumas = ArrayList<Int>((cMaxX - cMinX) * (cMaxY - cMinY) / 2 + 16)
+    for (y in cMinY until cMaxY) {
+      val row = y * w
+      for (x in cMinX until cMaxX) {
+        val p = row + x
+        val lv = lumaArr[p].roundToInt()
+        allCenterLumas.add(lv)
+        if (localRange[p] <= 14f && satArr[p] <= 22) {
+          smoothCenterLumas.add(lv)
+        }
+      }
+    }
+    val centerWhiteLuma =
+      if (smoothCenterLumas.size >= 16) {
+        percentileOf(smoothCenterLumas, 0.80).toDouble()
+      } else {
+        percentileOf(allCenterLumas, 0.85).toDouble()
+      }
 
-    // 2. Compute Brightness-Gated "Paperness" channel (0..255) & luma map:
+    // Guard against double-cropping an ALREADY-cropped smooth white document (e.g. from ML Kit or tight photo):
+    // Only return null if the outer frame is light neutral AND smooth AND matches the center white paper!
+    val isLightTexturedBorder = bgLuma >= 115.0 && bgSat < 32 && borderTexturedFrac >= 0.18
+    val hasBrightPaperOverLightBg = bgLuma >= 120.0 && bgSat < 32 && (centerWhiteLuma - bgLuma) >= 26.0
+    if (bgLuma > 148.0 && bgSat < 32 && !isLightTexturedBorder && !hasBrightPaperOverLightBg) return null
+
+    // 3. Compute Brightness-Gated "Paperness" channel (0..255):
     //    White paper is BOTH bright (high luma) AND low-saturation.
-    //    Strictly gating by brightness kills dark/gray non-paper objects (e.g. black laptop keyboards
-    //    or dark desk mats on blue tables!) so they NEVER merge with the white document!
+    //    When sitting over a light neutral table, adapt brightFloor/brightSpan relative to bgLuma & centerWhiteLuma.
     //    Also check if the center 40%x40% contains ANY colored paper (blue/cyan, yellow, pink,
     //    green, kraft brown, old yellowed paper) so we automatically run a color-agnostic pass!
-    val lumaArr = FloatArray(w * h)
-    val score = IntArray(w * h)
+    val brightFloor =
+      if (hasBrightPaperOverLightBg) {
+        clampD(bgLuma + (centerWhiteLuma - bgLuma) * 0.34, 105.0, min(198.0, centerWhiteLuma - 22.0))
+      } else {
+        105.0
+      }
+    val brightSpan =
+      if (hasBrightPaperOverLightBg) {
+        clampD((centerWhiteLuma - brightFloor) * 0.65, 22.0, 55.0)
+      } else {
+        55.0
+      }
+    val score = IntArray(totalPx)
     val cx0 = (w * 0.30f).roundToInt()
     val cx1 = (w * 0.70f).roundToInt()
     val cy0 = (h * 0.30f).roundToInt()
@@ -616,16 +677,9 @@ object LichAmDocScannerEngine {
       val inCy = y in cy0 until cy1
       for (x in 0 until w) {
         val p = row + x
-        val c = px[p]
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        val luma = 0.299 * r + 0.587 * g + 0.114 * b
-        lumaArr[p] = luma.toFloat()
-        val maxC = max(r, max(g, b))
-        val minC = min(r, min(g, b))
-        val sat = maxC - minC
-        val brightGate = clampD((luma - 105.0) / 55.0, 0.0, 1.0)
+        val luma = lumaArr[p].toDouble()
+        val sat = satArr[p]
+        val brightGate = clampD((luma - brightFloor) / brightSpan, 0.0, 1.0)
         // Strict neutral-white selectivity: pure/slightly-warm white paper (sat <= 10..16) keeps full
         // brightness score, while pastel blue/colored folders & desks (sat >= 22) drop sharply so
         // Stage-1 NEVER merges a surrounding plastic folder flap into TL=(0,0)!
@@ -640,6 +694,10 @@ object LichAmDocScannerEngine {
           }
         }
       }
+    }
+
+    if (isLightTexturedBorder) {
+      suppressBorderConnectedTexturedBackground(score, lumaArr, satArr, localRange, w, h, centerWhiteLuma)
     }
 
     val centerColoredFrac = if (centerTotal > 0) centerColored.toDouble() / centerTotal else 0.0
@@ -772,6 +830,173 @@ object LichAmDocScannerEngine {
     return bestResult?.let {
       finalizeDetectedResult(it, w, h, docScore = bestScoreArr, lumaArr = lumaArr, isNeutralWhiteDoc = bestIsNeutralWhiteDoc)
     }
+  }
+
+  internal fun computeLocalLumaRange3x3(lumaArr: FloatArray, w: Int, h: Int): FloatArray {
+    val out = FloatArray(w * h)
+    for (y in 0 until h) {
+      val y0 = max(0, y - 1)
+      val y1 = min(h - 1, y + 1)
+      val outRow = y * w
+      for (x in 0 until w) {
+        val x0 = max(0, x - 1)
+        val x1 = min(w - 1, x + 1)
+        var mn = 255f
+        var mx = 0f
+        for (ny in y0..y1) {
+          val nRow = ny * w
+          for (nx in x0..x1) {
+            val v = lumaArr[nRow + nx]
+            if (v < mn) mn = v
+            if (v > mx) mx = v
+          }
+        }
+        out[outRow + x] = mx - mn
+      }
+    }
+    return out
+  }
+
+  /**
+   * Floods border-connected high-texture / rough background regions (e.g. speckled granite,
+   * crackled gray laminate, woven fabric) while treating smooth bright-white paper margins as
+   * an impermeable barrier so interior printed text is never invaded.
+   */
+  internal fun suppressBorderConnectedTexturedBackground(
+    score: IntArray,
+    lumaArr: FloatArray,
+    satArr: IntArray,
+    localRange: FloatArray,
+    w: Int,
+    h: Int,
+    centerWhiteLuma: Double,
+  ): Boolean {
+    val total = w * h
+    if (w < 16 || h < 16 || score.size < total || lumaArr.size < total || satArr.size < total || localRange.size < total) {
+      return false
+    }
+
+    val isHighRange = ByteArray(total) { i -> if (localRange[i] >= 16f) 1 else 0 }
+    val texDensity = IntArray(total)
+    for (y in 0 until h) {
+      val y0 = max(0, y - 2)
+      val y1 = min(h - 1, y + 2)
+      val outRow = y * w
+      for (x in 0 until w) {
+        val x0 = max(0, x - 2)
+        val x1 = min(w - 1, x + 2)
+        var cnt = 0
+        for (ny in y0..y1) {
+          val nRow = ny * w
+          for (nx in x0..x1) {
+            cnt += isHighRange[nRow + nx].toInt()
+          }
+        }
+        texDensity[outRow + x] = cnt
+      }
+    }
+
+    val smoothPaperFloor = clampD(centerWhiteLuma - 34.0, 145.0, 205.0)
+    val bgDarkFloor = min(130.0, centerWhiteLuma - 45.0)
+
+    val smoothBarrier = ByteArray(total)
+    val bgRough = ByteArray(total)
+    for (p in 0 until total) {
+      val lv = lumaArr[p].toDouble()
+      if (lv >= smoothPaperFloor && satArr[p] <= 20 && localRange[p] <= 14f) {
+        smoothBarrier[p] = 1
+      }
+      if (texDensity[p] >= 8 || lv < bgDarkFloor) {
+        bgRough[p] = 1
+      }
+    }
+
+    val visited = ByteArray(total)
+    val queue = IntArray(total)
+    var qh = 0
+    var qt = 0
+
+    for (y in 0 until h) {
+      val borderY = y <= 1 || y >= h - 2
+      val row = y * w
+      for (x in 0 until w) {
+        if (!borderY && x > 1 && x < w - 2) continue
+        val p = row + x
+        if (visited[p].toInt() != 0 || smoothBarrier[p].toInt() != 0) continue
+        if (bgRough[p].toInt() != 0 || localRange[p] >= 16f || lumaArr[p] < smoothPaperFloor) {
+          visited[p] = 1
+          queue[qt++] = p
+        }
+      }
+    }
+    if (qt == 0) return false
+
+    while (qh < qt) {
+      val cur = queue[qh++]
+      val cy = cur / w
+      val cx = cur - cy * w
+      if (cx > 0) {
+        val n = cur - 1
+        if (visited[n].toInt() == 0 && smoothBarrier[n].toInt() == 0 &&
+          (bgRough[n].toInt() != 0 || lumaArr[n] < smoothPaperFloor || satArr[n] > 22)
+        ) {
+          visited[n] = 1
+          queue[qt++] = n
+        }
+      }
+      if (cx + 1 < w) {
+        val n = cur + 1
+        if (visited[n].toInt() == 0 && smoothBarrier[n].toInt() == 0 &&
+          (bgRough[n].toInt() != 0 || lumaArr[n] < smoothPaperFloor || satArr[n] > 22)
+        ) {
+          visited[n] = 1
+          queue[qt++] = n
+        }
+      }
+      if (cy > 0) {
+        val n = cur - w
+        if (visited[n].toInt() == 0 && smoothBarrier[n].toInt() == 0 &&
+          (bgRough[n].toInt() != 0 || lumaArr[n] < smoothPaperFloor || satArr[n] > 22)
+        ) {
+          visited[n] = 1
+          queue[qt++] = n
+        }
+      }
+      if (cy + 1 < h) {
+        val n = cur + w
+        if (visited[n].toInt() == 0 && smoothBarrier[n].toInt() == 0 &&
+          (bgRough[n].toInt() != 0 || lumaArr[n] < smoothPaperFloor || satArr[n] > 22)
+        ) {
+          visited[n] = 1
+          queue[qt++] = n
+        }
+      }
+    }
+
+    val floodedFrac = qt.toDouble() / total
+    if (floodedFrac !in 0.03..0.78) return false
+
+    val cMinX = (w * 0.25f).roundToInt()
+    val cMaxX = (w * 0.75f).roundToInt()
+    val cMinY = (h * 0.25f).roundToInt()
+    val cMaxY = (h * 0.75f).roundToInt()
+    var centerTotal = 0
+    var centerUnflooded = 0
+    for (y in cMinY until cMaxY) {
+      val row = y * w
+      for (x in cMinX until cMaxX) {
+        centerTotal++
+        if (visited[row + x].toInt() == 0) centerUnflooded++
+      }
+    }
+    val centerUnfloodedFrac = if (centerTotal > 0) centerUnflooded.toDouble() / centerTotal else 0.0
+    if (centerUnfloodedFrac < 0.45) return false
+
+    for (i in 0 until qt) {
+      val p = queue[i]
+      if (score[p] > 18) score[p] = 18
+    }
+    return true
   }
 
   private fun finalizeDetectedResult(
@@ -2096,6 +2321,7 @@ object LichAmDocScannerEngine {
           var minY = ph
           var maxY = 0
           var inLumaSum = 0.0
+          var inScoreSum = 0.0
           var inBrightCnt = 0
           var inTotalCnt = 0
 
@@ -2114,8 +2340,10 @@ object LichAmDocScannerEngine {
               val ox = cx - pad
               val oy = cy - pad
               if (ox in 0 until w && oy in 0 until h) {
-                val lv = lumaArr[oy * w + ox]
+                val pIdx = oy * w + ox
+                val lv = lumaArr[pIdx]
                 inLumaSum += lv
+                inScoreSum += score[pIdx]
                 if (lv >= 150f) inBrightCnt++
                 inTotalCnt++
               }
@@ -2171,10 +2399,12 @@ object LichAmDocScannerEngine {
 
           // Measure interior brightness uniformity vs immediate 7px exterior ring around the blob
           val meanIn = inLumaSum / inTotalCnt
+          val meanInScore = inScoreSum / inTotalCnt
           val brightFrac = inBrightCnt.toDouble() / inTotalCnt
           val cxm = sumX / area
           val cym = sumY / area
           var outLumaSum = 0.0
+          var outScoreSum = 0.0
           var outCnt = 0
           var bi = 0
           while (bi < boundary.size) {
@@ -2185,14 +2415,19 @@ object LichAmDocScannerEngine {
             val ox = (bp[0] + vx / vlen * 7.0).roundToInt() - pad
             val oy = (bp[1] + vy / vlen * 7.0).roundToInt() - pad
             if (ox in 0 until w && oy in 0 until h) {
-              outLumaSum += lumaArr[oy * w + ox]
+              val oIdx = oy * w + ox
+              outLumaSum += lumaArr[oIdx]
+              outScoreSum += score[oIdx]
               outCnt++
             }
             bi += 2
           }
           val meanOut = if (outCnt > 0) outLumaSum / outCnt else bgLuma
+          val meanOutScore = if (outCnt > 0) outScoreSum / outCnt else 0.0
           val contrast = max(0.0, meanIn - meanOut)
-          if (contrast < 28.0 && bgSat < 32) continue
+          val scoreContrast = max(0.0, meanInScore - meanOutScore)
+          val effContrast = max(contrast, scoreContrast * 0.65)
+          if (contrast < 28.0 && scoreContrast < 60.0 && bgSat < 32) continue
 
           // Refine 4 edges via Huber-IRLS line fitting
           val sideBuckets = Array(4) { ArrayList<DoubleArray>() }
@@ -2304,7 +2539,7 @@ object LichAmDocScannerEngine {
               (0.40 + 0.60 * minEdgePurity) *
               (brightFrac * brightFrac) *
               ((meanIn / 255.0) * (meanIn / 255.0)) *
-              min(1.3, contrast / 80.0) *
+              min(1.3, effContrast / 80.0) *
               (1.2 - centerDist) *
               borderPenalty *
               (0.50 + 0.50 * min(1.0, areaRatio / 0.80))
@@ -3291,7 +3526,13 @@ object LichAmDocScannerEngine {
           maxCornerDist(c.corners, consensusCorners) <= 0.085f &&
           c.areaRatio >= consensusArea * 0.82f &&
           c.areaRatio <= consensusArea * 1.22f
-      if (isConsistent) null else consensusCorners
+      val isCleanShiftedFullPage =
+        c.autoDetected &&
+          c.corners.size == 4 &&
+          c.confidence >= 0.72f &&
+          c.areaRatio >= consensusArea * 0.86f &&
+          c.areaRatio <= consensusArea * 1.22f
+      if (isConsistent || isCleanShiftedFullPage) null else consensusCorners
     }
   }
 
@@ -3310,19 +3551,97 @@ object LichAmDocScannerEngine {
     val px = IntArray(w * h)
     small.getPixels(px, 0, w, 0, 0, w, h)
     if (small !== source) small.recycle()
+    return verifyQuadHasWhitePaperFromPixels(px, w, h, corners)
+  }
 
-    // Color-agnostic brightness score for batch consensus verification (supports white + all colored paper)
-    val score = IntArray(w * h)
-    for (p in 0 until w * h) {
+  internal fun verifyQuadHasWhitePaperFromPixels(
+    px: IntArray,
+    w: Int,
+    h: Int,
+    corners: List<NormPoint>,
+  ): Boolean {
+    if (corners.size != 4 || w < 60 || h < 60 || px.size < w * h) return false
+
+    val totalPx = w * h
+    val lumaArr = FloatArray(totalPx)
+    val satArr = IntArray(totalPx)
+    for (p in 0 until totalPx) {
       val c = px[p]
       val r = (c shr 16) and 0xFF
       val g = (c shr 8) and 0xFF
       val b = c and 0xFF
-      val luma = 0.299 * r + 0.587 * g + 0.114 * b
+      lumaArr[p] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+      satArr[p] = max(r, max(g, b)) - min(r, min(g, b))
+    }
+    val localRange = computeLocalLumaRange3x3(lumaArr, w, h)
+
+    val brR = ArrayList<Int>(totalPx / 4)
+    val brG = ArrayList<Int>(totalPx / 4)
+    val brB = ArrayList<Int>(totalPx / 4)
+    val bw = max(4, (w * 0.06f).roundToInt())
+    val bh = max(4, (h * 0.06f).roundToInt())
+    var borderTexCnt = 0
+    var borderTexTot = 0
+    for (y in 0 until h) {
+      val row = y * w
+      val notRimY = y > 0 && y < h - 1
+      for (x in 0 until w) {
+        if (x < bw || x >= w - bw || y < bh || y >= h - bh) {
+          val p = row + x
+          val c = px[p]
+          brR.add((c shr 16) and 0xFF)
+          brG.add((c shr 8) and 0xFF)
+          brB.add(c and 0xFF)
+          if (notRimY && x > 0 && x < w - 1) {
+            borderTexTot++
+            if (localRange[p] >= 16f) borderTexCnt++
+          }
+        }
+      }
+    }
+    fun percentileOf(list: ArrayList<Int>, q: Double): Int {
+      if (list.isEmpty()) return 0
+      list.sort()
+      return list[clampI((list.size * q).toInt(), 0, list.lastIndex)]
+    }
+    val bgR = percentileOf(brR, 0.20)
+    val bgG = percentileOf(brG, 0.20)
+    val bgB = percentileOf(brB, 0.20)
+    val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
+    val bgSat = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
+    val borderTexturedFrac = if (borderTexTot > 0) borderTexCnt.toDouble() / borderTexTot else 0.0
+
+    val cMinX = (w * 0.25f).roundToInt()
+    val cMaxX = (w * 0.75f).roundToInt()
+    val cMinY = (h * 0.25f).roundToInt()
+    val cMaxY = (h * 0.75f).roundToInt()
+    val smoothCenterLumas = ArrayList<Int>((cMaxX - cMinX) * (cMaxY - cMinY) / 2 + 16)
+    val allCenterLumas = ArrayList<Int>((cMaxX - cMinX) * (cMaxY - cMinY) / 2 + 16)
+    for (y in cMinY until cMaxY) {
+      val row = y * w
+      for (x in cMinX until cMaxX) {
+        val p = row + x
+        val lv = lumaArr[p].roundToInt()
+        allCenterLumas.add(lv)
+        if (localRange[p] <= 14f && satArr[p] <= 22) smoothCenterLumas.add(lv)
+      }
+    }
+    val centerWhiteLuma =
+      if (smoothCenterLumas.size >= 16) percentileOf(smoothCenterLumas, 0.80).toDouble()
+      else percentileOf(allCenterLumas, 0.85).toDouble()
+
+    // Color-agnostic brightness score for batch consensus verification (supports white + all colored paper)
+    val score = IntArray(totalPx)
+    for (p in 0 until totalPx) {
+      val luma = lumaArr[p].toDouble()
       val brightGate = clampD((luma - 95.0) / 50.0, 0.0, 1.0)
       score[p] = clampI((luma * brightGate).toInt(), 0, 255)
     }
-    val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 125) 1 else 0 }
+    if (bgLuma >= 115.0 && bgSat < 32 && borderTexturedFrac >= 0.18) {
+      suppressBorderConnectedTexturedBackground(score, lumaArr, satArr, localRange, w, h, centerWhiteLuma)
+    }
+
+    val brightSeed = ByteArray(totalPx) { i -> if (score[i] >= 125) 1 else 0 }
     val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
 
     var paperOrInkCnt = 0
@@ -3354,7 +3673,7 @@ object LichAmDocScannerEngine {
       return false
     }
 
-    // Also verify all 4 inner edge strips (5% inside each edge) actually sit on paper, not desk!
+    // Also verify all 4 inner edge strips (6% inside each edge) actually sit on paper, not desk!
     val edgeSamples = 8
     var validEdges = 0
     for (k in 0 until 4) {
@@ -3377,7 +3696,81 @@ object LichAmDocScannerEngine {
       }
       if (ok.toFloat() / edgeSamples >= 0.75f) validEdges++
     }
-    return validEdges >= 3
+    if (validEdges < 3) return false
+
+    // Outward continuous-paper slice guard: refuse to stamp a consensus quad that cuts straight
+    // across continuous smooth white paper on a shifted/tilted page!
+    val mxPx = corners.sumOf { it.x.toDouble() } * 0.25 * w
+    val myPx = corners.sumOf { it.y.toDouble() } * 0.25 * h
+    val minDim = min(w, h).toDouble()
+    val dOut1 = minDim * 0.045
+    val dOut2 = minDim * 0.080
+    val dIn = minDim * 0.050
+    for (k in 0 until 4) {
+      val a = corners[k]
+      val b = corners[(k + 1) % 4]
+      val isBorderEdge =
+        (a.x <= 0.02f && b.x <= 0.02f) ||
+          (a.x >= 0.98f && b.x >= 0.98f) ||
+          (a.y <= 0.02f && b.y <= 0.02f) ||
+          (a.y >= 0.98f && b.y >= 0.98f)
+      if (isBorderEdge) continue
+
+      val ax = a.x.toDouble() * w
+      val ay = a.y.toDouble() * h
+      val bx = b.x.toDouble() * w
+      val by = b.y.toDouble() * h
+      val dx = bx - ax
+      val dy = by - ay
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * ((ax + bx) * 0.5 - mxPx) + ny * ((ay + by) * 0.5 - myPx) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+      var outTotal = 0
+      var outSmoothPaper = 0
+      var outLumaSum = 0.0
+      var outLumaCnt = 0
+      var inLumaSum = 0.0
+      var inCnt = 0
+      for (si in 0 until 8) {
+        val t = 0.14 + 0.72 * si / 7.0
+        val ex = ax + t * dx
+        val ey = ay + t * dy
+        val ix = clampI((ex - nx * dIn).roundToInt(), 0, w - 1)
+        val iy = clampI((ey - ny * dIn).roundToInt(), 0, h - 1)
+        val inIdx = iy * w + ix
+        if (score[inIdx] >= 125) {
+          inLumaSum += lumaArr[inIdx]
+          inCnt++
+        }
+        for (dOut in doubleArrayOf(dOut1, dOut2)) {
+          val ox = (ex + nx * dOut).roundToInt()
+          val oy = (ey + ny * dOut).roundToInt()
+          if (ox in 0 until w && oy in 0 until h) {
+            outTotal++
+            val oIdx = oy * w + ox
+            if (score[oIdx] >= 135 && localRange[oIdx] <= 16f) {
+              outSmoothPaper++
+              outLumaSum += lumaArr[oIdx]
+              outLumaCnt++
+            }
+          }
+        }
+      }
+      if (
+        outTotal >= 10 &&
+          outSmoothPaper.toDouble() / outTotal >= 0.80 &&
+          inCnt >= 4 &&
+          outLumaCnt >= 6 &&
+          abs(inLumaSum / inCnt - outLumaSum / outLumaCnt) <= 24.0
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   /* ==================== 2. 3x3 HOMOGRAPHY & OPPO-GRADE ENHANCEMENT ==================== */
@@ -3491,16 +3884,13 @@ object LichAmDocScannerEngine {
         }
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
-        // CamScanner-grade HD pure linear B&W ramp (zero S-curve crushing!):
-        // - Cleanly wipes paper grain, cyan/green security watermarks & glare (lGamma >= 209 -> 255)
-        // - Snaps true printed ink cores (lGamma <= 78, lNorm <= 115) to crisp jet-black (10)
-        // - Preserves a pure linear 131-unit anti-aliased ramp (78..209) so 6-7pt dense table digits
-        //   and thin bank names keep open interior counters AND continuous legible strokes!
+        // Direct linear ramp on lClamped (bypasses pow(1.50) mid-dark compression so tiny
+        // 6-7pt digits keep open interior counters while thin crossbars stay legible!):
         when {
-          lGamma >= 209f -> 255f
-          lGamma <= 78f -> 10f
+          lClamped >= 224f -> 255f
+          lClamped <= 115f -> 10f
           else -> {
-            val t = (lGamma - 78f) / 131f
+            val t = (lClamped - 115f) / 109f
             10f + t * 245f
           }
         }
@@ -4115,8 +4505,9 @@ object LichAmDocScannerEngine {
             }
           }
           val bwGain = computeAdaptiveBwGain(medBin.toFloat())
-          // Pre-tone 3x3 Unsharp Mask on linear normalized luminance BEFORE B&W contrast curve:
-          // separates 1px white interior gaps inside tiny 6-7pt digits (0, 8, 6, 9, e, a) before clipping!
+          // Gentle halo-free pre-tone 3x3 micro-contrast pass BEFORE B&W linear ramp:
+          // separates 1px white interior gaps inside tiny 6-7pt digits (0, 8, 6, 9) without
+          // overshooting thin horizontal crossbars (H, A, E) above 224!
           val preSharpBuf =
             if (opts.sharpenText) {
               val out = lNormBuf.copyOf()
@@ -4137,10 +4528,12 @@ object LichAmDocScannerEngine {
                       lNormBuf[idx + outW] +
                       lNormBuf[idx + outW + 1]) / 9f
                   val rawDelta = c - avg
-                  val gain = if (rawDelta < 0f) 0.72f else 0.52f
-                  val delta = clampF(rawDelta * gain, -38f, 36f)
+                  val gain = if (rawDelta < 0f) 0.28f else 0.22f
+                  val delta = clampF(rawDelta * gain, -16f, 12f)
                   if (abs(delta) > 1.8f) {
-                    out[idx] = clampF(c + delta, 0f, 255f)
+                    out[idx] =
+                      if (delta > 0f && c < 220f) min(218f, c + delta)
+                      else clampF(c + delta, 0f, 255f)
                   }
                 }
               }
@@ -4168,14 +4561,16 @@ object LichAmDocScannerEngine {
       val finalL =
         if (opts.sharpenText) {
           val sharpened = labL.copyOf()
-          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.15f else 0.60f
+          val isBw = opts.filterMode == ScanFilterMode.BLACK_AND_WHITE
+          val amt = if (isBw) 0.12f else 0.60f
           for (y in 1 until outH - 1) {
             val row = y * outW
             for (x in 1 until outW - 1) {
               val p = row + x
               val center = labL[p]
               // Never sharpen bright paper background (prevents amplifying LCD moire ripples or paper grain!)
-              if (center >= 218f) continue
+              // In B&W mode also skip jet-black ink cores so strokes never ring white halos into adjacent lines.
+              if (if (isBw) (center <= 25f || center >= 214f) else center >= 218f) continue
               val avg =
                 (labL[p - outW - 1] +
                   labL[p - outW] +

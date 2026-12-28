@@ -1597,4 +1597,225 @@ class LichAmDocScannerGuardsTest {
     assertEquals(10f, LichAmDocScannerEngine.enhanceLabLightness(115f, mode), 0.01f)
     assertEquals(255f, LichAmDocScannerEngine.enhanceLabLightness(224f, mode), 0.01f)
   }
+
+  @Test
+  fun whiteA4OnLightGraySpeckledCrackledTable_straightAndTilted_locksAllFourCornersCleanly() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    fun crackleGray(x: Int, y: Int): Int {
+      val h1 = ((x * 73856093) xor (y * 19349663)) and 0xFF
+      val vein = (((x + y * 2) % 7 == 0) && (h1 and 3) != 0) || (((x * 3 - y) % 11 == 0) && h1 > 120)
+      return when {
+        vein -> 150 + (h1 % 10)
+        h1 > 195 -> 208 + (h1 % 12)
+        h1 < 50 -> 156 + (h1 % 10)
+        else -> 182 + (h1 % 14)
+      }
+    }
+
+    val w = 180
+    val h = 240
+    val cx = w * 0.5
+    val cy = h * 0.5
+    val halfW = w * 0.36
+    val halfH = h * 0.34
+
+    for (angleDeg in listOf(0.0, 14.0)) {
+      val rad = Math.toRadians(angleDeg)
+      val cosA = kotlin.math.cos(rad)
+      val sinA = kotlin.math.sin(rad)
+      val px = IntArray(w * h)
+
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val dx = x - cx
+          val dy = y - cy
+          val lx = dx * cosA + dy * sinA
+          val ly = -dx * sinA + dy * cosA
+          val inPaper = kotlin.math.abs(lx) <= halfW && kotlin.math.abs(ly) <= halfH
+          val (r, g, b) =
+            if (inPaper) {
+              val inTextMargin =
+                kotlin.math.abs(lx) <= halfW * 0.78 && kotlin.math.abs(ly) <= halfH * 0.80
+              val isTextLine = inTextMargin && (kotlin.math.abs(ly.toInt()) % 8 == 0)
+              if (isTextLine) Triple(38, 42, 46) else Triple(226, 228, 228)
+            } else {
+              val v = crackleGray(x, y)
+              Triple(v, v, v + 2)
+            }
+          px[y * w + x] = argb(r, g, b)
+        }
+      }
+
+      // Compute expected rotated corners in normalized [0..1] coords
+      val expectedLocal =
+        listOf(
+          -halfW to -halfH,
+          halfW to -halfH,
+          halfW to halfH,
+          -halfW to halfH,
+        )
+      val expectedNorm =
+        expectedLocal.map { (lx, ly) ->
+          val wx = cx + lx * cosA - ly * sinA
+          val wy = cy + lx * sinA + ly * cosA
+          NormPoint((wx / w).toFloat(), (wy / h).toFloat())
+        }
+
+      val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+      assertTrue("Expected white A4 detection on light crackled table (angle=${angleDeg}°)", res != null)
+      val c = res!!.corners
+      for (i in 0 until 4) {
+        val dist = kotlin.math.hypot(c[i].x - expectedNorm[i].x, c[i].y - expectedNorm[i].y)
+        assertTrue(
+          "angle=${angleDeg}° corner $i got (${"%.3f".format(c[i].x)},${"%.3f".format(c[i].y)}) vs expected (${"%.3f".format(expectedNorm[i].x)},${"%.3f".format(expectedNorm[i].y)}), dist=${"%.3f".format(dist)}",
+          dist <= 0.06f,
+        )
+      }
+      for (i in 0 until 4) {
+        val prev = c[(i + 3) % 4]
+        val cur = c[i]
+        val next = c[(i + 1) % 4]
+        val v1x = (prev.x - cur.x) * w.toDouble()
+        val v1y = (prev.y - cur.y) * h.toDouble()
+        val v2x = (next.x - cur.x) * w.toDouble()
+        val v2y = (next.y - cur.y) * h.toDouble()
+        val cosAng =
+          ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+            .coerceIn(-1.0, 1.0)
+        val deg = Math.toDegrees(kotlin.math.acos(cosAng))
+        assertTrue("angle=${angleDeg}° corner $i angle=${"%.1f".format(deg)}° must be in 82°..98°", deg in 82.0..98.0)
+      }
+    }
+  }
+
+  @Test
+  fun alreadyCroppedUniformWhiteDocumentStillReturnsNull() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    val w = 160
+    val h = 220
+    val px = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val isText = x in 24..(w - 24) && y in 30..(h - 30) && y % 9 == 0
+        px[y * w + x] = if (isText) argb(42, 44, 48) else argb(214, 216, 215)
+      }
+    }
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Already-cropped smooth white document must return null, got $res", res == null)
+  }
+
+  @Test
+  fun batchConsensusPreservesShiftedFullSizePageAndVerifyRejectsSlicingOrTexturedDesk() {
+    // 1. computeBatchConsensusCorners preserves clean full-size shifted page (areaRatio=0.48, conf=0.90)
+    val baseQuad =
+      listOf(
+        NormPoint(0.10f, 0.20f),
+        NormPoint(0.90f, 0.20f),
+        NormPoint(0.90f, 0.80f),
+        NormPoint(0.10f, 0.80f),
+      )
+    val shiftedFullQuad =
+      listOf(
+        NormPoint(0.21f, 0.20f),
+        NormPoint(0.96f, 0.20f),
+        NormPoint(0.96f, 0.80f),
+        NormPoint(0.21f, 0.80f),
+      )
+    val candidates =
+      listOf(
+        BatchCornerCandidate(baseQuad, areaRatio = 0.48f, confidence = 0.92f, autoDetected = true),
+        BatchCornerCandidate(baseQuad, areaRatio = 0.48f, confidence = 0.91f, autoDetected = true),
+        BatchCornerCandidate(baseQuad, areaRatio = 0.48f, confidence = 0.93f, autoDetected = true),
+        BatchCornerCandidate(shiftedFullQuad, areaRatio = 0.48f, confidence = 0.90f, autoDetected = true),
+      )
+    val proposals = LichAmDocScannerEngine.computeBatchConsensusCorners(candidates)
+    assertTrue("Shifted full-size high-confidence page must NOT be overwritten by consensus", proposals[3] == null)
+
+    // 2. verifyQuadHasWhitePaperFromPixels checks:
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    fun crackleGray(x: Int, y: Int): Int {
+      val h1 = ((x * 73856093) xor (y * 19349663)) and 0xFF
+      val vein = (((x + y * 2) % 7 == 0) && (h1 and 3) != 0) || (((x * 3 - y) % 11 == 0) && h1 > 120)
+      return when {
+        vein -> 150 + (h1 % 10)
+        h1 > 195 -> 208 + (h1 % 12)
+        h1 < 50 -> 156 + (h1 % 10)
+        else -> 182 + (h1 % 14)
+      }
+    }
+
+    val w = 180
+    val h = 240
+    // White sheet sits at x=0.35..0.92, y=0.18..0.82 over light crackled gray table
+    val texturedPx = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val inPaper = x in (w * 0.35).toInt()..(w * 0.92).toInt() && y in (h * 0.18).toInt()..(h * 0.82).toInt()
+        texturedPx[y * w + x] =
+          if (inPaper) argb(226, 228, 228)
+          else {
+            val v = crackleGray(x, y)
+            argb(v, v, v + 2)
+          }
+      }
+    }
+    // Proposed quad spanning x=0.10..0.90 includes ~25% light crackled table wedge on the left -> MUST return false
+    val wedgeQuad =
+      listOf(
+        NormPoint(0.10f, 0.18f),
+        NormPoint(0.90f, 0.18f),
+        NormPoint(0.90f, 0.82f),
+        NormPoint(0.10f, 0.82f),
+      )
+    assertFalse(
+      "Quad including 25% light crackled table wedge must be rejected",
+      LichAmDocScannerEngine.verifyQuadHasWhitePaperFromPixels(texturedPx, w, h, wedgeQuad),
+    )
+
+    // Sheet on blue desk spanning x=0.08..0.92, y=0.18..0.82
+    val deskPx = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val inPaper = x in (w * 0.08).toInt()..(w * 0.92).toInt() && y in (h * 0.18).toInt()..(h * 0.82).toInt()
+        deskPx[y * w + x] = if (inPaper) argb(226, 228, 228) else argb(18, 72, 138)
+      }
+    }
+    // Proposed quad slicing right across continuous white paper at x=0.72 -> MUST return false
+    val slicingQuad =
+      listOf(
+        NormPoint(0.10f, 0.20f),
+        NormPoint(0.72f, 0.20f),
+        NormPoint(0.72f, 0.80f),
+        NormPoint(0.10f, 0.80f),
+      )
+    assertFalse(
+      "Quad slicing through continuous white paper must be rejected",
+      LichAmDocScannerEngine.verifyQuadHasWhitePaperFromPixels(deskPx, w, h, slicingQuad),
+    )
+
+    // Properly aligned white sheet on desk -> MUST return true
+    val alignedQuad =
+      listOf(
+        NormPoint(0.08f, 0.18f),
+        NormPoint(0.92f, 0.18f),
+        NormPoint(0.92f, 0.82f),
+        NormPoint(0.08f, 0.82f),
+      )
+    assertTrue(
+      "Properly aligned white sheet on desk must pass verification",
+      LichAmDocScannerEngine.verifyQuadHasWhitePaperFromPixels(deskPx, w, h, alignedQuad),
+    )
+  }
+
+  @Test
+  fun blackAndWhiteDirectLinearRampOpensDigitInteriorsWithoutBleachingThinCrossbars() {
+    val mode = com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE
+    val digitGap = LichAmDocScannerEngine.enhanceLabLightness(138f, mode)
+    assertTrue("Expected direct linear ramp at 138f >= 58f, got $digitGap", digitGap >= 58f)
+    val midEdge = LichAmDocScannerEngine.enhanceLabLightness(165f, mode)
+    assertTrue("Expected direct linear ramp at 165f in 115..135f, got $midEdge", midEdge in 115f..135f)
+    assertEquals(10f, LichAmDocScannerEngine.enhanceLabLightness(115f, mode), 0.01f)
+    assertTrue(LichAmDocScannerEngine.enhanceLabLightness(205f, mode) <= 215f)
+    assertEquals(255f, LichAmDocScannerEngine.enhanceLabLightness(224f, mode), 0.01f)
+  }
 }
