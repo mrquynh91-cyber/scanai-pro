@@ -1288,4 +1288,25 @@ class LichAmDocScannerGuardsTest {
       )
     }
   }
+
+  @Test
+  fun blackAndWhiteWideAntiAliasedRampPreservesTinyTextEdgeWithoutBlobbing() {
+    val mode = com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE
+
+    // Anti-aliased edge pixel of tiny 6-7pt table text (lNorm = 165 -> lGamma ≈ 132)
+    // Previously collapsed to jet-black 10f (causing digits 0/8/6/9 to plug into blobs).
+    val tinyTextEdge = LichAmDocScannerEngine.enhanceLabLightness(165f, mode)
+    assertTrue(
+      "Anti-aliased tiny text edge (lNorm=165) should stay mid-gray (75..155), got $tinyTextEdge",
+      tinyTextEdge in 75f..155f,
+    )
+
+    // Ink core stays crisp jet-black 10
+    val inkCore = LichAmDocScannerEngine.enhanceLabLightness(115f, mode)
+    assertEquals(10f, inkCore, 0.01f)
+
+    // White paper snaps cleanly to pure white 255
+    val paperWhite = LichAmDocScannerEngine.enhanceLabLightness(224f, mode)
+    assertEquals(255f, paperWhite, 0.01f)
+  }
 }

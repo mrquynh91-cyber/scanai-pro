@@ -2856,15 +2856,19 @@ object LichAmDocScannerEngine {
         }
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
-        // Crisp photocopy-grade B&W curve: cleanly wipes cyan/green security watermarks &
-        // lamination glare (lGamma >= 202 -> 255) while snapping real ink (<= 132 -> 10) jet-black!
+        // CamScanner-grade HD anti-aliased B&W curve:
+        // - Cleanly wipes paper grain, cyan/green security watermarks & glare (lGamma >= 204 -> 255)
+        // - Snaps true printed ink cores (lGamma <= 82, lNorm <= 119) to crisp jet-black (10)
+        // - Preserves a wide 122-unit anti-aliased ramp (82..204) so 6-7pt dense table digits
+        //   (e.g. bank account numbers) keep open interior counters instead of plugging into black blobs!
         when {
-          lGamma >= 202f -> 255f
-          lGamma <= 132f -> 10f
+          lGamma >= 204f -> 255f
+          lGamma <= 82f -> 10f
           else -> {
-            val t = (lGamma - 132f) / 70f
+            val t = (lGamma - 82f) / 122f
             val smooth = t * t * (3f - 2f * t)
-            10f + smooth * 245f
+            val blend = 0.65f * t + 0.35f * smooth
+            10f + blend * 245f
           }
         }
       }
@@ -3388,8 +3392,39 @@ object LichAmDocScannerEngine {
             }
           }
           val bwGain = computeAdaptiveBwGain(medBin.toFloat())
+          // Pre-tone 3x3 Unsharp Mask on linear normalized luminance BEFORE B&W contrast curve:
+          // separates 1px white interior gaps inside tiny 6-7pt digits (0, 8, 6, 9, e, a) before clipping!
+          val preSharpBuf =
+            if (opts.sharpenText) {
+              val out = lNormBuf.copyOf()
+              for (y in 1 until outH - 1) {
+                val row = y * outW
+                for (x in 1 until outW - 1) {
+                  val idx = row + x
+                  val c = lNormBuf[idx]
+                  if (c >= 228f) continue
+                  val avg =
+                    (lNormBuf[idx - outW - 1] +
+                      lNormBuf[idx - outW] +
+                      lNormBuf[idx - outW + 1] +
+                      lNormBuf[idx - 1] +
+                      c +
+                      lNormBuf[idx + 1] +
+                      lNormBuf[idx + outW - 1] +
+                      lNormBuf[idx + outW] +
+                      lNormBuf[idx + outW + 1]) / 9f
+                  val delta = (c - avg) * 0.85f
+                  if (abs(delta) > 2.0f) {
+                    out[idx] = clampF(c + delta, 0f, 255f)
+                  }
+                }
+              }
+              out
+            } else {
+              lNormBuf
+            }
           for (idx in 0 until totalPx) {
-            var lifted = clampF(lNormBuf[idx] * bwGain, 0f, 255f)
+            var lifted = clampF(preSharpBuf[idx] * bwGain, 0f, 255f)
             // Preserve red titles, official seals & red signatures (aLab > 16) crisply in B&W mode!
             val aVal = labA[idx]
             if (aVal > 16f) {
@@ -3404,11 +3439,11 @@ object LichAmDocScannerEngine {
         }
       }
 
-      // Light 3x3 Unsharp Mask directly on L channel for razor-sharp small text & table lines (OPPO grade)
+      // Light 3x3 Unsharp Mask directly on L channel for razor-sharp small text & table lines
       val finalL =
         if (opts.sharpenText) {
           val sharpened = labL.copyOf()
-          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.70f else 0.55f
+          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.30f else 0.60f
           for (y in 1 until outH - 1) {
             val row = y * outW
             for (x in 1 until outW - 1) {

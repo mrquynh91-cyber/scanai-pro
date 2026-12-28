@@ -294,10 +294,9 @@ object DocumentExporter {
     pages.forEachIndexed { index, page ->
       val bmp = BitmapFactory.decodeFile(page.processedPath) ?: return@forEachIndexed
       val isLandscape = bmp.width > bmp.height
-      // 225 DPI HD A4 (1860 x 2630) — 2.25x more pixels than 150 DPI so 8-9pt invoice/warranty
-      // text & Vietnamese diacritics stay razor-sharp when zoomed or printed!
-      val pageW = if (isLandscape) 2630 else 1860
-      val pageH = if (isLandscape) 1860 else 2630
+      // 240 DPI HD A4 (1980 x 2800) — preserves razor-sharp 6-7pt dense landscape table digits!
+      val pageW = if (isLandscape) 2800 else 1980
+      val pageH = if (isLandscape) 1980 else 2800
 
       val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create()
       val pdfPage = pdf.startPage(pageInfo)

@@ -161,7 +161,7 @@ object ImageProcessor {
 
       // Pass 2: Full-resolution render (1 Bitmap in memory at a time)
       originalPaths.mapIndexed { idx, path ->
-        val bitmap = decodeSafeBitmap(path, maxDim = 3200)
+        val bitmap = decodeSafeBitmap(path, maxDim = 3600)
         try {
           val cand = candidates[idx]
           val proposal = consensusProposals[idx]
@@ -181,7 +181,7 @@ object ImageProcessor {
                   sharpenText = sharpenTextEnabled,
                   straightenLines = dewarpEnabled,
                   strongDewarp = strongDewarpEnabled,
-                  maxOutDim = 2600,
+                  maxOutDim = 2800,
                 ),
             )
           val outPath = saveBitmapToCache(context, rendered.bitmap)
@@ -226,7 +226,7 @@ object ImageProcessor {
     manualTiltTop: Float = 0f,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
-      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 3200)
+      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 3600)
       try {
         val rendered =
           LichAmDocScannerEngine.renderWarpedDocument(
@@ -243,7 +243,7 @@ object ImageProcessor {
                 manualDeg = manualDeg,
                 manualArch = manualArch,
                 manualTiltTop = manualTiltTop,
-                maxOutDim = 2600,
+                maxOutDim = 2800,
               ),
           )
         var finalBmp = rendered.bitmap
