@@ -44,6 +44,7 @@ data class ScanRenderOptions(
   val manualDeg: Float = 0f,
   val manualArch: Float = 0f,
   val manualTiltTop: Float = 0f,
+  val rotationDegrees: Int = 0,
   val maxOutDim: Int = 1800,
 )
 
@@ -3485,11 +3486,23 @@ object LichAmDocScannerEngine {
     var outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     outBmp.setPixels(dPixels, 0, outW, 0, 0, outW, outH)
 
-    // Pass 5: Safe Deskew (skipped after PerspectiveTransform; <= 3° median text-line otherwise)
-    //         & Thresholded Curvature Dewarping (conservative default + opt-in Strong Dewarp)
+    // Apply exact 90/180/270° rotation BEFORE Pass 5 (deskew + curvature dewarp) so horizontal
+    // text-line tracing and arch dewarping ALWAYS run on the upright page instead of sideways columns!
+    val normRot = ((opts.rotationDegrees % 360) + 360) % 360
+    if (normRot != 0) {
+      val rotMat = android.graphics.Matrix().apply { postRotate(normRot.toFloat()) }
+      val rotated = Bitmap.createBitmap(outBmp, 0, 0, outBmp.width, outBmp.height, rotMat, false)
+      if (rotated !== outBmp) outBmp.recycle()
+      outBmp = rotated
+    }
+
+    // Pass 5: Safe Deskew & Thresholded Curvature Dewarping (conservative default + opt-in Strong Dewarp)
+    // When the user explicitly rotated a sideways landscape page 90°/270° upright, allow gentle
+    // median text-line deskew (<= 3.0°) to level residual corner-detection slant on landscape tables.
     var appliedDeskew = 0f
     var appliedDewarpPx = 0
-    val perspectiveApplied = isPerspectiveCropApplied(corners)
+    val perspectiveApplied =
+      if (normRot == 90 || normRot == 270) false else isPerspectiveCropApplied(corners)
     val hasManualAdj =
       abs(opts.manualDeg) >= 0.05f || abs(opts.manualArch) >= 0.5f || abs(opts.manualTiltTop) >= 0.5f
     val runAuto = opts.straightenLines && opts.filterMode != ScanFilterMode.ORIGINAL

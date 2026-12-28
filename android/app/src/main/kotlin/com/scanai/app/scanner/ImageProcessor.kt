@@ -243,18 +243,12 @@ object ImageProcessor {
                 manualDeg = manualDeg,
                 manualArch = manualArch,
                 manualTiltTop = manualTiltTop,
+                rotationDegrees = rotationDegrees,
                 maxOutDim = 2800,
               ),
           )
-        var finalBmp = rendered.bitmap
-        if (rotationDegrees % 360 != 0) {
-          val mat = Matrix().apply { postRotate((rotationDegrees % 360).toFloat()) }
-          val rotated = Bitmap.createBitmap(finalBmp, 0, 0, finalBmp.width, finalBmp.height, mat, true)
-          if (rotated !== finalBmp) finalBmp.recycle()
-          finalBmp = rotated
-        }
-        val outPath = saveBitmapToCache(context, finalBmp)
-        finalBmp.recycle()
+        val outPath = saveBitmapToCache(context, rendered.bitmap)
+        rendered.bitmap.recycle()
 
         ProcessedPageResult(
           processedPath = outPath,
