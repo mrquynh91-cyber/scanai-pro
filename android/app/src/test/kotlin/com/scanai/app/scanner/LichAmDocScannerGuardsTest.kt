@@ -1309,4 +1309,55 @@ class LichAmDocScannerGuardsTest {
     val paperWhite = LichAmDocScannerEngine.enhanceLabLightness(224f, mode)
     assertEquals(255f, paperWhite, 0.01f)
   }
+
+  @Test
+  fun repairDogEaredCornerRestoresFoldedTopRightOnStapledA4() {
+    val imgW = 900
+    val imgH = 2000
+    val dogEared =
+      listOf(
+        NormPoint(0.15f, 0.26f), // TL
+        NormPoint(0.80f, 0.33f), // TR folded down/inward
+        NormPoint(0.87f, 0.65f), // BR
+        NormPoint(0.17f, 0.68f), // BL clean right-angle corner
+      )
+
+    val repaired = LichAmDocScannerEngine.repairDogEaredCorner(dogEared, imgW, imgH)
+    assertTrue("Expected folded TR.y to be restored upward (<= 0.26), got ${repaired[1].y}", repaired[1].y <= 0.26f)
+    assertEquals(dogEared[0].x, repaired[0].x, 0.001f)
+    assertEquals(dogEared[2].x, repaired[2].x, 0.001f)
+    assertEquals(dogEared[3].x, repaired[3].x, 0.001f)
+
+    // Max vertex angle error must drop cleanly below 6°
+    for (i in 0 until 4) {
+      val prev = repaired[(i + 3) % 4]
+      val cur = repaired[i]
+      val next = repaired[(i + 1) % 4]
+      val v1x = (prev.x - cur.x) * imgW.toDouble()
+      val v1y = (prev.y - cur.y) * imgH.toDouble()
+      val v2x = (next.x - cur.x) * imgW.toDouble()
+      val v2y = (next.y - cur.y) * imgH.toDouble()
+      val cosAng =
+        ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+          .coerceIn(-1.0, 1.0)
+      val errDeg = kotlin.math.abs(Math.toDegrees(kotlin.math.acos(cosAng)) - 90.0)
+      assertTrue("Corner $i error=${"%.1f".format(errDeg)}° must be < 6°", errDeg < 6.0)
+    }
+  }
+
+  @Test
+  fun estimateTruePerspectiveAspectRatioDoesNotSquishDogEaredA4IntoSquare() {
+    val imgW = 900
+    val imgH = 2000
+    // 1-corner asymmetric dog-eared A4 (opposite corner BL is clean right angle)
+    val asymmetric =
+      listOf(
+        doubleArrayOf(0.15 * imgW, 0.26 * imgH), // TL
+        doubleArrayOf(0.80 * imgW, 0.33 * imgH), // TR folded
+        doubleArrayOf(0.87 * imgW, 0.65 * imgH), // BR
+        doubleArrayOf(0.17 * imgW, 0.68 * imgH), // BL
+      )
+    val ratio = LichAmDocScannerEngine.estimateTruePerspectiveAspectRatio(asymmetric, imgW, imgH)
+    assertTrue("Dog-eared portrait A4 must NOT blow up into a square (>= 0.95), got $ratio", ratio < 0.95)
+  }
 }

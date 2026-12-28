@@ -8,6 +8,7 @@ import android.graphics.Paint
 import com.scanai.app.data.model.ScanFilterMode
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cbrt
 import kotlin.math.cos
@@ -760,11 +761,113 @@ object LichAmDocScannerEngine {
                 rgbCornerPins <= curCornerPins
           }
         if (rgbBeatsCurrent) {
-          return rgbCard
+          return finalizeDetectedResult(rgbCard, w, h)
         }
       }
     }
-    return bestResult
+    return bestResult?.let { finalizeDetectedResult(it, w, h) }
+  }
+
+  private fun finalizeDetectedResult(
+    res: PaperDetectionResult,
+    w: Int,
+    h: Int,
+  ): PaperDetectionResult {
+    val repaired = repairDogEaredCorner(res.corners, w, h)
+    if (repaired === res.corners) return res
+    val repPx = repaired.map { doubleArrayOf((it.x * w).toDouble(), (it.y * h).toDouble()) }
+    val newAreaRatio = clampF((quadArea(repPx) / max(1.0, w.toDouble() * h.toDouble())).toFloat(), 0f, 0.99f)
+    return PaperDetectionResult(corners = repaired, confidence = res.confidence, areaRatio = newAreaRatio)
+  }
+
+  /**
+   * Repairs a single folded / dog-eared corner (e.g. stapled top-right sheet corner tilted away
+   * or a thumb/shadow denting one corner inward) using parallelogram completion from the 3 clean
+   * corners. Strictly requires the opposite corner to be a true right angle (<= 7.5° error) so
+   * genuine 3D tilted trapezoids are NEVER distorted.
+   */
+  internal fun repairDogEaredCorner(
+    corners: List<NormPoint>,
+    imgW: Int,
+    imgH: Int,
+  ): List<NormPoint> {
+    if (corners.size != 4 || imgW <= 0 || imgH <= 0) return corners
+    val w = imgW.toDouble()
+    val h = imgH.toDouble()
+
+    fun vertexAnglesDeg(pts: List<NormPoint>): DoubleArray =
+      DoubleArray(4) { i ->
+        val prev = pts[(i + 3) % 4]
+        val cur = pts[i]
+        val next = pts[(i + 1) % 4]
+        val v1x = (prev.x - cur.x) * w
+        val v1y = (prev.y - cur.y) * h
+        val v2x = (next.x - cur.x) * w
+        val v2y = (next.y - cur.y) * h
+        val len = max(1e-6, hypot(v1x, v1y) * hypot(v2x, v2y))
+        Math.toDegrees(acos(((v1x * v2x + v1y * v2y) / len).coerceIn(-1.0, 1.0)))
+      }
+
+    fun areaPx(pts: List<NormPoint>): Double =
+      quadArea(pts.map { doubleArrayOf(it.x * w, it.y * h) })
+
+    val origAngles = vertexAnglesDeg(corners)
+    val origMaxErr = origAngles.maxOf { abs(it - 90.0) }
+    if (origMaxErr <= 7.5) return corners
+
+    val origArea = areaPx(corners)
+    if (origArea <= 1.0) return corners
+
+    val cx = corners.sumOf { it.x.toDouble() } * 0.25 * w
+    val cy = corners.sumOf { it.y.toDouble() } * 0.25 * h
+    val diagPx =
+      max(
+        hypot((corners[2].x - corners[0].x) * w, (corners[2].y - corners[0].y) * h),
+        hypot((corners[3].x - corners[1].x) * w, (corners[3].y - corners[1].y) * h),
+      )
+
+    var bestCandidate: List<NormPoint>? = null
+    var bestImprovement = 0.0
+
+    for (i in 0 until 4) {
+      val oppIdx = (i + 2) % 4
+      // Opposite corner must be a clean right angle — rules out real 3D perspective trapezoids!
+      if (abs(origAngles[oppIdx] - 90.0) > 7.5) continue
+
+      val prev = corners[(i + 3) % 4]
+      val cur = corners[i]
+      val next = corners[(i + 1) % 4]
+      val opp = corners[oppIdx]
+
+      val expX = prev.x + next.x - opp.x
+      val expY = prev.y + next.y - opp.y
+      if (expX !in 0.005f..0.995f || expY !in 0.005f..0.995f) continue
+
+      val shiftPx = hypot((expX - cur.x) * w, (expY - cur.y) * h)
+      if (shiftPx < diagPx * 0.035) continue
+
+      // Must push the dented/folded corner OUTWARD away from the quad centroid
+      val oldDist = hypot(cur.x * w - cx, cur.y * h - cy)
+      val newDist = hypot(expX * w - cx, expY * h - cy)
+      if (newDist <= oldDist) continue
+
+      val candidate = corners.toMutableList()
+      candidate[i] = NormPoint(expX, expY)
+
+      val newArea = areaPx(candidate)
+      val areaRatio = newArea / origArea
+      if (areaRatio !in 1.03..1.35) continue
+
+      val newMaxErr = vertexAnglesDeg(candidate).maxOf { abs(it - 90.0) }
+      if (newMaxErr > 6.0 || newMaxErr >= origMaxErr - 4.0) continue
+
+      val improvement = origMaxErr - newMaxErr
+      if (improvement > bestImprovement) {
+        bestImprovement = improvement
+        bestCandidate = candidate
+      }
+    }
+    return bestCandidate ?: corners
   }
 
   private fun isWarmSkinRgb(r: Int, g: Int, b: Int): Boolean =
@@ -3141,8 +3244,30 @@ object LichAmDocScannerEngine {
     // If perspective foreshortening is negligible (camera nearly perpendicular overhead), 2D ratio is exact
     val wAsym = abs(topW - botW) / max(1.0, max(topW, botW))
     val hAsym = abs(leftH - rightH) / max(1.0, max(leftH, rightH))
-    if (max(wAsym, hAsym) < 0.04) {
+    val maxAsym = max(wAsym, hAsym)
+    if (maxAsym < 0.04) {
       return fallback2D
+    }
+
+    // Reject single-corner asymmetric skew (e.g. dog-eared corner / dent) where one corner is > 10°
+    // off 90° while its opposite corner is clean (<= 6.5° off 90°) — impossible for a planar
+    // rectangle under true 3D perspective, and would cause Zhang's formula to blow up into a square!
+    val cornerAngles =
+      DoubleArray(4) { i ->
+        val prev = srcPts[(i + 3) % 4]
+        val cur = srcPts[i]
+        val next = srcPts[(i + 1) % 4]
+        val v1x = prev[0] - cur[0]
+        val v1y = prev[1] - cur[1]
+        val v2x = next[0] - cur[0]
+        val v2y = next[1] - cur[1]
+        val len = max(1e-6, hypot(v1x, v1y) * hypot(v2x, v2y))
+        Math.toDegrees(acos(((v1x * v2x + v1y * v2y) / len).coerceIn(-1.0, 1.0)))
+      }
+    for (i in 0 until 4) {
+      if (abs(cornerAngles[i] - 90.0) > 10.0 && abs(cornerAngles[(i + 2) % 4] - 90.0) <= 6.5) {
+        return fallback2D
+      }
     }
 
     val u0 = imgW * 0.5
@@ -3194,7 +3319,9 @@ object LichAmDocScannerEngine {
 
     val zhangRatio = sqrt(numSq / denSq)
     if (!zhangRatio.isFinite()) return fallback2D
-    return clampD(zhangRatio, 0.38, 2.65)
+    val maxFactor = (1.0 + 2.2 * maxAsym).coerceAtMost(1.55)
+    val bounded = zhangRatio.coerceIn(fallback2D / maxFactor, fallback2D * maxFactor)
+    return clampD(bounded, 0.38, 2.65)
   }
 
   /**
