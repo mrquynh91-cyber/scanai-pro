@@ -1360,4 +1360,177 @@ class LichAmDocScannerGuardsTest {
     val ratio = LichAmDocScannerEngine.estimateTruePerspectiveAspectRatio(asymmetric, imgW, imgH)
     assertTrue("Dog-eared portrait A4 must NOT blow up into a square (>= 0.95), got $ratio", ratio < 0.95)
   }
+
+  @Test
+  fun straightWhiteA4OnBlueDeskWithBrightRightSilverRim_locksSquareWithoutSnappingTopRightOutward() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for ((w, h) in listOf(108 to 240, 146 to 320)) {
+      val px = IntArray(w * h)
+      val xPaperL = (w * 0.13).toInt()
+      val xPaperR = (w * 0.78).toInt()
+      val yPaperT = (h * 0.27).toInt()
+      val yPaperB = (h * 0.70).toInt()
+      val xRimL = (w * 0.86).toInt()
+      val xRimR = (w * 0.95).toInt()
+      val glareX = w * 0.08
+      val glareY = h * 0.42
+      val glareR = kotlin.math.max(2.5, w * 0.028)
+
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val inPaper = x in xPaperL..xPaperR && y in yPaperT..yPaperB
+          val inRim = x in xRimL..xRimR && y in (h * 0.10).toInt()..(h * 0.56).toInt()
+          val inGlare = kotlin.math.hypot(x - glareX, y - glareY) <= glareR
+          val (r, g, b) =
+            when {
+              inPaper -> {
+                val isText =
+                  (y in (yPaperT + (h * 0.04).toInt())..(yPaperB - (h * 0.06).toInt())) &&
+                    (y % kotlin.math.max(5, h / 40) == 0) &&
+                    x in (xPaperL + (w * 0.05).toInt())..(xPaperR - (w * 0.05).toInt())
+                if (isText) Triple(38, 42, 46) else Triple(208, 212, 216)
+              }
+              inRim -> Triple(214, 218, 218) // bright neutral silver desk rim across blue gap
+              inGlare -> Triple(250, 252, 254)
+              else -> Triple(12, 74, 142) // saturated blue desk
+            }
+          px[y * w + x] = argb(r, g, b)
+        }
+      }
+
+      val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+      assertTrue("Expected white A4 detection on ${w}x$h frame", res != null)
+      val c = res!!.corners
+      assertTrue("${w}x$h TR.x=${c[1].x} must stay on paper (0.72..0.82), not silver desk rim!", c[1].x in 0.72f..0.82f)
+      assertTrue("${w}x$h BR.x=${c[2].x} must stay on paper (0.72..0.82)", c[2].x in 0.72f..0.82f)
+      for (i in 0 until 4) {
+        val prev = c[(i + 3) % 4]
+        val cur = c[i]
+        val next = c[(i + 1) % 4]
+        val v1x = (prev.x - cur.x) * w.toDouble()
+        val v1y = (prev.y - cur.y) * h.toDouble()
+        val v2x = (next.x - cur.x) * w.toDouble()
+        val v2y = (next.y - cur.y) * h.toDouble()
+        val cosAng =
+          ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+            .coerceIn(-1.0, 1.0)
+        val angleDeg = Math.toDegrees(kotlin.math.acos(cosAng))
+        assertTrue(
+          "${w}x$h corner $i angle=${"%.1f".format(angleDeg)}° must be in 84°..96°",
+          angleDeg in 84.0..96.0,
+        )
+      }
+    }
+  }
+
+  @Test
+  fun straightWhiteA4StackOnBlueDeskWithSlightlyShadedBottomMargin_doesNotClipBottomEdge() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+    for ((w, h) in listOf(108 to 240, 146 to 320)) {
+      val px = IntArray(w * h)
+      val xPaperL = (w * 0.08).toInt()
+      val xPaperR = (w * 0.93).toInt()
+      val yPaperT = (h * 0.18).toInt()
+      val yPaperB = (h * 0.72).toInt()
+      val yShadeStart = (h * 0.65).toInt()
+      val yStackEdge = (h * 0.708).toInt()
+
+      for (y in 0 until h) {
+        for (x in 0 until w) {
+          val inPaper = x in xPaperL..xPaperR && y in yPaperT..yPaperB
+          val glare1 = kotlin.math.hypot(x - w * 0.04, y - h * 0.39) <= kotlin.math.max(2.0, w * 0.025)
+          val glare2 = kotlin.math.hypot(x - w * 0.50, y - h * 0.12) <= kotlin.math.max(2.0, w * 0.025)
+          val (r, g, b) =
+            when {
+              inPaper && y >= yStackEdge -> Triple(158, 164, 172) // stack edge shadow band
+              inPaper && y >= yShadeStart -> Triple(175, 180, 186) // slightly shaded clean bottom margin
+              inPaper -> {
+                val isText =
+                  (y in (yPaperT + (h * 0.05).toInt())..(yShadeStart - (h * 0.03).toInt())) &&
+                    (y % kotlin.math.max(6, h / 38) == 0) &&
+                    x in (xPaperL + (w * 0.08).toInt())..(xPaperR - (w * 0.08).toInt())
+                if (isText) Triple(40, 44, 48) else Triple(204, 208, 212)
+              }
+              glare1 || glare2 -> Triple(252, 252, 254)
+              else -> Triple(8, 56, 108) // dark blue desk
+            }
+          px[y * w + x] = argb(r, g, b)
+        }
+      }
+
+      val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+      assertTrue("Expected stacked A4 detection on ${w}x$h frame", res != null)
+      val c = res!!.corners
+      assertTrue(
+        "${w}x$h BL.y=${c[3].y} must keep full bottom margin (0.695..0.745), not clip at ~0.65!",
+        c[3].y in 0.695f..0.745f,
+      )
+      assertTrue(
+        "${w}x$h BR.y=${c[2].y} must keep full bottom margin (0.695..0.745)",
+        c[2].y in 0.695f..0.745f,
+      )
+      for (i in 0 until 4) {
+        val prev = c[(i + 3) % 4]
+        val cur = c[i]
+        val next = c[(i + 1) % 4]
+        val v1x = (prev.x - cur.x) * w.toDouble()
+        val v1y = (prev.y - cur.y) * h.toDouble()
+        val v2x = (next.x - cur.x) * w.toDouble()
+        val v2y = (next.y - cur.y) * h.toDouble()
+        val cosAng =
+          ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+            .coerceIn(-1.0, 1.0)
+        val angleDeg = Math.toDegrees(kotlin.math.acos(cosAng))
+        assertTrue(
+          "${w}x$h corner $i angle=${"%.1f".format(angleDeg)}° must be in 84°..96°",
+          angleDeg in 84.0..96.0,
+        )
+      }
+    }
+  }
+
+  @Test
+  fun repairOutwardRogueCornerPullsDeskRimSnapBackWithoutDistortingTrue3dTrapezoid() {
+    val w = 146
+    val h = 320
+    val score = IntArray(w * h) { 10 }
+    val paperMask = ByteArray(w * h) { 0 }
+
+    // True white A4 sheet at x=0.13..0.76, y=0.27..0.70
+    for (y in (h * 0.27).toInt()..(h * 0.70).toInt()) {
+      for (x in (w * 0.13).toInt()..(w * 0.76).toInt()) {
+        score[y * w + x] = 220
+        paperMask[y * w + x] = 1
+      }
+    }
+
+    // Rogue TR corner snapped outward onto right desk rim at (0.92, 0.27)
+    val snapped =
+      listOf(
+        NormPoint(0.13f, 0.27f), // TL
+        NormPoint(0.92f, 0.27f), // TR snapped outward onto desk rim
+        NormPoint(0.76f, 0.70f), // BR
+        NormPoint(0.13f, 0.70f), // BL clean 90° corner
+      )
+    val repaired = LichAmDocScannerEngine.repairOutwardRogueCorner(snapped, score, paperMask, w, h)
+    assertTrue("Expected outward TR.x to be pulled back near 0.76 (0.72..0.80), got ${repaired[1].x}", repaired[1].x in 0.72f..0.80f)
+    assertEquals(snapped[0].x, repaired[0].x, 0.001f)
+    assertEquals(snapped[2].x, repaired[2].x, 0.001f)
+    assertEquals(snapped[3].x, repaired[3].x, 0.001f)
+
+    // Genuine 3D perspective trapezoid (no 90° opposite corner) filled with paper MUST stay untouched
+    val trap =
+      listOf(
+        NormPoint(0.24f, 0.22f),
+        NormPoint(0.76f, 0.22f),
+        NormPoint(0.90f, 0.74f),
+        NormPoint(0.10f, 0.74f),
+      )
+    val trapScore = IntArray(w * h) { 220 }
+    val trapMask = ByteArray(w * h) { 1 }
+    val untouched = LichAmDocScannerEngine.repairOutwardRogueCorner(trap, trapScore, trapMask, w, h)
+    assertEquals(trap, untouched)
+  }
 }

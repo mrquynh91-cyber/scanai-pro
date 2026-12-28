@@ -646,6 +646,8 @@ object LichAmDocScannerEngine {
     val neutralResult = detectPaperCornersFromScore(score, lumaArr, w, h, bgLuma, bgSat)
 
     var bestResult: PaperDetectionResult? = neutralResult
+    var bestScoreArr: IntArray = score
+    var bestIsNeutralWhiteDoc = neutralResult != null && centerColoredFrac < 0.22
     if (neutralResult == null || centerColoredFrac >= 0.25) {
       val colorScore = computeColorPaperScore(px, w, h, bgR, bgG, bgB)
       if (colorScore != null) {
@@ -668,6 +670,8 @@ object LichAmDocScannerEngine {
                     colorResult.confidence >= neutralResult.confidence - 0.05f)))
           if (preferColor) {
             bestResult = colorResult
+            bestScoreArr = colorScore
+            bestIsNeutralWhiteDoc = false
           }
         }
       }
@@ -761,23 +765,368 @@ object LichAmDocScannerEngine {
                 rgbCornerPins <= curCornerPins
           }
         if (rgbBeatsCurrent) {
-          return finalizeDetectedResult(rgbCard, w, h)
+          return finalizeDetectedResult(rgbCard, w, h, docScore = null, lumaArr = lumaArr, isNeutralWhiteDoc = false)
         }
       }
     }
-    return bestResult?.let { finalizeDetectedResult(it, w, h) }
+    return bestResult?.let {
+      finalizeDetectedResult(it, w, h, docScore = bestScoreArr, lumaArr = lumaArr, isNeutralWhiteDoc = bestIsNeutralWhiteDoc)
+    }
   }
 
   private fun finalizeDetectedResult(
     res: PaperDetectionResult,
     w: Int,
     h: Int,
+    docScore: IntArray? = null,
+    lumaArr: FloatArray? = null,
+    isNeutralWhiteDoc: Boolean = false,
   ): PaperDetectionResult {
-    val repaired = repairDogEaredCorner(res.corners, w, h)
-    if (repaired === res.corners) return res
-    val repPx = repaired.map { doubleArrayOf((it.x * w).toDouble(), (it.y * h).toDouble()) }
+    var cur = repairDogEaredCorner(res.corners, w, h)
+    if (docScore != null && docScore.size >= w * h) {
+      val brightSeed = ByteArray(w * h) { i -> if (docScore[i] >= 130) 1 else 0 }
+      val paperOrInkMask = fillInteriorHoles(morphBinary(brightSeed, w, h, 2, true), w, h)
+      cur = repairOutwardRogueCorner(cur, docScore, paperOrInkMask, w, h)
+      if (isNeutralWhiteDoc && lumaArr != null && lumaArr.size >= w * h) {
+        cur = expandEdgesSlicingWhitePaper(cur, docScore, paperOrInkMask, lumaArr, w, h)
+      }
+    }
+    if (cur === res.corners) return res
+    val repPx = cur.map { doubleArrayOf((it.x * w).toDouble(), (it.y * h).toDouble()) }
     val newAreaRatio = clampF((quadArea(repPx) / max(1.0, w.toDouble() * h.toDouble())).toFloat(), 0f, 0.99f)
-    return PaperDetectionResult(corners = repaired, confidence = res.confidence, areaRatio = newAreaRatio)
+    return PaperDetectionResult(corners = cur, confidence = res.confidence, areaRatio = newAreaRatio)
+  }
+
+  /**
+   * Computes dual-depth inward paper purity for each of the 4 edges [TL->TR, TR->BR, BR->BL, BL->TL].
+   * Sampling at TWO inward depths (~2.0% and ~4.2% of min(w, h), capped proportionally to opposite-edge
+   * distance) catches thin bright desk rims separated from the real document by a gap of desk pixels.
+   */
+  internal fun computeEdgeInnerPurities(
+    ordered: List<DoubleArray>,
+    score: IntArray,
+    paperOrInkMask: ByteArray,
+    w: Int,
+    h: Int,
+  ): DoubleArray {
+    val purities = DoubleArray(4) { 0.0 }
+    if (ordered.size != 4 || w <= 0 || h <= 0) return purities
+    val mx = ordered.sumOf { it[0] } * 0.25
+    val my = ordered.sumOf { it[1] } * 0.25
+    val minDim = min(w, h).toDouble()
+    val samples = 12
+    for (k in 0 until 4) {
+      val a = ordered[k]
+      val b = ordered[(k + 1) % 4]
+      val oppA = ordered[(k + 2) % 4]
+      val oppB = ordered[(k + 3) % 4]
+      val midX = (a[0] + b[0]) * 0.5
+      val midY = (a[1] + b[1]) * 0.5
+      val oppMidX = (oppA[0] + oppB[0]) * 0.5
+      val oppMidY = (oppA[1] + oppB[1]) * 0.5
+      val oppDist = max(1.0, hypot(oppMidX - midX, oppMidY - midY))
+      val dx = b[0] - a[0]
+      val dy = b[1] - a[1]
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * (midX - mx) + ny * (midY - my) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+      val d1 = min(max(2.5, minDim * 0.020), oppDist * 0.08)
+      val d2 = min(max(5.0, minDim * 0.042), oppDist * 0.16)
+      var ok = 0
+      for (si in 0 until samples) {
+        val t = 0.10 + 0.80 * si / (samples - 1)
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        val x1 = clampI((ex - nx * d1).roundToInt(), 0, w - 1)
+        val y1 = clampI((ey - ny * d1).roundToInt(), 0, h - 1)
+        val x2 = clampI((ex - nx * d2).roundToInt(), 0, w - 1)
+        val y2 = clampI((ey - ny * d2).roundToInt(), 0, h - 1)
+        val i1 = y1 * w + x1
+        val i2 = y2 * w + x2
+        val ok1 = paperOrInkMask[i1].toInt() == 1 || score[i1] >= 120
+        val ok2 = paperOrInkMask[i2].toInt() == 1 || score[i2] >= 120
+        if (ok1 && ok2) ok++
+      }
+      purities[k] = ok.toDouble() / samples
+    }
+    return purities
+  }
+
+  /**
+   * Repairs a single corner snapped OUTWARD onto a bright background edge / silver desk rim across
+   * a gap of non-paper desk pixels. Uses parallelogram completion from the 3 clean corners, strictly
+   * requiring: (a) opposite corner is a true right angle (<= 7.5° error), (b) moving inward strictly
+   * improves incident-edge paper purity by >= 0.12 (to >= 0.80), and (c) angle error drops sharply.
+   */
+  internal fun repairOutwardRogueCorner(
+    corners: List<NormPoint>,
+    score: IntArray,
+    paperOrInkMask: ByteArray,
+    imgW: Int,
+    imgH: Int,
+  ): List<NormPoint> {
+    if (corners.size != 4 || imgW <= 0 || imgH <= 0 || score.size < imgW * imgH || paperOrInkMask.size < imgW * imgH) {
+      return corners
+    }
+    val w = imgW.toDouble()
+    val h = imgH.toDouble()
+
+    fun vertexAnglesDeg(pts: List<NormPoint>): DoubleArray =
+      DoubleArray(4) { i ->
+        val prev = pts[(i + 3) % 4]
+        val cur = pts[i]
+        val next = pts[(i + 1) % 4]
+        val v1x = (prev.x - cur.x) * w
+        val v1y = (prev.y - cur.y) * h
+        val v2x = (next.x - cur.x) * w
+        val v2y = (next.y - cur.y) * h
+        val len = max(1e-6, hypot(v1x, v1y) * hypot(v2x, v2y))
+        Math.toDegrees(acos(((v1x * v2x + v1y * v2y) / len).coerceIn(-1.0, 1.0)))
+      }
+
+    fun toPx(pts: List<NormPoint>): List<DoubleArray> = pts.map { doubleArrayOf(it.x * w, it.y * h) }
+
+    val origAngles = vertexAnglesDeg(corners)
+    val origMaxErr = origAngles.maxOf { abs(it - 90.0) }
+    if (origMaxErr <= 7.5) return corners
+
+    val origPx = toPx(corners)
+    val origArea = quadArea(origPx)
+    if (origArea <= 1.0) return corners
+    val origPurities = computeEdgeInnerPurities(origPx, score, paperOrInkMask, imgW, imgH)
+
+    val cx = corners.sumOf { it.x.toDouble() } * 0.25 * w
+    val cy = corners.sumOf { it.y.toDouble() } * 0.25 * h
+    val diagPx =
+      max(
+        hypot((corners[2].x - corners[0].x) * w, (corners[2].y - corners[0].y) * h),
+        hypot((corners[3].x - corners[1].x) * w, (corners[3].y - corners[1].y) * h),
+      )
+
+    var bestCandidate: List<NormPoint>? = null
+    var bestImprovement = 0.0
+
+    for (i in 0 until 4) {
+      val oppIdx = (i + 2) % 4
+      if (abs(origAngles[oppIdx] - 90.0) > 7.5) continue
+
+      val prevEdge = (i + 3) % 4
+      val nextEdge = i
+      val oldMinIncidentPurity = min(origPurities[prevEdge], origPurities[nextEdge])
+      if (oldMinIncidentPurity >= 0.78) continue
+
+      val prev = corners[(i + 3) % 4]
+      val cur = corners[i]
+      val next = corners[(i + 1) % 4]
+      val opp = corners[oppIdx]
+
+      val expX = prev.x + next.x - opp.x
+      val expY = prev.y + next.y - opp.y
+      if (expX !in 0.005f..0.995f || expY !in 0.005f..0.995f) continue
+
+      val shiftPx = hypot((expX - cur.x) * w, (expY - cur.y) * h)
+      if (shiftPx < diagPx * 0.035) continue
+
+      // Must pull the outward rogue corner INWARD toward the quad centroid
+      val oldDist = hypot(cur.x * w - cx, cur.y * h - cy)
+      val newDist = hypot(expX * w - cx, expY * h - cy)
+      if (newDist >= oldDist) continue
+
+      val candidate = corners.toMutableList()
+      candidate[i] = NormPoint(expX, expY)
+      val candPx = toPx(candidate)
+      val newArea = quadArea(candPx)
+      val areaRatio = newArea / origArea
+      if (areaRatio !in 0.68..0.96) continue
+
+      val newMaxErr = vertexAnglesDeg(candidate).maxOf { abs(it - 90.0) }
+      if (newMaxErr > 6.0 || newMaxErr >= origMaxErr - 4.0) continue
+
+      val candPurities = computeEdgeInnerPurities(candPx, score, paperOrInkMask, imgW, imgH)
+      val newMinIncidentPurity = min(candPurities[prevEdge], candPurities[nextEdge])
+      if (newMinIncidentPurity < oldMinIncidentPurity + 0.12 || newMinIncidentPurity < 0.80) continue
+
+      val improvement = origMaxErr - newMaxErr
+      if (improvement > bestImprovement) {
+        bestImprovement = improvement
+        bestCandidate = candidate
+      }
+    }
+    return bestCandidate ?: corners
+  }
+
+  /**
+   * Expands any interior edge of a detected white-paper quad outward to the actual paper-to-desk
+   * cliff when the edge itself cuts straight across continuous neutral white paper (e.g. a slightly
+   * shaded bottom margin clipped upward on stacked sheets).
+   */
+  private fun expandEdgesSlicingWhitePaper(
+    corners: List<NormPoint>,
+    score: IntArray,
+    paperOrInkMask: ByteArray,
+    lumaArr: FloatArray,
+    w: Int,
+    h: Int,
+  ): List<NormPoint> {
+    if (corners.size != 4 || w < 40 || h < 40) return corners
+    val pts = corners.map { doubleArrayOf(it.x.toDouble() * w, it.y.toDouble() * h) }
+    val mx = pts.sumOf { it[0] } * 0.25
+    val my = pts.sumOf { it[1] } * 0.25
+    val minDim = min(w, h).toDouble()
+    val maxStep = clampI((minDim * 0.14).roundToInt(), 8, 36)
+
+    fun maxCornerAngleErr(q: List<DoubleArray>): Double {
+      var worst = 0.0
+      for (i in 0 until 4) {
+        val prev = q[(i + 3) % 4]
+        val cur = q[i]
+        val next = q[(i + 1) % 4]
+        val v1x = prev[0] - cur[0]
+        val v1y = prev[1] - cur[1]
+        val v2x = next[0] - cur[0]
+        val v2y = next[1] - cur[1]
+        val denom = hypot(v1x, v1y) * hypot(v2x, v2y)
+        if (denom > 1e-3) {
+          val cosA = clampD((v1x * v2x + v1y * v2y) / denom, -1.0, 1.0)
+          worst = max(worst, abs(Math.toDegrees(acos(cosA)) - 90.0))
+        }
+      }
+      return worst
+    }
+
+    val origMaxAngleErr = maxCornerAngleErr(pts)
+    val lines =
+      Array(4) { k ->
+        fitRobustLine(emptyList(), pts[k], pts[(k + 1) % 4])
+      }
+    var anyExpanded = false
+
+    val dIn = max(3.0, minDim * 0.030)
+    val dOut1 = max(2.5, minDim * 0.025)
+    val dOut2 = max(5.0, minDim * 0.055)
+
+    for (k in 0 until 4) {
+      val a = pts[k]
+      val b = pts[(k + 1) % 4]
+      val isBorderEdge =
+        (a[0] <= 3.0 && b[0] <= 3.0) ||
+          (a[0] >= w - 4.0 && b[0] >= w - 4.0) ||
+          (a[1] <= 3.0 && b[1] <= 3.0) ||
+          (a[1] >= h - 4.0 && b[1] >= h - 4.0)
+      if (isBorderEdge) continue
+
+      val dx = b[0] - a[0]
+      val dy = b[1] - a[1]
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+
+      // Check whether the edge itself and just outside it remain continuous neutral white paper
+      val checkN = 10
+      var onOk = 0
+      var outTotal = 0
+      var outOk = 0
+      var inLumaSum = 0.0
+      var inLumaCnt = 0
+      var outLumaSum = 0.0
+      var outLumaCnt = 0
+      for (si in 0 until checkN) {
+        val t = 0.12 + 0.76 * si / (checkN - 1)
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        val eIdx = clampI(ey.roundToInt(), 0, h - 1) * w + clampI(ex.roundToInt(), 0, w - 1)
+        if (score[eIdx] >= 120) onOk++
+        val ix = clampI((ex - nx * dIn).roundToInt(), 0, w - 1)
+        val iy = clampI((ey - ny * dIn).roundToInt(), 0, h - 1)
+        val iIdx = iy * w + ix
+        if (score[iIdx] >= 125) {
+          inLumaSum += lumaArr[iIdx]
+          inLumaCnt++
+        }
+        for (d in doubleArrayOf(dOut1, dOut2)) {
+          val ox = (ex + nx * d).roundToInt()
+          val oy = (ey + ny * d).roundToInt()
+          if (ox in 0 until w && oy in 0 until h) {
+            outTotal++
+            val oIdx = oy * w + ox
+            if (score[oIdx] >= 135) {
+              outOk++
+              outLumaSum += lumaArr[oIdx]
+              outLumaCnt++
+            }
+          }
+        }
+      }
+      val onFrac = onOk.toDouble() / checkN
+      val outFrac = if (outTotal > 0) outOk.toDouble() / outTotal else 0.0
+      val lumaClose =
+        inLumaCnt >= 4 && outLumaCnt >= 6 && abs(inLumaSum / inLumaCnt - outLumaSum / outLumaCnt) <= 26.0
+      if (onFrac < 0.75 || outFrac < 0.82 || !lumaClose) continue
+
+      // March outward from d = 0..maxStep to locate the true paper-to-desk cliff (2 consecutive < 110)
+      val cliffPts = ArrayList<DoubleArray>(14)
+      val marchN = 14
+      for (si in 0 until marchN) {
+        val t = 0.12 + 0.76 * si / (marchN - 1)
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        var foundStep = -1
+        for (d in 1 until maxStep) {
+          val x1 = (ex + nx * d).roundToInt()
+          val y1 = (ey + ny * d).roundToInt()
+          val x2 = (ex + nx * (d + 1)).roundToInt()
+          val y2 = (ey + ny * (d + 1)).roundToInt()
+          if (x1 !in 0 until w || y1 !in 0 until h || x2 !in 0 until w || y2 !in 0 until h) break
+          if (score[y1 * w + x1] < 110 && score[y2 * w + x2] < 110) {
+            foundStep = d
+            break
+          }
+        }
+        if (foundStep >= 2) {
+          cliffPts.add(doubleArrayOf(ex + nx * (foundStep - 0.5), ey + ny * (foundStep - 0.5)))
+        }
+      }
+      if (cliffPts.size >= 9) {
+        lines[k] = fitRobustLine(cliffPts, a, b)
+        anyExpanded = true
+      }
+    }
+    if (!anyExpanded) return corners
+
+    val expanded =
+      listOf(
+        intersectLines(lines[3], lines[0]),
+        intersectLines(lines[0], lines[1]),
+        intersectLines(lines[1], lines[2]),
+        intersectLines(lines[2], lines[3]),
+      )
+    if (
+      expanded.any { p ->
+        p == null || !p[0].isFinite() || !p[1].isFinite() || p[0] < -2.0 || p[0] > w + 2.0 || p[1] < -2.0 || p[1] > h + 2.0
+      }
+    ) {
+      return corners
+    }
+    val orderedPx = orderCornersTLTRBRBL(expanded.map { it!! })
+    val normPts =
+      orderedPx.map { p ->
+        NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
+      }
+    val newAreaRatio = (quadArea(orderedPx) / max(1.0, w.toDouble() * h.toDouble())).toFloat()
+    if (!isSafeAutoCropQuad(normPts, w, h, newAreaRatio)) return corners
+    val newMaxAngleErr = maxCornerAngleErr(orderedPx)
+    if (newMaxAngleErr > max(origMaxAngleErr + 2.0, 8.5)) return corners
+    val newMinPurity = computeEdgeInnerPurities(orderedPx, score, paperOrInkMask, w, h).minOrNull() ?: 0.0
+    if (newMinPurity < 0.82) return corners
+    return normPts
   }
 
   /**
@@ -1695,20 +2044,22 @@ object LichAmDocScannerEngine {
     val pad = 20
     val pw = w + pad * 2
     val ph = h + pad * 2
-    val closeRad = clampI((min(w, h) * 0.034f).roundToInt(), 6, 11)
+    val closeRad = clampI((min(w, h) * 0.022f).roundToInt(), 2, 7)
     val labels = IntArray(pw * ph)
     val queue = IntArray(pw * ph)
 
-    // 5x5 dilated "paper or ink on paper" mask: dark text/barcodes/QR inside a white receipt are
-    // within <= 2px of bright neutral white paper (score >= 130), whereas enclosed blue/dark desk
-    // triangles inside a merged L-shape remain 0!
+    // 5x5 dilated "paper or ink on paper" mask (+ interior hole fill so enclosed portrait photos
+    // or stamps inside CCCD/ID cards never penalize edge purity, while open blue/dark desk
+    // triangles inside a merged L-shape or rim bridge remain 0!).
     val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 130) 1 else 0 }
     val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
+    val filledPaperOrInkMask = fillInteriorHoles(paperOrInkMask, w, h)
 
     var bestCandScore = -1.0
     var bestFinalPadded: List<DoubleArray>? = null
     var bestCandArea = 0
     var bestCandRect = 0.0
+    var bestCandMinEdgePurity = 0.0
 
     for (th in thresholds) {
       var mask = ByteArray(pw * ph)
@@ -1932,9 +2283,12 @@ object LichAmDocScannerEngine {
           if (quadPurity < 0.78 || quadRawBright < 0.45) continue
 
           // Reject Stage-1 high-threshold sub-blobs (e.g. p70/p80) that cut straight through the
-          // middle of a continuous slightly-shaded white A4 sheet (both near 10..18px and deep
-          // 28..44px past an edge remain >= 86% identical-brightness white paper!).
+          // middle of a continuous slightly-shaded white A4 sheet (both near and deep past an edge
+          // remain identical-brightness white paper!).
           val unpaddedPts = candidatePadded.map { doubleArrayOf(it[0] - pad, it[1] - pad) }
+          val edgePurities = computeEdgeInnerPurities(unpaddedPts, score, filledPaperOrInkMask, w, h)
+          val minEdgePurity = edgePurities.minOrNull() ?: 0.0
+          if (minEdgePurity < 0.66) continue
           if (quadSlicesContinuousPaper(unpaddedPts, score, paperOrInkMask, lumaArr, w, h)) continue
 
           val rectQuality = max(0.2, 1.0 - abs(1.0 - rectangularity))
@@ -1947,18 +2301,20 @@ object LichAmDocScannerEngine {
           val candScore =
             (rectQuality * rectQuality) *
               (quadPurity * quadPurity) *
+              (0.40 + 0.60 * minEdgePurity) *
               (brightFrac * brightFrac) *
               ((meanIn / 255.0) * (meanIn / 255.0)) *
               min(1.3, contrast / 80.0) *
               (1.2 - centerDist) *
               borderPenalty *
-              (0.65 + 0.35 * min(1.0, areaRatio / 0.45))
+              (0.50 + 0.50 * min(1.0, areaRatio / 0.80))
 
           if (candScore > bestCandScore) {
             bestCandScore = candScore
             bestFinalPadded = candidatePadded
             bestCandArea = area
             bestCandRect = rectangularity * quadPurity
+            bestCandMinEdgePurity = minEdgePurity
           }
         }
       }
@@ -2043,11 +2399,20 @@ object LichAmDocScannerEngine {
       val houghSkew = maxCornerAngleErr(houghResult.corners)
       val houghMoreSkewedThanCleanS1 =
         !s1HasMoreBorderBleed && bestCandRect >= 0.80 && houghSkew > s1Skew + 4.5
+      val s1CleanUnclipped =
+        s1BorderTouches == 0 &&
+          s1CornerPins == 0 &&
+          bestCandRect >= 0.84 &&
+          bestCandMinEdgePurity >= 0.80 &&
+          s1Skew <= 8.0
+      val houghWorseThanCleanS1 =
+        s1CleanUnclipped && (houghResult.areaRatio < s1AreaRatio * 0.92f || houghSkew > s1Skew + 2.5)
       // Prefer Stage-2 Hough when Stage-1 merged multiple papers/folder flaps (s1HasMoreBorderBleed
       // or bestCandRect < 0.88), OR Hough has clearly higher confidence (and is not more skewed!).
       val houghCleaner =
         !houghIsSmallerSubcropOfCleanS1 &&
           !houghMoreSkewedThanCleanS1 &&
+          !houghWorseThanCleanS1 &&
           ((s1CornerPins > houghCornerPins && houghResult.confidence >= 0.76f) ||
             (s1HasMoreBorderBleed && houghResult.confidence >= 0.80f) ||
             bestCandRect < 0.88 ||
@@ -2105,6 +2470,10 @@ object LichAmDocScannerEngine {
     if (ordered.size != 4) return false
     val mx = ordered.sumOf { it[0] } * 0.25
     val my = ordered.sumOf { it[1] } * 0.25
+    val minDim = min(w, h).toDouble()
+    val dIn = max(3.0, minDim * 0.032)
+    val nearDists = doubleArrayOf(max(3.0, minDim * 0.028), max(6.0, minDim * 0.055))
+    val deepDists = doubleArrayOf(max(14.0, minDim * 0.11), max(22.0, minDim * 0.18))
     for (k in 0 until 4) {
       val a = ordered[k]
       val b = ordered[(k + 1) % 4]
@@ -2121,6 +2490,9 @@ object LichAmDocScannerEngine {
       var nearWhite = 0
       var deepCnt = 0
       var deepWhite = 0
+      var onEdgePaper = 0
+      var inScoreSum = 0.0
+      var nearOutScoreSum = 0.0
       var inL = 0.0
       var inWC = 0
       var outL = 0.0
@@ -2131,19 +2503,23 @@ object LichAmDocScannerEngine {
         val t = 0.14 + 0.72 * si / 7.0
         val ex = a[0] + t * dx
         val ey = a[1] + t * dy
-        val ix = clampI((ex - nx * 8.0).roundToInt(), 0, w - 1)
-        val iy = clampI((ey - ny * 8.0).roundToInt(), 0, h - 1)
+        val eIdx = clampI(ey.roundToInt(), 0, h - 1) * w + clampI(ex.roundToInt(), 0, w - 1)
+        if (score[eIdx] >= 120) onEdgePaper++
+        val ix = clampI((ex - nx * dIn).roundToInt(), 0, w - 1)
+        val iy = clampI((ey - ny * dIn).roundToInt(), 0, h - 1)
         val iIdx = iy * w + ix
+        inScoreSum += score[iIdx]
         if (score[iIdx] >= 125) {
           inL += lumaArr[iIdx]
           inWC++
         }
-        for (d in doubleArrayOf(10.0, 18.0)) {
+        for (d in nearDists) {
           val ox = (ex + nx * d).roundToInt()
           val oy = (ey + ny * d).roundToInt()
           if (ox in 0 until w && oy in 0 until h) {
             val oIdx = oy * w + ox
             nearCnt++
+            nearOutScoreSum += score[oIdx]
             if (paperOrInkMask[oIdx].toInt() == 1 || score[oIdx] >= 125) {
               nearWhite++
             }
@@ -2153,7 +2529,7 @@ object LichAmDocScannerEngine {
             }
           }
         }
-        for (d in doubleArrayOf(28.0, 44.0)) {
+        for (d in deepDists) {
           val ox = (ex + nx * d).roundToInt()
           val oy = (ey + ny * d).roundToInt()
           if (ox in 0 until w && oy in 0 until h) {
@@ -2169,13 +2545,20 @@ object LichAmDocScannerEngine {
           }
         }
       }
-      if (nearCnt >= 8 && deepCnt >= 8 && inWC >= 4 && outWC >= 5 && deepWC >= 5) {
+      if (nearCnt >= 8 && inWC >= 4 && outWC >= 5) {
         val nearFrac = nearWhite.toDouble() / nearCnt
-        val deepFrac = deepWhite.toDouble() / deepCnt
         val dNear = abs(inL / inWC - outL / outWC)
-        val dDeep = abs(inL / inWC - deepL / deepWC)
-        if (nearFrac >= 0.82 && deepFrac >= 0.78 && dNear <= 28.0 && dDeep <= 32.0) {
+        val onEdgePaperFrac = onEdgePaper.toDouble() / 8.0
+        val edgeContrast = (inScoreSum / 8.0) - (nearOutScoreSum / nearCnt)
+        if (nearFrac >= 0.86 && onEdgePaperFrac >= 0.75 && dNear <= 22.0 && edgeContrast < 36.0 && outWC >= 6) {
           return true
+        }
+        if (deepCnt >= 8 && deepWC >= 5) {
+          val deepFrac = deepWhite.toDouble() / deepCnt
+          val dDeep = abs(inL / inWC - deepL / deepWC)
+          if (nearFrac >= 0.82 && deepFrac >= 0.78 && dNear <= 28.0 && dDeep <= 32.0) {
+            return true
+          }
         }
       }
     }
@@ -2203,6 +2586,7 @@ object LichAmDocScannerEngine {
     //    always count as valid document interior while blue/dark desk triangles still fail!
     val brightSeed = ByteArray(w * h) { i -> if (score[i] >= 130) 1 else 0 }
     val paperOrInkMask = morphBinary(brightSeed, w, h, 2, true)
+    val filledPaperOrInkMask = fillInteriorHoles(paperOrInkMask, w, h)
 
     // 1. Light 3x3 box blur on score & luma to suppress inner text strokes while keeping outer paper edges
     val sBlur = FloatArray(w * h)
@@ -2363,11 +2747,15 @@ object LichAmDocScannerEngine {
 
     // 6. Intersect roughly-perpendicular pairs & score candidate quads
     var bestScore = -1e9
+    var bestOrderedPx: List<DoubleArray>? = null
     var bestCorners: List<NormPoint>? = null
     var bestAreaRatio = 0f
     var bestConfidence = 0f
     val cxImg = w * 0.5
     val cyImg = h * 0.5
+    val minDim = min(w, h).toDouble()
+    val nearDists = doubleArrayOf(max(3.0, minDim * 0.028), max(6.0, minDim * 0.055))
+    val deepDists = doubleArrayOf(max(14.0, minDim * 0.11), max(22.0, minDim * 0.18))
 
     for (p1 in pairs.indices) {
       for (p2 in p1 + 1 until pairs.size) {
@@ -2444,12 +2832,15 @@ object LichAmDocScannerEngine {
         val meanInLuma = inLumaSum / totalGrid
         val inLumaStd = sqrt(max(0.0, inLumaSqSum / totalGrid - meanInLuma * meanInLuma))
 
+        val edgePurities = computeEdgeInnerPurities(ordered, score, filledPaperOrInkMask, w, h)
+        val minEdgePurity = edgePurities.minOrNull() ?: 0.0
+        if (minEdgePurity < 0.66) continue
+
         // 4-edge inward white paper, outward desk contrast, AND physical shadow-seam edge support
         val mx = ordered.sumOf { it[0] } * 0.25
         val my = ordered.sumOf { it[1] } * 0.25
         val edgeContrasts = DoubleArray(4)
         val edgeSeamGrads = DoubleArray(4)
-        var minEdgeInBright = 1.0
         var interiorSliceCount = 0
         var hardInteriorWhiteSlice = false
         for (k in 0 until 4) {
@@ -2465,7 +2856,6 @@ object LichAmDocScannerEngine {
             ny = -ny
           }
           var inEdgeSum = 0.0
-          var inEdgeBright = 0
           var outEdgeSum = 0.0
           var outEdgeCnt = 0
           var seamGradSum = 0.0
@@ -2476,10 +2866,7 @@ object LichAmDocScannerEngine {
             val ey = a[1] + t * dy
             val ix1 = clampI((ex - nx * 4.0).roundToInt(), 0, w - 1)
             val iy1 = clampI((ey - ny * 4.0).roundToInt(), 0, h - 1)
-            val inIdx = iy1 * w + ix1
-            val iv = score[inIdx]
-            inEdgeSum += iv
-            if (paperOrInkMask[inIdx].toInt() == 1 || iv >= 120) inEdgeBright++
+            inEdgeSum += score[iy1 * w + ix1]
             val ix2 = (ex + nx * 6.0).roundToInt()
             val iy2 = (ey + ny * 6.0).roundToInt()
             if (ix2 in 0 until w && iy2 in 0 until h) {
@@ -2491,17 +2878,15 @@ object LichAmDocScannerEngine {
             val gyPos = clampI(ey.roundToInt() - 1, 0, innerH - 1)
             seamGradSum += mags[gyPos * innerW + gxPos]
           }
-          val eb = inEdgeBright.toDouble() / samples
-          if (eb < minEdgeInBright) minEdgeInBright = eb
           val meanInE = inEdgeSum / samples
           val meanOutE = if (outEdgeCnt > 0) outEdgeSum / outEdgeCnt else 0.0
           edgeContrasts[k] = max(0.0, meanInE - meanOutE)
           edgeSeamGrads[k] = seamGradSum / samples
 
           // Internal table/column border detector:
-          // If an edge has moderate/low outward contrast (edgeContrast < 72), verify whether the
-          // SAME white sheet continues past this edge — either immediately (10..18px) OR past a
-          // shaded printed table header row (28..44px). Printed horizontal/vertical table borders
+          // If an edge has moderate/low outward contrast (edgeContrast < 95), verify whether the
+          // SAME white sheet continues past this edge — either immediately (nearDists) OR past a
+          // shaded printed table header row (deepDists). Printed horizontal/vertical table borders
           // inside forms fail this check cleanly, whereas adjacent/misaligned stacked sheets do not!
           if (edgeContrasts[k] < 95.0) {
             var outBandCnt = 0
@@ -2515,18 +2900,19 @@ object LichAmDocScannerEngine {
             var deepWhiteLumaSum = 0.0
             var deepWhiteCnt = 0
             val bandSamples = 8
+            val dInBand = max(3.0, minDim * 0.032)
             for (si in 0 until bandSamples) {
               val t = 0.14 + 0.72 * si / (bandSamples - 1)
               val ex = a[0] + t * dx
               val ey = a[1] + t * dy
-              val inX = clampI((ex - nx * 8.0).roundToInt(), 0, w - 1)
-              val inY = clampI((ey - ny * 8.0).roundToInt(), 0, h - 1)
+              val inX = clampI((ex - nx * dInBand).roundToInt(), 0, w - 1)
+              val inY = clampI((ey - ny * dInBand).roundToInt(), 0, h - 1)
               val inPIdx = inY * w + inX
               if (score[inPIdx] >= 130) {
                 inWhiteLumaSum += lumaArr[inPIdx]
                 inWhiteCnt++
               }
-              for (dOut in doubleArrayOf(10.0, 18.0)) {
+              for (dOut in nearDists) {
                 val ox = (ex + nx * dOut).roundToInt()
                 val oy = (ey + ny * dOut).roundToInt()
                 if (ox in 0 until w && oy in 0 until h) {
@@ -2539,7 +2925,7 @@ object LichAmDocScannerEngine {
                   }
                 }
               }
-              for (dDeep in doubleArrayOf(28.0, 44.0)) {
+              for (dDeep in deepDists) {
                 val ox = (ex + nx * dDeep).roundToInt()
                 val oy = (ey + ny * dDeep).roundToInt()
                 if (ox in 0 until w && oy in 0 until h) {
@@ -2556,7 +2942,7 @@ object LichAmDocScannerEngine {
             var flankCnt = 0
             var flankDark = 0
             for (tFlank in doubleArrayOf(-0.10, 1.10)) {
-              for (dOut in doubleArrayOf(10.0, 18.0)) {
+              for (dOut in nearDists) {
                 val fx = (a[0] + tFlank * dx + nx * dOut).roundToInt()
                 val fy = (a[1] + tFlank * dy + ny * dOut).roundToInt()
                 if (fx in 0 until w && fy in 0 until h) {
@@ -2602,7 +2988,7 @@ object LichAmDocScannerEngine {
             }
           }
         }
-        if (hardInteriorWhiteSlice || minEdgeInBright < 0.55) continue
+        if (hardInteriorWhiteSlice) continue
         val sortedEc = edgeContrasts.sortedArray()
         val minSeamGrad = edgeSeamGrads.minOrNull() ?: 0.0
         // Accept either:
@@ -2645,6 +3031,8 @@ object LichAmDocScannerEngine {
         val centerDist = hypot((mx - cxImg) / w, (my - cyImg) / h)
         val qScore =
           brightFrac * 3.0 +
+            minEdgePurity * 1.4 -
+            max(0.0, 0.88 - minEdgePurity) * 4.5 +
             (meanInScore / 255.0) * 1.5 +
             (edgeContrasts.sum() / (4.0 * 220.0)) * 2.1 +
             (sortedEc[0] / 220.0) * 0.7 +
@@ -2659,6 +3047,7 @@ object LichAmDocScannerEngine {
 
         if (qScore > bestScore) {
           bestScore = qScore
+          bestOrderedPx = ordered
           val cxN = normPts.sumOf { it.x.toDouble() }.toFloat() / 4f
           val cyN = normPts.sumOf { it.y.toDouble() }.toFloat() / 4f
           bestCorners =
@@ -2675,9 +3064,151 @@ object LichAmDocScannerEngine {
       }
     }
 
+    val rawWinner = bestOrderedPx ?: return null
+    val refinedPx = refinePaperQuadEdgesByScore(rawWinner, sBlur, mags, innerW, innerH, w, h)
+    val refinedNorm =
+      refinedPx.map { p ->
+        NormPoint(clampF((p[0] / w).toFloat(), 0f, 1f), clampF((p[1] / h).toFloat(), 0f, 1f))
+      }
+    val refAreaRatio = clampF((quadArea(refinedPx) / max(1.0, w.toDouble() * h.toDouble())).toFloat(), 0f, 0.99f)
+    if (refinedPx !== rawWinner && isSafeAutoCropQuad(refinedNorm, w, h, refAreaRatio)) {
+      return PaperDetectionResult(corners = refinedNorm, confidence = bestConfidence, areaRatio = refAreaRatio)
+    }
     val chosen = bestCorners ?: return null
     if (!isSafeAutoCropQuad(chosen, w, h, bestAreaRatio)) return null
     return PaperDetectionResult(corners = chosen, confidence = bestConfidence, areaRatio = bestAreaRatio)
+  }
+
+  /**
+   * Sub-pixel Huber-IRLS refinement along each non-border edge of a winning Polar-Hough paper quad
+   * using peak gradient magnitudes where the interior side is bright paper (sBlur >= 110) and the
+   * exterior side drops meaningfully (sBlur < interior - 20). Eliminates ±1° / ±2px quantization skew.
+   */
+  private fun refinePaperQuadEdgesByScore(
+    quad: List<DoubleArray>,
+    sBlur: FloatArray,
+    mags: FloatArray,
+    innerW: Int,
+    innerH: Int,
+    w: Int,
+    h: Int,
+  ): List<DoubleArray> {
+    if (quad.size != 4) return quad
+    val mx = quad.sumOf { it[0] } * 0.25
+    val my = quad.sumOf { it[1] } * 0.25
+    val lines = Array(4) { DoubleArray(3) }
+    val samples = 24
+    for (k in 0 until 4) {
+      val a = quad[k]
+      val b = quad[(k + 1) % 4]
+      val isBorderEdge =
+        (a[0] <= 4.0 && b[0] <= 4.0) ||
+          (a[0] >= w - 5.0 && b[0] >= w - 5.0) ||
+          (a[1] <= 4.0 && b[1] <= 4.0) ||
+          (a[1] >= h - 5.0 && b[1] >= h - 5.0)
+      if (isBorderEdge) {
+        lines[k] = fitRobustLine(emptyList(), a, b)
+        continue
+      }
+      val dx = b[0] - a[0]
+      val dy = b[1] - a[1]
+      val elen = max(1.0, hypot(dx, dy))
+      var nx = dy / elen
+      var ny = -dx / elen
+      if (nx * ((a[0] + b[0]) * 0.5 - mx) + ny * ((a[1] + b[1]) * 0.5 - my) < 0.0) {
+        nx = -nx
+        ny = -ny
+      }
+      val peakPts = ArrayList<DoubleArray>(samples)
+      for (si in 0 until samples) {
+        val t = 0.14 + 0.72 * si / (samples - 1)
+        val ex = a[0] + t * dx
+        val ey = a[1] + t * dy
+        var bestD = 0
+        var bestWeightedM = -1f
+        var bestRawM = -1f
+        for (d in -3..4) {
+          val gx = (ex + nx * d).roundToInt() - 1
+          val gy = (ey + ny * d).roundToInt() - 1
+          if (gx !in 0 until innerW || gy !in 0 until innerH) continue
+          val ix = clampI((ex + nx * (d - 2.0)).roundToInt(), 0, w - 1)
+          val iy = clampI((ey + ny * (d - 2.0)).roundToInt(), 0, h - 1)
+          val ox = clampI((ex + nx * (d + 2.0)).roundToInt(), 0, w - 1)
+          val oy = clampI((ey + ny * (d + 2.0)).roundToInt(), 0, h - 1)
+          val inVal = sBlur[iy * w + ix]
+          val outVal = sBlur[oy * w + ox]
+          if (inVal < 110f || outVal >= inVal - 20f) continue
+          val m = mags[gy * innerW + gx]
+          val weighted = m * (1f - 0.06f * abs(d))
+          if (weighted > bestWeightedM) {
+            bestWeightedM = weighted
+            bestRawM = m
+            bestD = d
+          }
+        }
+        if (bestRawM >= 18f) {
+          var subD = bestD.toDouble()
+          if (bestD in -2..3) {
+            val gxL = (ex + nx * (bestD - 1)).roundToInt() - 1
+            val gyL = (ey + ny * (bestD - 1)).roundToInt() - 1
+            val gxR = (ex + nx * (bestD + 1)).roundToInt() - 1
+            val gyR = (ey + ny * (bestD + 1)).roundToInt() - 1
+            if (gxL in 0 until innerW && gyL in 0 until innerH && gxR in 0 until innerW && gyR in 0 until innerH) {
+              val mL = mags[gyL * innerW + gxL].toDouble()
+              val mC = bestRawM.toDouble()
+              val mR = mags[gyR * innerW + gxR].toDouble()
+              val denom = mL - 2.0 * mC + mR
+              if (abs(denom) > 1e-3) {
+                subD += clampD(0.5 * (mL - mR) / denom, -0.5, 0.5)
+              }
+            }
+          }
+          peakPts.add(doubleArrayOf(ex + nx * subD, ey + ny * subD))
+        }
+      }
+      lines[k] = fitRobustLine(peakPts, a, b)
+    }
+
+    val refined =
+      listOf(
+        intersectLines(lines[3], lines[0]),
+        intersectLines(lines[0], lines[1]),
+        intersectLines(lines[1], lines[2]),
+        intersectLines(lines[2], lines[3]),
+      )
+    if (
+      refined.any { p ->
+        p == null || !p[0].isFinite() || !p[1].isFinite() || p[0] < -4.0 || p[0] > w + 4.0 || p[1] < -4.0 || p[1] > h + 4.0
+      }
+    ) {
+      return quad
+    }
+    val nonNull = orderCornersTLTRBRBL(refined.map { it!! })
+    val origArea = quadArea(quad)
+    val refArea = quadArea(nonNull)
+    if (refArea !in (origArea * 0.90)..(origArea * 1.12)) return quad
+
+    fun maxCornerAngleErr(q: List<DoubleArray>): Double {
+      var worst = 0.0
+      for (i in 0 until 4) {
+        val prev = q[(i + 3) % 4]
+        val cur = q[i]
+        val next = q[(i + 1) % 4]
+        val v1x = prev[0] - cur[0]
+        val v1y = prev[1] - cur[1]
+        val v2x = next[0] - cur[0]
+        val v2y = next[1] - cur[1]
+        val denom = hypot(v1x, v1y) * hypot(v2x, v2y)
+        if (denom > 1e-3) {
+          val cosA = clampD((v1x * v2x + v1y * v2y) / denom, -1.0, 1.0)
+          worst = max(worst, abs(Math.toDegrees(acos(cosA)) - 90.0))
+        }
+      }
+      return worst
+    }
+    val rawSkew = maxCornerAngleErr(quad)
+    val refSkew = maxCornerAngleErr(nonNull)
+    return if (refSkew <= rawSkew + 1.5 || refSkew <= 8.0) nonNull else quad
   }
 
   /**

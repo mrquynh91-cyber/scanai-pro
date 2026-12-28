@@ -409,7 +409,7 @@ fun MultiPageCameraDialog(
 
                             if (shouldRunCorners) {
                               lastCornerMs = nowMs
-                              val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 180)
+                              val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 240)
                               val detected =
                                 if (rgbData != null) {
                                   val (rgb, rw, rh) = rgbData
@@ -1095,7 +1095,7 @@ fun MultiPageCameraDialog(
  */
 private fun extractDownsampledRgbForCorners(
   image: ImageProxy,
-  maxDim: Int = 180,
+  maxDim: Int = 240,
 ): Triple<IntArray, Int, Int>? {
   val planes = image.planes
   if (planes.size < 3) return null
