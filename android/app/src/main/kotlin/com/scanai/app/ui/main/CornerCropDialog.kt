@@ -74,7 +74,11 @@ fun CornerCropDialog(
   val corners =
     remember(initialCorners) {
       val base =
-        if (initialCorners.size == 4) initialCorners else LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
+        if (initialCorners.size == 4) {
+          initialCorners.map { NormPoint(it.x.coerceIn(0.002f, 0.998f), it.y.coerceIn(0.002f, 0.998f)) }
+        } else {
+          LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
+        }
       mutableStateListOf(base[0], base[1], base[2], base[3])
     }
   var activeHandleIdx by remember { mutableIntStateOf(-1) }

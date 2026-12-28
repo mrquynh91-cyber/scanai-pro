@@ -1818,4 +1818,177 @@ class LichAmDocScannerGuardsTest {
     assertTrue(LichAmDocScannerEngine.enhanceLabLightness(205f, mode) <= 215f)
     assertEquals(255f, LichAmDocScannerEngine.enhanceLabLightness(224f, mode), 0.01f)
   }
+
+  @Test
+  fun diagonal25DegWhiteA4OnWoodTableWithDogEaredCornerAndClippedTips_locksCleanlyAndWarpsSquare() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    fun woodRgb(x: Int, y: Int): Triple<Int, Int, Int> {
+      val grain = ((y * 3 + ((x * 7) / 18)) % 9) - 4
+      val speckle = (((x * 73856093) xor (y * 19349663)) and 15) - 7
+      val base = (172 + grain * 3 + speckle).coerceIn(142, 198)
+      return Triple((base + 14).coerceIn(0, 255), base, (base - 18).coerceIn(0, 255))
+    }
+
+    val w = 180
+    val h = 240
+    val cx = w * 0.5
+    val cy = h * 0.52
+    // Rotated 25° CCW (angleDeg = -25° in screen y-down coords) with halfW/halfH sized so
+    // left & right corner tips extend ~6% outside the frame borders!
+    val angleDeg = -25.0
+    val rad = Math.toRadians(angleDeg)
+    val cosA = kotlin.math.cos(rad)
+    val sinA = kotlin.math.sin(rad)
+    val halfW = w * 0.36
+    val halfH = h * 0.36
+
+    val px = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val dx = x - cx
+        val dy = y - cy
+        val lx = dx * cosA + dy * sinA
+        val ly = -dx * sinA + dy * cosA
+        val inRect = kotlin.math.abs(lx) <= halfW && kotlin.math.abs(ly) <= halfH
+        // Dog-eared top-right corner fold cutting ~28% diagonally off TR
+        val inDogEarFold = (lx / halfW) + (-ly / halfH) > 1.38
+        val inPaper = inRect && !inDogEarFold
+        // Small bright white spray-bottle decoy in top-left corner
+        val inDecoy = x in 10..34 && y in 6..32
+        val (r, g, b) =
+          when {
+            inPaper -> {
+              val inTextMargin =
+                kotlin.math.abs(lx) <= halfW * 0.78 && kotlin.math.abs(ly) <= halfH * 0.78
+              val isTextLine = inTextMargin && (kotlin.math.abs(ly.toInt()) % 8 == 0)
+              if (isTextLine) Triple(36, 40, 44) else Triple(228, 230, 230)
+            }
+            inDecoy -> Triple(236, 236, 236)
+            else -> woodRgb(x, y)
+          }
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    val expectedLocal =
+      listOf(
+        -halfW to -halfH,
+        halfW to -halfH,
+        halfW to halfH,
+        -halfW to halfH,
+      )
+    val expectedNorm =
+      expectedLocal.map { (lx, ly) ->
+        val wx = cx + lx * cosA - ly * sinA
+        val wy = cy + lx * sinA + ly * cosA
+        NormPoint((wx / w).toFloat(), (wy / h).toFloat())
+      }
+
+    val res = LichAmDocScannerEngine.detectPaperCornersFromPixels(px, w, h)
+    assertTrue("Expected diagonal 25° white A4 detection on wood table", res != null)
+    val c = res!!.corners
+    for (i in 0 until 4) {
+      val dist = kotlin.math.hypot(c[i].x - expectedNorm[i].x, c[i].y - expectedNorm[i].y)
+      assertTrue(
+        "Corner $i got (${"%.3f".format(c[i].x)},${"%.3f".format(c[i].y)}) vs expected (${"%.3f".format(expectedNorm[i].x)},${"%.3f".format(expectedNorm[i].y)}), dist=${"%.3f".format(dist)}",
+        dist <= 0.07f,
+      )
+    }
+    for (i in 0 until 4) {
+      val prev = c[(i + 3) % 4]
+      val cur = c[i]
+      val next = c[(i + 1) % 4]
+      val v1x = (prev.x - cur.x) * w.toDouble()
+      val v1y = (prev.y - cur.y) * h.toDouble()
+      val v2x = (next.x - cur.x) * w.toDouble()
+      val v2y = (next.y - cur.y) * h.toDouble()
+      val cosAng =
+        ((v1x * v2x + v1y * v2y) / (kotlin.math.hypot(v1x, v1y) * kotlin.math.hypot(v2x, v2y)))
+          .coerceIn(-1.0, 1.0)
+      val deg = Math.toDegrees(kotlin.math.acos(cosAng))
+      assertTrue("Corner $i angle=${"%.1f".format(deg)}° must be in 82°..98°", deg in 82.0..98.0)
+    }
+  }
+
+  @Test
+  fun verifyQuadHasWhitePaperRejectsStraightConsensusOverDiagonalSheetOnWoodTable() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    fun woodRgb(x: Int, y: Int): Triple<Int, Int, Int> {
+      val grain = ((y * 3 + ((x * 7) / 18)) % 9) - 4
+      val speckle = (((x * 73856093) xor (y * 19349663)) and 15) - 7
+      val base = (172 + grain * 3 + speckle).coerceIn(142, 198)
+      return Triple((base + 14).coerceIn(0, 255), base, (base - 18).coerceIn(0, 255))
+    }
+    val w = 180
+    val h = 240
+    val cx = w * 0.5
+    val cy = h * 0.5
+    val rad = Math.toRadians(-25.0)
+    val cosA = kotlin.math.cos(rad)
+    val sinA = kotlin.math.sin(rad)
+    val halfW = w * 0.34
+    val halfH = h * 0.34
+    val px = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val dx = x - cx
+        val dy = y - cy
+        val lx = dx * cosA + dy * sinA
+        val ly = -dx * sinA + dy * cosA
+        val inPaper = kotlin.math.abs(lx) <= halfW && kotlin.math.abs(ly) <= halfH
+        val (r, g, b) = if (inPaper) Triple(228, 230, 230) else woodRgb(x, y)
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+    val straightConsensus =
+      listOf(
+        NormPoint(0.06f, 0.06f),
+        NormPoint(0.94f, 0.06f),
+        NormPoint(0.94f, 0.94f),
+        NormPoint(0.06f, 0.94f),
+      )
+    assertFalse(
+      "Straight portrait consensus quad over a 25°-rotated sheet on wood table must be rejected",
+      LichAmDocScannerEngine.verifyQuadHasWhitePaperFromPixels(px, w, h, straightConsensus),
+    )
+  }
+
+  @Test
+  fun verifyQuadHasWhitePaperAcceptsAlignedSheetWithOneDogEaredCornerOnWoodTable() {
+    fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    fun woodRgb(x: Int, y: Int): Triple<Int, Int, Int> {
+      val grain = ((y * 3 + ((x * 7) / 18)) % 9) - 4
+      val speckle = (((x * 73856093) xor (y * 19349663)) and 15) - 7
+      val base = (172 + grain * 3 + speckle).coerceIn(142, 198)
+      return Triple((base + 14).coerceIn(0, 255), base, (base - 18).coerceIn(0, 255))
+    }
+    val w = 180
+    val h = 240
+    val xL = (w * 0.10).toInt()
+    val xR = (w * 0.90).toInt()
+    val yT = (h * 0.10).toInt()
+    val yB = (h * 0.90).toInt()
+    val px = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val inRect = x in xL..xR && y in yT..yB
+        val nx = (x - xL).toDouble() / (xR - xL)
+        val ny = (y - yT).toDouble() / (yB - yT)
+        val inDogEar = nx + (1.0 - ny) > 1.72
+        val (r, g, b) = if (inRect && !inDogEar) Triple(228, 230, 230) else woodRgb(x, y)
+        px[y * w + x] = argb(r, g, b)
+      }
+    }
+    val alignedQuad =
+      listOf(
+        NormPoint(0.10f, 0.10f),
+        NormPoint(0.90f, 0.10f),
+        NormPoint(0.90f, 0.90f),
+        NormPoint(0.10f, 0.90f),
+      )
+    assertTrue(
+      "Aligned sheet with 1 dog-eared corner on wood table must pass verification",
+      LichAmDocScannerEngine.verifyQuadHasWhitePaperFromPixels(px, w, h, alignedQuad),
+    )
+  }
 }
