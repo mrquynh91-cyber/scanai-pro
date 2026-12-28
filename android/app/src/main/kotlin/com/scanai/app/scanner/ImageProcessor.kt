@@ -52,7 +52,7 @@ object ImageProcessor {
     skipAutoCrop: Boolean = false,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
-      val bitmap = decodeSafeBitmap(originalPath, maxDim = 3200)
+      val bitmap = decodeSafeBitmap(originalPath, maxDim = 4200)
       try {
         val detected = if (skipAutoCrop) null else LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
         val validDetected = detected?.takeIf { it.confidence >= 0.45f }
@@ -70,7 +70,7 @@ object ImageProcessor {
                 sharpenText = sharpenTextEnabled,
                 straightenLines = dewarpEnabled,
                 strongDewarp = strongDewarpEnabled,
-                maxOutDim = 2600,
+                maxOutDim = 2800,
               ),
           )
         val outPath = saveBitmapToCache(context, rendered.bitmap)
@@ -161,7 +161,7 @@ object ImageProcessor {
 
       // Pass 2: Full-resolution render (1 Bitmap in memory at a time)
       originalPaths.mapIndexed { idx, path ->
-        val bitmap = decodeSafeBitmap(path, maxDim = 3600)
+        val bitmap = decodeSafeBitmap(path, maxDim = 4400)
         try {
           val cand = candidates[idx]
           val proposal = consensusProposals[idx]
@@ -226,7 +226,7 @@ object ImageProcessor {
     manualTiltTop: Float = 0f,
   ): ProcessedPageResult =
     withContext(Dispatchers.IO) {
-      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 3600)
+      val srcBitmap = decodeSafeBitmap(originalPath, maxDim = 4400)
       try {
         val rendered =
           LichAmDocScannerEngine.renderWarpedDocument(

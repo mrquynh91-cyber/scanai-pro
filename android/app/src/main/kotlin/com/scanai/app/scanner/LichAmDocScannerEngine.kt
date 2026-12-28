@@ -3491,19 +3491,17 @@ object LichAmDocScannerEngine {
         }
       }
       ScanFilterMode.BLACK_AND_WHITE -> {
-        // CamScanner-grade HD anti-aliased B&W curve:
-        // - Cleanly wipes paper grain, cyan/green security watermarks & glare (lGamma >= 204 -> 255)
-        // - Snaps true printed ink cores (lGamma <= 82, lNorm <= 119) to crisp jet-black (10)
-        // - Preserves a wide 122-unit anti-aliased ramp (82..204) so 6-7pt dense table digits
-        //   (e.g. bank account numbers) keep open interior counters instead of plugging into black blobs!
+        // CamScanner-grade HD pure linear B&W ramp (zero S-curve crushing!):
+        // - Cleanly wipes paper grain, cyan/green security watermarks & glare (lGamma >= 209 -> 255)
+        // - Snaps true printed ink cores (lGamma <= 78, lNorm <= 115) to crisp jet-black (10)
+        // - Preserves a pure linear 131-unit anti-aliased ramp (78..209) so 6-7pt dense table digits
+        //   and thin bank names keep open interior counters AND continuous legible strokes!
         when {
-          lGamma >= 204f -> 255f
-          lGamma <= 82f -> 10f
+          lGamma >= 209f -> 255f
+          lGamma <= 78f -> 10f
           else -> {
-            val t = (lGamma - 82f) / 122f
-            val smooth = t * t * (3f - 2f * t)
-            val blend = 0.65f * t + 0.35f * smooth
-            10f + blend * 245f
+            val t = (lGamma - 78f) / 131f
+            10f + t * 245f
           }
         }
       }
@@ -3856,6 +3854,44 @@ object LichAmDocScannerEngine {
   }
 
   /**
+   * Computes HD warped output dimensions from physical 3D edge lengths and true aspect ratio.
+   * - Downscales captures larger than [maxOutDim] to fit cleanly within memory/PDF budgets.
+   * - Gently supersamples moderate-resolution dense pages (900..2399px long side, e.g. A4 tables
+   *   shot at arm's length) up to min([maxOutDim], 2400), capped at 1.60x so tiny 6-7pt digits keep
+   *   open interior counters without over-blowing tiny < 900px clips.
+   */
+  internal fun computeHdWarpOutputSize(
+    baseW: Double,
+    baseH: Double,
+    trueAspect: Double,
+    maxOutDim: Int,
+  ): Pair<Int, Int> {
+    var rawW: Double
+    var rawH: Double
+    if (trueAspect >= 1.0) {
+      rawW = max(baseW, baseH * trueAspect)
+      rawH = rawW / trueAspect
+    } else {
+      rawH = max(baseH, baseW / trueAspect)
+      rawW = rawH * trueAspect
+    }
+    rawW = max(240.0, rawW)
+    rawH = max(240.0, rawH)
+
+    val longSide = max(rawW, rawH)
+    val targetCap = min(maxOutDim, 2400)
+    val scale =
+      when {
+        longSide > maxOutDim -> maxOutDim.toDouble() / longSide
+        longSide >= 900.0 && longSide < targetCap -> min(1.60, targetCap.toDouble() / longSide)
+        else -> 1.0
+      }
+    val outW = max(200, (rawW * scale).roundToInt())
+    val outH = max(200, (rawH * scale).roundToInt())
+    return outW to outH
+  }
+
+  /**
    * Full 5-Pass Document Restoration matching Lịch Âm VN v3.4.1 (OPPO Find X9 AI-Grade).
    */
   fun renderWarpedDocument(
@@ -3877,22 +3913,7 @@ object LichAmDocScannerEngine {
     val trueAspect = estimateTruePerspectiveAspectRatio(srcPts, sw, sh)
     val baseW = max(topW, botW)
     val baseH = max(leftH, rightH)
-    var outW: Int
-    var outH: Int
-    if (trueAspect >= 1.0) {
-      // Landscape sheet: anchor on longest edge and compute exact height from 3D ratio
-      val targetW = max(baseW, baseH * trueAspect)
-      outW = max(240, targetW.roundToInt())
-      outH = max(240, (targetW / trueAspect).roundToInt())
-    } else {
-      // Portrait sheet: anchor on longest edge and compute exact width from 3D ratio
-      val targetH = max(baseH, baseW / trueAspect)
-      outH = max(240, targetH.roundToInt())
-      outW = max(240, (targetH * trueAspect).roundToInt())
-    }
-    val scale = min(1.0, opts.maxOutDim.toDouble() / max(outW, outH))
-    outW = max(200, (outW * scale).roundToInt())
-    outH = max(200, (outH * scale).roundToInt())
+    val (outW, outH) = computeHdWarpOutputSize(baseW, baseH, trueAspect, opts.maxOutDim)
 
     val sPixels = IntArray(sw * sh)
     srcBitmap.getPixels(sPixels, 0, sw, 0, 0, sw, sh)
@@ -3908,7 +3929,10 @@ object LichAmDocScannerEngine {
     val H = computeHomography(dstPts, srcPts)
     val white = 0xFFFFFFFF.toInt()
 
-    // Pass 1: Perspective Homography Warp with Bilinear Interpolation
+    // Pass 1: Perspective Homography Warp with Catmull-Rom 4x4 Bicubic Interpolation
+    // (preserves razor-crisp 1px-thin strokes & open digit holes during perspective deskew!)
+    val maxSx = sw - 1
+    val maxSy = sh - 1
     for (y in 0 until outH) {
       val h1y = H[1] * y + H[2]
       val h4y = H[4] * y + H[5]
@@ -3918,7 +3942,7 @@ object LichAmDocScannerEngine {
         val denom = H[6] * x + h7y
         val sx = (H[0] * x + h1y) / denom
         val sy = (H[3] * x + h4y) / denom
-        if (sx < 0.0 || sy < 0.0 || sx >= sw - 1 || sy >= sh - 1) {
+        if (sx < 0.0 || sy < 0.0 || sx >= maxSx || sy >= maxSy) {
           dPixels[rowOff + x] = white
           continue
         }
@@ -3926,37 +3950,77 @@ object LichAmDocScannerEngine {
         val y0 = sy.toInt()
         val fx = (sx - x0).toFloat()
         val fy = (sy - y0).toFloat()
-        val i00 = y0 * sw + x0
-        val c00 = sPixels[i00]
-        val c10 = sPixels[i00 + 1]
-        val c01 = sPixels[i00 + sw]
-        val c11 = sPixels[i00 + sw + 1]
-        val w00 = (1f - fx) * (1f - fy)
-        val w10 = fx * (1f - fy)
-        val w01 = (1f - fx) * fy
-        val w11 = fx * fy
+        val fx2 = fx * fx
+        val fx3 = fx2 * fx
+        val fy2 = fy * fy
+        val fy3 = fy2 * fy
 
-        val r =
-          (((c00 shr 16) and 0xFF) * w00 +
-              ((c10 shr 16) and 0xFF) * w10 +
-              ((c01 shr 16) and 0xFF) * w01 +
-              ((c11 shr 16) and 0xFF) * w11)
-            .toInt()
-            .coerceIn(0, 255)
-        val g =
-          (((c00 shr 8) and 0xFF) * w00 +
-              ((c10 shr 8) and 0xFF) * w10 +
-              ((c01 shr 8) and 0xFF) * w01 +
-              ((c11 shr 8) and 0xFF) * w11)
-            .toInt()
-            .coerceIn(0, 255)
-        val b =
-          ((c00 and 0xFF) * w00 +
-              (c10 and 0xFF) * w10 +
-              (c01 and 0xFF) * w01 +
-              (c11 and 0xFF) * w11)
-            .toInt()
-            .coerceIn(0, 255)
+        val wx0 = -0.5f * fx + fx2 - 0.5f * fx3
+        val wx1 = 1f - 2.5f * fx2 + 1.5f * fx3
+        val wx2 = 0.5f * fx + 2f * fx2 - 1.5f * fx3
+        val wx3 = -0.5f * fx2 + 0.5f * fx3
+
+        val wy0 = -0.5f * fy + fy2 - 0.5f * fy3
+        val wy1 = 1f - 2.5f * fy2 + 1.5f * fy3
+        val wy2 = 0.5f * fy + 2f * fy2 - 1.5f * fy3
+        val wy3 = -0.5f * fy2 + 0.5f * fy3
+
+        val xm1 = if (x0 > 0) x0 - 1 else 0
+        val xp1 = if (x0 + 1 <= maxSx) x0 + 1 else maxSx
+        val xp2 = if (x0 + 2 <= maxSx) x0 + 2 else maxSx
+
+        val ym1 = if (y0 > 0) y0 - 1 else 0
+        val yp1 = if (y0 + 1 <= maxSy) y0 + 1 else maxSy
+        val yp2 = if (y0 + 2 <= maxSy) y0 + 2 else maxSy
+
+        var sumR = 0f
+        var sumG = 0f
+        var sumB = 0f
+
+        for (ry in 0 until 4) {
+          val rowIdx =
+            when (ry) {
+              0 -> ym1
+              1 -> y0
+              2 -> yp1
+              else -> yp2
+            } * sw
+          val wy =
+            when (ry) {
+              0 -> wy0
+              1 -> wy1
+              2 -> wy2
+              else -> wy3
+            }
+          val p0 = sPixels[rowIdx + xm1]
+          val p1 = sPixels[rowIdx + x0]
+          val p2 = sPixels[rowIdx + xp1]
+          val p3 = sPixels[rowIdx + xp2]
+
+          val rowR =
+            ((p0 shr 16) and 0xFF) * wx0 +
+              ((p1 shr 16) and 0xFF) * wx1 +
+              ((p2 shr 16) and 0xFF) * wx2 +
+              ((p3 shr 16) and 0xFF) * wx3
+          val rowG =
+            ((p0 shr 8) and 0xFF) * wx0 +
+              ((p1 shr 8) and 0xFF) * wx1 +
+              ((p2 shr 8) and 0xFF) * wx2 +
+              ((p3 shr 8) and 0xFF) * wx3
+          val rowB =
+            (p0 and 0xFF) * wx0 +
+              (p1 and 0xFF) * wx1 +
+              (p2 and 0xFF) * wx2 +
+              (p3 and 0xFF) * wx3
+
+          sumR += rowR * wy
+          sumG += rowG * wy
+          sumB += rowB * wy
+        }
+
+        val r = sumR.toInt().coerceIn(0, 255)
+        val g = sumG.toInt().coerceIn(0, 255)
+        val b = sumB.toInt().coerceIn(0, 255)
         dPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
       }
     }
@@ -4061,7 +4125,7 @@ object LichAmDocScannerEngine {
                 for (x in 1 until outW - 1) {
                   val idx = row + x
                   val c = lNormBuf[idx]
-                  if (c >= 228f) continue
+                  if (c >= 238f) continue
                   val avg =
                     (lNormBuf[idx - outW - 1] +
                       lNormBuf[idx - outW] +
@@ -4072,8 +4136,10 @@ object LichAmDocScannerEngine {
                       lNormBuf[idx + outW - 1] +
                       lNormBuf[idx + outW] +
                       lNormBuf[idx + outW + 1]) / 9f
-                  val delta = (c - avg) * 0.85f
-                  if (abs(delta) > 2.0f) {
+                  val rawDelta = c - avg
+                  val gain = if (rawDelta < 0f) 0.72f else 0.52f
+                  val delta = clampF(rawDelta * gain, -38f, 36f)
+                  if (abs(delta) > 1.8f) {
                     out[idx] = clampF(c + delta, 0f, 255f)
                   }
                 }
@@ -4102,7 +4168,7 @@ object LichAmDocScannerEngine {
       val finalL =
         if (opts.sharpenText) {
           val sharpened = labL.copyOf()
-          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.30f else 0.60f
+          val amt = if (opts.filterMode == ScanFilterMode.BLACK_AND_WHITE) 0.15f else 0.60f
           for (y in 1 until outH - 1) {
             val row = y * outW
             for (x in 1 until outW - 1) {

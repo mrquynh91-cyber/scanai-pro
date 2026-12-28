@@ -1533,4 +1533,68 @@ class LichAmDocScannerGuardsTest {
     val untouched = LichAmDocScannerEngine.repairOutwardRogueCorner(trap, trapScore, trapMask, w, h)
     assertEquals(trap, untouched)
   }
+
+  @Test
+  fun hdWarpOutputSizeSupersamplesModerateDenseTableTo2400WithoutOverblowingSmallClips() {
+    // Page 2 dense landscape table (1791x1278) supersamples cleanly to 2400x1713
+    val (p2W, p2H) =
+      LichAmDocScannerEngine.computeHdWarpOutputSize(
+        baseW = 1791.0,
+        baseH = 1278.0,
+        trueAspect = 1791.0 / 1278.0,
+        maxOutDim = 2800,
+      )
+    assertEquals(2400, p2W)
+    assertTrue("Expected Page 2 height in 1705..1720, got $p2H", p2H in 1705..1720)
+
+    // Page 1 portrait A4 (977x1450) supersamples up to 1.60x cap (~2320px tall)
+    val (p1W, p1H) =
+      LichAmDocScannerEngine.computeHdWarpOutputSize(
+        baseW = 977.0,
+        baseH = 1450.0,
+        trueAspect = 977.0 / 1450.0,
+        maxOutDim = 2800,
+      )
+    assertTrue("Expected Page 1 height in 2280..2330 (<= 1.60x cap), got $p1H", p1H in 2280..2330)
+    assertTrue("Expected Page 1 width proportional (~1563), got $p1W", p1W in 1530..1580)
+
+    // Small < 900px clip must NOT be upscaled
+    val (smallW, smallH) =
+      LichAmDocScannerEngine.computeHdWarpOutputSize(
+        baseW = 600.0,
+        baseH = 400.0,
+        trueAspect = 1.5,
+        maxOutDim = 2800,
+      )
+    assertEquals(600, smallW)
+    assertEquals(400, smallH)
+
+    // Huge native capture stays capped at maxOutDim = 2800
+    val (bigW, bigH) =
+      LichAmDocScannerEngine.computeHdWarpOutputSize(
+        baseW = 3600.0,
+        baseH = 2500.0,
+        trueAspect = 3600.0 / 2500.0,
+        maxOutDim = 2800,
+      )
+    assertEquals(2800, bigW)
+    assertTrue("Expected downscaled height ~1944, got $bigH", bigH in 1935..1955)
+  }
+
+  @Test
+  fun blackAndWhitePureLinearRampPreservesThinFaintStrokesAndOpenDigitInteriors() {
+    val mode = com.scanai.app.data.model.ScanFilterMode.BLACK_AND_WHITE
+
+    // Faint thin 1px stroke (e.g. VIETCOMBANK / CN SAI GON, lNorm = 205f) MUST stay visible gray (<= 215f)
+    val faintStroke = LichAmDocScannerEngine.enhanceLabLightness(205f, mode)
+    assertTrue("Faint thin stroke (lNorm=205) must NOT bleach out to white (> 215), got $faintStroke", faintStroke <= 215f)
+
+    // Tight interior gap inside 8/0 (lNorm = 138f) MUST stay open mid-dark gray (>= 45f, NOT crushed to 10f)
+    val digitGap = LichAmDocScannerEngine.enhanceLabLightness(138f, mode)
+    assertTrue("Tight digit gap (lNorm=138) must stay open (>= 45), got $digitGap", digitGap >= 45f)
+
+    // Core ink and clean white paper still snap cleanly
+    assertEquals(10f, LichAmDocScannerEngine.enhanceLabLightness(115f, mode), 0.01f)
+    assertEquals(255f, LichAmDocScannerEngine.enhanceLabLightness(224f, mode), 0.01f)
+  }
 }

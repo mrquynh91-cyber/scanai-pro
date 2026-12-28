@@ -7,6 +7,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Rational
+import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
@@ -20,6 +21,9 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -356,7 +360,19 @@ fun MultiPageCameraDialog(
                   val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
                   val imageCapture =
                     ImageCapture.Builder()
-                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                      .setJpegQuality(98)
+                      .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                          .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                          .setResolutionStrategy(
+                            ResolutionStrategy(
+                              Size(4096, 3072),
+                              ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            )
+                          )
+                          .build()
+                      )
                       .setTargetRotation(rotation)
                       .setFlashMode(flashMode)
                       .build()
@@ -1361,7 +1377,7 @@ private fun cropSavedJpegToVisibleViewPort(file: File, previewAspect: Float) {
 
   var sample = 1
   val maxSide = max(rawW, rawH)
-  while (maxSide / (sample * 2) >= 2400) sample *= 2
+  while (maxSide / (sample * 2) >= 3800) sample *= 2
   val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return
   val upright =
     if (rotDeg != 0f) {
@@ -1383,7 +1399,7 @@ private fun cropSavedJpegToVisibleViewPort(file: File, previewAspect: Float) {
   if (cropped !== upright) upright.recycle()
   try {
     FileOutputStream(file).use { fos ->
-      cropped.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+      cropped.compress(Bitmap.CompressFormat.JPEG, 98, fos)
     }
   } finally {
     cropped.recycle()
