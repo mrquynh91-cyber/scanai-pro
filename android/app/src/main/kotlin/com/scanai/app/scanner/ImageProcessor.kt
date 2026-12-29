@@ -135,13 +135,16 @@ object ImageProcessor {
       }
 
       // Pass 1: Fast 640px corner detection across all pages to detect fixed-camera consensus
+      val aiDetectedFlags = BooleanArray(originalPaths.size)
       val candidates =
-        originalPaths.map { path ->
+        originalPaths.mapIndexed { idx, path ->
           val smallBmp = decodeSafeBitmap(path, maxDim = 640)
           try {
-            val detected =
-              OnnxDocCornerDetector.detectCorners(context, smallBmp)
-                ?: LichAmDocScannerEngine.detectPaperCornersCV(smallBmp)
+            val aiDetected = OnnxDocCornerDetector.detectCorners(context, smallBmp)
+            if (aiDetected != null && aiDetected.confidence >= 0.55f) {
+              aiDetectedFlags[idx] = true
+            }
+            val detected = aiDetected ?: LichAmDocScannerEngine.detectPaperCornersCV(smallBmp)
             val valid = detected?.takeIf { it.confidence >= 0.45f }
             if (valid != null) {
               BatchCornerCandidate(
@@ -170,7 +173,7 @@ object ImageProcessor {
         val bitmap = decodeSafeBitmap(path, maxDim = 4400)
         try {
           val cand = candidates[idx]
-          val proposal = consensusProposals[idx]
+          val proposal = if (aiDetectedFlags[idx]) null else consensusProposals[idx]
           val rescued =
             proposal != null && LichAmDocScannerEngine.verifyQuadHasWhitePaper(bitmap, proposal)
           val finalCorners = if (rescued && proposal != null) proposal else cand.corners

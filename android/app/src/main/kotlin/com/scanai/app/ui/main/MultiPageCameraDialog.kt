@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -243,54 +244,47 @@ fun MultiPageCameraDialog(
       ContextCompat.getMainExecutor(context),
       object : ImageCapture.OnImageSavedCallback {
         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-          val targetAspect = previewAspectRef
-          val mainExec = ContextCompat.getMainExecutor(context)
-          cropExecutor.execute {
-            runCatching { cropSavedJpegToVisibleViewPort(outFile, targetAspect) }
-            mainExec.execute {
-              val uri =
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-              capturedUris.add(uri)
-              val newIndex = capturedUris.lastIndex
-              isCapturing = false
-              captureBusyFlag.set(false)
-              holdProgress = 0f
-              statusHint =
-                if (isAutoCapture) {
-                  "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
-                } else {
-                  "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
-                }
+          val uri =
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+          capturedUris.add(uri)
+          val newIndex = capturedUris.lastIndex
+          isCapturing = false
+          captureBusyFlag.set(false)
+          holdProgress = 0f
+          statusHint =
+            if (isAutoCapture) {
+              "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
+            } else {
+              "✓ Đã chụp trang ${capturedUris.size} • Tiếp tục chụp hoặc bấm Xong"
+            }
 
-              // Background offline OCR check: warn user immediately if duplicate OR upside-down!
-              val earlierUrisSnapshot = capturedUris.take(newIndex)
-              scope.launch {
-                val analysis = DuplicatePageDetector.analyzePageOcr(outFile.absolutePath)
-                val fp = analysis.fingerprint
-                capturedFingerprints[uri] = fp
-                if (!capturedUris.contains(uri)) return@launch
-                val currentNum = capturedUris.indexOf(uri) + 1
-                val earlierFps = earlierUrisSnapshot.map { capturedFingerprints[it] }
-                val dup = DuplicatePageDetector.findDuplicateOfEarlierPage(fp, earlierFps)
-                if (dup != null) {
-                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                  duplicateAlert =
-                    CameraDuplicateAlert(
-                      newPageNum = currentNum,
-                      duplicateOfPageNum = dup.first + 1,
-                      newUri = uri,
-                      similarityPct = (dup.second * 100f).roundToInt().coerceIn(70, 99),
-                    )
-                } else if (analysis.orientationFixDegrees != 0) {
-                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                  orientationAlert =
-                    CameraOrientationAlert(
-                      pageNum = currentNum,
-                      fixDegrees = analysis.orientationFixDegrees,
-                      fileUri = uri,
-                    )
-                }
-              }
+          // Background offline OCR check: warn user immediately if duplicate OR upside-down!
+          val earlierUrisSnapshot = capturedUris.take(newIndex)
+          scope.launch {
+            val analysis = DuplicatePageDetector.analyzePageOcr(outFile.absolutePath)
+            val fp = analysis.fingerprint
+            capturedFingerprints[uri] = fp
+            if (!capturedUris.contains(uri)) return@launch
+            val currentNum = capturedUris.indexOf(uri) + 1
+            val earlierFps = earlierUrisSnapshot.map { capturedFingerprints[it] }
+            val dup = DuplicatePageDetector.findDuplicateOfEarlierPage(fp, earlierFps)
+            if (dup != null) {
+              haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+              duplicateAlert =
+                CameraDuplicateAlert(
+                  newPageNum = currentNum,
+                  duplicateOfPageNum = dup.first + 1,
+                  newUri = uri,
+                  similarityPct = (dup.second * 100f).roundToInt().coerceIn(70, 99),
+                )
+            } else if (analysis.orientationFixDegrees != 0) {
+              haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+              orientationAlert =
+                CameraOrientationAlert(
+                  pageNum = currentNum,
+                  fixDegrees = analysis.orientationFixDegrees,
+                  fileUri = uri,
+                )
             }
           }
         }
@@ -332,9 +326,18 @@ fun MultiPageCameraDialog(
     }
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
       if (cameraError == null) {
-        AndroidView(
-          modifier = Modifier.fillMaxSize(),
-          factory = { ctx ->
+        // Full 3:4 WYSIWYG sensor viewfinder + 1:1 aligned live AI 4-corner overlay
+        // Prevents tall 20:9 screens from hiding or clipping left/right edges of wide/horizontal sheets!
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .aspectRatio(3f / 4f)
+              .align(Alignment.Center)
+              .background(Color.Black),
+        ) {
+          AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
             val previewView =
               PreviewView(ctx).apply {
                 keepScreenOn = true
@@ -579,6 +582,86 @@ fun MultiPageCameraDialog(
             previewView
           },
         )
+
+        // Live AI 4-corner polygon overlay + subtle framing brackets (1:1 aligned with 3:4 sensor!)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+          val corners = liveCorners
+          val hasLiveQuad = corners != null && corners.size == 4
+          val quadColor =
+            when {
+              isAutoCapture && autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
+              else -> Color(0xFF38BDF8)
+            }
+
+          if (hasLiveQuad && corners != null) {
+            val p0 = Offset(corners[0].x.coerceIn(0f, 1f) * size.width, corners[0].y.coerceIn(0f, 1f) * size.height)
+            val p1 = Offset(corners[1].x.coerceIn(0f, 1f) * size.width, corners[1].y.coerceIn(0f, 1f) * size.height)
+            val p2 = Offset(corners[2].x.coerceIn(0f, 1f) * size.width, corners[2].y.coerceIn(0f, 1f) * size.height)
+            val p3 = Offset(corners[3].x.coerceIn(0f, 1f) * size.width, corners[3].y.coerceIn(0f, 1f) * size.height)
+            val poly =
+              Path().apply {
+                moveTo(p0.x, p0.y)
+                lineTo(p1.x, p1.y)
+                lineTo(p2.x, p2.y)
+                lineTo(p3.x, p3.y)
+                close()
+              }
+            drawPath(path = poly, color = quadColor.copy(alpha = 0.16f))
+            drawPath(
+              path = poly,
+              color = quadColor,
+              style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+            )
+            val dotR = 6.dp.toPx()
+            listOf(p0, p1, p2, p3).forEach { pt ->
+              drawCircle(color = Color.White, radius = dotR + 1.5.dp.toPx(), center = pt)
+              drawCircle(color = quadColor, radius = dotR, center = pt)
+            }
+          }
+
+          val marginX = size.width * 0.06f
+          val marginTop = size.height * 0.06f
+          val marginBottom = size.height * 0.06f
+          val left = marginX
+          val right = size.width - marginX
+          val top = marginTop
+          val bottom = size.height - marginBottom
+          val cornerLen = 36.dp.toPx()
+          val strokeW = 3.dp.toPx()
+
+          val frameColor =
+            when {
+              hasLiveQuad -> Color.White.copy(alpha = 0.35f)
+              !isAutoCapture -> Color.White.copy(alpha = 0.55f)
+              autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
+              autoPhase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE -> Color(0xFF38BDF8)
+              else -> Color.White.copy(alpha = 0.72f)
+            }
+
+          // Top-Left
+          drawLine(frameColor, Offset(left, top), Offset(left + cornerLen, top), strokeW, StrokeCap.Round)
+          drawLine(frameColor, Offset(left, top), Offset(left, top + cornerLen), strokeW, StrokeCap.Round)
+          // Top-Right
+          drawLine(frameColor, Offset(right, top), Offset(right - cornerLen, top), strokeW, StrokeCap.Round)
+          drawLine(frameColor, Offset(right, top), Offset(right, top + cornerLen), strokeW, StrokeCap.Round)
+          // Bottom-Left
+          drawLine(frameColor, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeW, StrokeCap.Round)
+          drawLine(frameColor, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeW, StrokeCap.Round)
+          // Bottom-Right
+          drawLine(frameColor, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeW, StrokeCap.Round)
+          drawLine(frameColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeW, StrokeCap.Round)
+
+          // Tap-to-focus ring
+          focusPoint?.let { pt ->
+            drawCircle(
+              color = Color(0xFFFACC15),
+              radius = 28.dp.toPx(),
+              center = pt,
+              style = Stroke(width = 2.dp.toPx()),
+            )
+          }
+        }
+        }
       } else {
         Column(
           modifier = Modifier.fillMaxSize().padding(28.dp),
@@ -600,85 +683,6 @@ fun MultiPageCameraDialog(
           )
           Spacer(Modifier.height(16.dp))
           Button(onClick = onFallbackSystemCamera) { Text("Chuyển sang Camera hệ thống") }
-        }
-      }
-
-      // Live AI 4-corner polygon overlay + subtle framing brackets
-      Canvas(modifier = Modifier.fillMaxSize()) {
-        val corners = liveCorners
-        val hasLiveQuad = corners != null && corners.size == 4
-        val quadColor =
-          when {
-            isAutoCapture && autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
-            else -> Color(0xFF38BDF8)
-          }
-
-        if (hasLiveQuad && corners != null) {
-          val p0 = Offset(corners[0].x.coerceIn(0f, 1f) * size.width, corners[0].y.coerceIn(0f, 1f) * size.height)
-          val p1 = Offset(corners[1].x.coerceIn(0f, 1f) * size.width, corners[1].y.coerceIn(0f, 1f) * size.height)
-          val p2 = Offset(corners[2].x.coerceIn(0f, 1f) * size.width, corners[2].y.coerceIn(0f, 1f) * size.height)
-          val p3 = Offset(corners[3].x.coerceIn(0f, 1f) * size.width, corners[3].y.coerceIn(0f, 1f) * size.height)
-          val poly =
-            Path().apply {
-              moveTo(p0.x, p0.y)
-              lineTo(p1.x, p1.y)
-              lineTo(p2.x, p2.y)
-              lineTo(p3.x, p3.y)
-              close()
-            }
-          drawPath(path = poly, color = quadColor.copy(alpha = 0.16f))
-          drawPath(
-            path = poly,
-            color = quadColor,
-            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
-          )
-          val dotR = 6.dp.toPx()
-          listOf(p0, p1, p2, p3).forEach { pt ->
-            drawCircle(color = Color.White, radius = dotR + 1.5.dp.toPx(), center = pt)
-            drawCircle(color = quadColor, radius = dotR, center = pt)
-          }
-        }
-
-        val marginX = size.width * 0.08f
-        val marginTop = size.height * 0.16f
-        val marginBottom = size.height * 0.28f
-        val left = marginX
-        val right = size.width - marginX
-        val top = marginTop
-        val bottom = size.height - marginBottom
-        val cornerLen = 36.dp.toPx()
-        val strokeW = 3.dp.toPx()
-
-        val frameColor =
-          when {
-            hasLiveQuad -> Color.White.copy(alpha = 0.35f)
-            !isAutoCapture -> Color.White.copy(alpha = 0.55f)
-            autoPhase == AutoCapturePhase.HOLDING_STEADY -> Color(0xFF22C55E)
-            autoPhase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE -> Color(0xFF38BDF8)
-            else -> Color.White.copy(alpha = 0.72f)
-          }
-
-        // Top-Left
-        drawLine(frameColor, Offset(left, top), Offset(left + cornerLen, top), strokeW, StrokeCap.Round)
-        drawLine(frameColor, Offset(left, top), Offset(left, top + cornerLen), strokeW, StrokeCap.Round)
-        // Top-Right
-        drawLine(frameColor, Offset(right, top), Offset(right - cornerLen, top), strokeW, StrokeCap.Round)
-        drawLine(frameColor, Offset(right, top), Offset(right, top + cornerLen), strokeW, StrokeCap.Round)
-        // Bottom-Left
-        drawLine(frameColor, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeW, StrokeCap.Round)
-        drawLine(frameColor, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeW, StrokeCap.Round)
-        // Bottom-Right
-        drawLine(frameColor, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeW, StrokeCap.Round)
-        drawLine(frameColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeW, StrokeCap.Round)
-
-        // Tap-to-focus ring
-        focusPoint?.let { pt ->
-          drawCircle(
-            color = Color(0xFFFACC15),
-            radius = 28.dp.toPx(),
-            center = pt,
-            style = Stroke(width = 2.dp.toPx()),
-          )
         }
       }
 
