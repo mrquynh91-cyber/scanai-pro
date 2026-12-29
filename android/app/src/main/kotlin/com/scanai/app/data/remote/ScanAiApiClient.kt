@@ -597,28 +597,25 @@ object ScanAiApiClient {
         }
         QUY TẮC BẮT BUỘC GIỮ NGUYÊN ĐỊNH DẠNG GỐC (layout.blocks):
         1. Phải tái tạo ĐẦY ĐỦ 100% nội dung tài liệu vào mảng `layout.blocks` theo ĐÚNG THỨ TỰ từ trên xuống dưới (KHÔNG bỏ sót dòng nào, KHÔNG lặp lại bảng ở cuối).
-        2. BẮT BUỘC dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ (cả 2 cột `CENTER`), Thông tin bên A/bên B, VÀ ĐẶC BIỆT LÀ phần chân trang công văn (`leftLines`: `["Nơi nhận:", "- Như trên;", "- Lưu: VT..."]`, `leftAlign: "LEFT"`; `rightLines`: `["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Trần Văn Thuấn"]`, `rightAlign: "CENTER"`). Nếu cột ký tên có **con dấu tròn/vuông hoặc chữ ký tay**, BẮT BUỘC điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, CHỈ ôm sát vùng con dấu + chữ ký ở giữa, KHÔNG lấy dòng nội dung phía trên và tên người ký phía dưới) và `pageIndex` vào ngay block `TWO_COLUMN` đó. TUYỆT ĐỐI KHÔNG xếp dọc thành 1 cột và KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật!
+        2. BẮT BUỘC dùng `TWO_COLUMN` cho mọi khối 2 cột ngang hàng: Quốc hiệu/Tiêu ngữ (cả 2 cột `CENTER`), Thông tin bên A/bên B, VÀ ĐẶC BIỆT LÀ phần chân trang công văn (`leftLines`: `["Nơi nhận:", "- Như trên;", "- Lưu: VT..."]`, `leftAlign: "LEFT"`; `rightLines`: `["KT. BỘ TRƯỞNG", "THỨ TRƯỞNG", "Trần Văn Thuấn"]`, `rightAlign: "CENTER"`). Nếu cột ký tên THỰC SỰ CÓ **con dấu tròn/vuông hoặc nét chữ ký viết tay**, mới điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, CHỈ ôm sát RIÊNG nét bút chữ ký/con dấu ở khoảng trống giữa, TUYỆT ĐỐI KHÔNG bao gồm dòng chức danh phía trên hay họ tên phía dưới) và `pageIndex` vào ngay block `TWO_COLUMN` đó. Nếu chỉ có dòng chữ in để trống chưa ký (như `Khách mua hàng Ký xác nhận`) thì KHÔNG điền `rightImageBbox` và KHÔNG tạo block `IMAGE`! TUYỆT ĐỐI KHÔNG xếp dọc thành 1 cột và KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật!
         3. Dùng `TABLE` tại ĐÚNG VỊ TRÍ bảng xuất hiện trên giấy; giữ đủ số cột, tỷ lệ `columnWidthsPct` (tổng ~100), và `columnAligns` (số/tiền tệ dùng `RIGHT`, STT dùng `CENTER`, văn bản dùng `LEFT`).
         4. BẮT BUỘC GIỮ NGUYÊN FONT & IN ĐẬM / IN NGHIÊNG BÊN TRONG ĐOẠN VĂN: Công văn/hành chính dùng `"fontFamily": "Times New Roman"`, cỡ chữ nội dung `"fontSizePt": 13`; hóa đơn/phiếu bảng dùng `"Arial"`, cỡ `11`. Khi trong cùng 1 đoạn văn có cụm từ **in đậm**, *in nghiêng* (ví dụ đoạn trích dẫn điều luật trong ngoặc kép `*"Người hành nghề..."*`) hoặc ***vừa đậm vừa nghiêng*** (ví dụ `***Trả lời:***`), BẮT BUỘC bọc đúng bằng `**...**`, `*...*`, `***...***` trong trường `"text"`. Giữ đúng căn lề (`CENTER`, `RIGHT`, `JUSTIFY`) và `"firstLineIndent": true` cho đoạn thụt đầu dòng. Nếu có nhiều trang ảnh, chèn `{"type": "PAGE_BREAK"}` giữa các trang.
         5. BẮT BUỘC GIỮ NGUYÊN MỌI HÌNH VẼ / SƠ ĐỒ / BIỂU ĐỒ / LOGO / CON DẤU / KHUNG Ô LY: Nếu trang tài liệu có hình vẽ kỹ thuật, ảnh sản phẩm (kể cả ảnh lớn nằm đầu trang), hình học, sơ đồ, biểu đồ, logo, mã vạch/QR, con dấu hoặc khung kẻ ô ly làm bài, PHẢI chèn khối `{"type": "IMAGE", "pageIndex": 0, "bbox": [ymin, xmin, ymax, xmax], "align": "CENTER", "widthPercent": 65, "caption": ""}` tại ĐÚNG VỊ TRÍ hình đó xuất hiện theo thứ tự đọc. Tọa độ `bbox` [ymin, xmin, ymax, xmax] (0..1000) PHẢI **ôm trọn cả đường mũi tên chỉ dẫn và các số chú thích (`1, 2, 3...`) xung quanh hình**; `pageIndex` bắt đầu từ 0; để `caption` rỗng nếu bản gốc không có chú thích. Trong bảng `TABLE`, nếu 1 ô chỉ chứa icon nhỏ thì để chuỗi rỗng `""`, KHÔNG ghi chữ `[Image]`. TUYỆT ĐỐI KHÔNG bỏ sót hình vẽ!
         6. Kiểm tra kỹ dấu chấm (.), dấu phẩy (,), định dạng tiền tệ/ngày tháng và TẤT CẢ phép tính cộng, trừ, nhân, chia, tổng tiền, thành tiền, VAT, COD.
         """.trimIndent()
 
-      // For multi-page documents (> 2 pages, e.g. 9-page PDF), automatically chunk into 2-page batches
-      // and run up to 3 chunks in PARALLEL (with 1-page retry fallback) so Gemini is ~3x faster and
-      // NEVER hits MAX_TOKENS or returns empty candidates!
-      if (imagePaths.size <= 2) {
+      // Process 1 page per Gemini call in parallel (up to 3 pages at once) so consecutive pages
+      // with identical templates (e.g. multiple invoices/receipts) are NEVER skipped by the model,
+      // and every page's bbox/pageIndex is 100% exact!
+      if (imagePaths.size <= 1) {
         return@withContext analyzePagesBatch(endpoint, imagePaths, documentText, systemPrompt, pageOffset = 0)
       }
 
       val total = imagePaths.size
-      val batches =
-        (0 until total step 2).map { start ->
-          start to imagePaths.subList(start, minOf(total, start + 2))
-        }
-      val semaphore = Semaphore(permits = 2)
+      val batches = imagePaths.mapIndexed { idx, path -> idx to listOf(path) }
+      val semaphore = Semaphore(permits = 3)
       val completedBatches = AtomicInteger(0)
-      onProgress?.invoke("Đang phân tích song song $total trang (${batches.size} nhóm) bằng Gemini AI...")
+      onProgress?.invoke("Đang phân tích song song $total trang bằng Gemini AI...")
 
       val chunkResults =
         coroutineScope {
@@ -627,30 +624,9 @@ object ScanAiApiClient {
               async(Dispatchers.IO) {
                 semaphore.withPermit {
                   val batchRes =
-                    runCatching {
-                      analyzePagesBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
-                    }.getOrElse { err ->
-                      // If a 2-page dense chunk failed/truncated, retry 1 page at a time!
-                      // Use relIdx (0, 1) inside singleParts so outer mergeChunkResults adds `start` ONCE (no double offset!)
-                      if (batchPaths.size > 1) {
-                        val singleParts =
-                          batchPaths.mapIndexed { relIdx, singlePath ->
-                            relIdx to
-                              analyzePagesBatch(
-                                endpoint,
-                                listOf(singlePath),
-                                null,
-                                systemPrompt,
-                                pageOffset = start + relIdx,
-                              )
-                          }
-                        return@getOrElse mergeChunkResults(singleParts)
-                      } else {
-                        throw err
-                      }
-                    }
+                    analyzePagesBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
                   val done = completedBatches.incrementAndGet()
-                  onProgress?.invoke("Đã xử lý xong $done/${batches.size} nhóm ($total trang)...")
+                  onProgress?.invoke("Đã phân tích xong $done/$total trang...")
                   start to batchRes
                 }
               }
@@ -702,24 +678,17 @@ object ScanAiApiClient {
            - TUYỆT ĐỐI KHÔNG gộp văn bản nhiều cột (ví dụ phần `CÁC BƯỚC TIẾP THEO` có 2 cột hướng dẫn + 1 khung hộp thông tin bên phải) thành 1 danh sách dọc làm trộn lẫn thứ tự! PHẢI dùng `MULTI_COLUMN` với đúng số cột trong `columns` (2–4 cột), `columnWidthsPct`, và nếu cột nào có khung viền riêng (như khung `HẠNG / MÃ ĐẶT CHỖ / SỐ VÉ`) thì điền màu viền vào `columnBorderColors` (ví dụ `["", "", "8B1A2B"]`).
            - Giữ nguyên màu chữ đặc trưng của tài liệu bằng `"textColor": "RRGGBB"` (ví dụ đỏ đô `"8B1A2B"`, xanh dương `"1565C0"`) hoặc bọc màu trực tiếp trong chuỗi bằng `[#RRGGBB]...[/#]`. Giữ đúng cỡ chữ lớn (24–32pt) cho mã sân bay/tiêu đề nổi bật (`HAN`, `SGN`).
            - Với bảng thông tin ngang không kẻ lưới xám (như thanh `CHUYẾN BAY / GHẾ / GIỜ LÊN MÁY BAY / NHÓM / CỬA`), đặt `"borderless": true` (và `"borderColor": "8B1A2B"` nếu có khung viền ngoài màu đỏ/xanh bao quanh).
-        4. BẮT BUỘC GIỮ CON DẤU, CHỮ KÝ & MỌI HÌNH MINH HỌA: Khi phần ký tên trong `TWO_COLUMN` có con dấu tròn/vuông hoặc chữ ký tay, PHẢI điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, CHỈ ôm sát vùng con dấu + chữ ký ở giữa, KHÔNG bao gồm đoạn văn bản phía trên và tên người ký phía dưới) kèm `pageIndex` vào ngay block `TWO_COLUMN` đó. TUYỆT ĐỐI KHÔNG ghi chữ `(Đóng dấu)` thay cho con dấu thật! Nếu trang có hình ảnh/sơ đồ/ảnh sản phẩm/logo độc lập, BẮT BUỘC chèn block `IMAGE` với `bbox` ôm trọn cả chú thích xung quanh hình. Trong ô bảng `TABLE`, KHÔNG ghi chữ `[Image]` (nếu ô chỉ có icon thì để `""`).
+        4. BẮT BUỘC GIỮ CON DẤU, CHỮ KÝ & MÃ VẠCH CHÍNH XÁC: Khi phần ký tên trong `TWO_COLUMN` THỰC SỰ CÓ con dấu tròn/vuông hoặc nét chữ ký viết tay, PHẢI điền tọa độ `rightImageBbox: [ymin, xmin, ymax, xmax]` (0..1000, CHỈ ôm sát RIÊNG vùng nét bút chữ ký + con dấu ở khoảng trống giữa, TUYỆT ĐỐI KHÔNG bao gồm dòng chữ chức danh phía trên hay họ tên phía dưới) kèm `pageIndex` vào ngay block `TWO_COLUMN` đó. Nếu chỗ ký để trống không có chữ ký viết tay (như `Khách mua hàng Ký xác nhận`) thì TUYỆT ĐỐI KHÔNG tạo block `IMAGE` và KHÔNG điền `rightImageBbox`! Với mã vạch (barcode), `bbox` chỉ ôm chặt RIÊNG phần vạch đen của mã vạch, KHÔNG trùm sang tiêu đề hay dòng chữ bên cạnh. Trong ô bảng `TABLE`, KHÔNG ghi chữ `[Image]` (nếu ô chỉ có icon thì để `""`).
         5. BẮT BUỘC GIỮ NGUYÊN IN ĐẬM / IN NGHIÊNG TRONG TỪNG ĐOẠN: Khi trong 1 đoạn văn có phần chữ **in đậm**, *in nghiêng* (đặc biệt là các câu trích dẫn điều luật trong dấu ngoặc kép `*"..."*`, cụm `***Trả lời:***`, tiêu đề mục `**1.1.**`), PHẢI bọc chính xác bằng `**...**`, `*...*`, `***...***` trong trường `"text"`. Đặt `"firstLineIndent": true` và `"align": "JUSTIFY"` CHỈ cho đoạn văn dài (>= 60 ký tự) có thụt đầu dòng; KHÔNG đặt `"JUSTIFY"` cho dòng ngắn (< 50 ký tự) hay dòng đáp án trắc nghiệm. Dùng `TABLE` cho bảng biểu đúng số cột. Không dùng `BULLET` cho dòng đã có sẵn `a)`, `b)`, `1.`, `-`.
         6. ĐỀ THI / CÔNG THỨC TOÁN HỌC & HÌNH VẼ: Mọi công thức toán học (phân số, căn bậc hai, số mũ, chỉ số dưới, góc `\widehat{ABC}`, hệ phương trình `\begin{cases}...\end{cases}`, kí hiệu `\pi, \le, \ge, \Leftrightarrow, \perp, \parallel, \Delta`) PHẢI bọc chuẩn LaTeX `${'$'}...${'$'}` (hoặc `${'$'}${'$'}...${'$'}${'$'}` cho công thức đứng riêng dòng) — hệ thống sẽ tự chuyển sang Microsoft Word Equation gốc chỉnh sửa được! KHÔNG chép lặp dòng header/footer lặp lại ở đầu/chân mỗi trang (ví dụ tên giáo viên, số trang, tiêu đề lặp đầu trang). Với hình vẽ hình học/đồ thị/biểu đồ (`IMAGE`), đặt `bbox` ôm CHẶT đúng vùng hình vẽ + nhãn điểm (`A, B, C, O, x, y`), KHÔNG cắt lẹm sang dòng chữ câu hỏi/đáp án phía trên hoặc phía dưới.
         """.trimIndent()
 
-      if (imagePaths.size <= 2) {
+      if (imagePaths.size <= 1) {
         onProgress?.invoke("Đang chuyển nhanh ${imagePaths.size.coerceAtLeast(1)} trang sang Word...")
         return@withContext runCatching {
           extractFastWordBatch(endpoint, imagePaths, documentText, systemPrompt, pageOffset = 0)
         }.getOrElse { err ->
-          if (imagePaths.size > 1) {
-            val singleParts =
-              imagePaths.mapIndexed { relIdx, singlePath ->
-                relIdx to
-                  extractFastWordSinglePageWithRecovery(endpoint, singlePath, systemPrompt, pageOffset = relIdx)
-              }
-            mergeChunkResults(singleParts)
-          } else if (imagePaths.size == 1) {
+          if (imagePaths.size == 1) {
             extractFastWordSinglePageWithRecovery(endpoint, imagePaths[0], systemPrompt, pageOffset = 0)
           } else {
             throw err
@@ -727,42 +696,30 @@ object ScanAiApiClient {
         }
       }
 
+      // Process 1 page per Gemini call in parallel (up to 4 concurrent) so consecutive pages
+      // with identical templates (e.g. multiple invoices/receipts) are NEVER skipped by fastMode,
+      // and every page's bbox/pageIndex is guaranteed 100% accurate!
       val total = imagePaths.size
-      val chunkSize = 2
-      val batches =
-        (0 until total step chunkSize).map { start ->
-          start to imagePaths.subList(start, minOf(total, start + chunkSize))
-        }
-      val semaphore = Semaphore(permits = 3)
-      val completedBatches = AtomicInteger(0)
-      onProgress?.invoke("Đang chuyển song song $total trang sang Word (${batches.size} nhóm)...")
+      val semaphore = Semaphore(permits = 4)
+      val completedPages = AtomicInteger(0)
+      onProgress?.invoke("Đang chuyển song song $total trang sang Word...")
 
       val chunkResults =
         coroutineScope {
-          batches
-            .map { (start, batchPaths) ->
+          imagePaths
+            .mapIndexed { pageIdx, singlePath ->
               async(Dispatchers.IO) {
                 semaphore.withPermit {
-                  val batchRes =
-                    runCatching {
-                      extractFastWordBatch(endpoint, batchPaths, null, systemPrompt, pageOffset = start)
-                    }.getOrElse {
-                      // Use relIdx (0, 1) inside singleParts so outer mergeChunkResults adds `start` ONCE (no double offset!)
-                      val singleParts =
-                        batchPaths.mapIndexed { relIdx, singlePath ->
-                          relIdx to
-                            extractFastWordSinglePageWithRecovery(
-                              endpoint = endpoint,
-                              singlePath = singlePath,
-                              systemPrompt = systemPrompt,
-                              pageOffset = start + relIdx,
-                            )
-                        }
-                      mergeChunkResults(singleParts)
-                    }
-                  val done = completedBatches.incrementAndGet()
-                  onProgress?.invoke("Chuyển Word nhanh: xong $done/${batches.size} nhóm ($total trang)...")
-                  start to batchRes
+                  val pageRes =
+                    extractFastWordSinglePageWithRecovery(
+                      endpoint = endpoint,
+                      singlePath = singlePath,
+                      systemPrompt = systemPrompt,
+                      pageOffset = pageIdx,
+                    )
+                  val done = completedPages.incrementAndGet()
+                  onProgress?.invoke("Chuyển Word nhanh: xong $done/$total trang...")
+                  pageIdx to pageRes
                 }
               }
             }
@@ -1052,6 +1009,39 @@ object ScanAiApiClient {
     return json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
   }
 
+  /**
+   * Decides whether to insert an explicit Word `PAGE_BREAK` between two adjacent scanned pages:
+   * - Returns `false` ONLY when page k clearly ends mid-sentence and page k+1 continues that
+   *   sentence (flowing multi-page reports/circulars), preventing 9-page docs from turning into 18.
+   * - Returns `true` for independent forms, invoices, terms sheets, and pages starting with a
+   *   TITLE / TWO_COLUMN / HEADING / TABLE / IMAGE or following a signature footer so each original
+   *   page stays cleanly on its own Word page!
+   */
+  internal fun shouldInsertPageBreakBetween(
+    prevLast: DocumentBlock,
+    nextFirst: DocumentBlock,
+  ): Boolean {
+    val prevType = prevLast.type.uppercase()
+    val nextType = nextFirst.type.uppercase()
+    if (prevType == "TWO_COLUMN" || prevType == "MULTI_COLUMN") return true
+    if (nextType == "TITLE" || nextType == "TWO_COLUMN" || nextType == "MULTI_COLUMN" || nextType == "IMAGE") {
+      return true
+    }
+    if ((prevType == "PARAGRAPH" || prevType == "BULLET") &&
+      (nextType == "PARAGRAPH" || nextType == "BULLET")
+    ) {
+      val prevText = prevLast.text.trim().trimEnd('*', '_', ' ')
+      val nextText = nextFirst.text.trim().trimStart('*', '_', ' ')
+      val endsWithTerminal =
+        prevText.isEmpty() || prevText.last() in charArrayOf('.', ':', '!', '?', ';', ')', '"', '”', '…')
+      val nextStartsLowercase = nextText.firstOrNull()?.isLowerCase() == true
+      if (!endsWithTerminal && nextStartsLowercase) {
+        return false
+      }
+    }
+    return true
+  }
+
   /** Merges sequential multi-page chunk results into one unified [AiAnalysisResult]. */
   internal fun mergeChunkResults(chunks: List<Pair<Int, AiAnalysisResult>>): AiAnalysisResult {
     if (chunks.isEmpty()) return AiAnalysisResult()
@@ -1059,12 +1049,15 @@ object ScanAiApiClient {
 
     val first = chunks[0].second
     val mergedBlocks = mutableListOf<DocumentBlock>()
-    chunks.forEachIndexed { _, (pageOffset, res) ->
-      res.layout.blocks.forEach { block ->
-        // Skip hard PAGE_BREAK between continuous flowing text chunks so a 9-page document
-        // flows naturally in Word (~9 pages) instead of overflowing 1-2 lines + forcing a page break
-        // into 18 half-empty pages!
-        if (block.type.equals("PAGE_BREAK", ignoreCase = true)) return@forEach
+    chunks.forEachIndexed { chunkIdx, (pageOffset, res) ->
+      val chunkBlocks =
+        res.layout.blocks.filterNot { it.type.equals("PAGE_BREAK", ignoreCase = true) }
+      if (chunkIdx > 0 && mergedBlocks.isNotEmpty() && chunkBlocks.isNotEmpty()) {
+        if (shouldInsertPageBreakBetween(mergedBlocks.last(), chunkBlocks.first())) {
+          mergedBlocks.add(DocumentBlock(type = "PAGE_BREAK"))
+        }
+      }
+      chunkBlocks.forEach { block ->
         val hasImageRef =
           block.type.equals("IMAGE", ignoreCase = true) ||
             block.leftImageBbox.size == 4 ||

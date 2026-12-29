@@ -322,18 +322,19 @@ class DocumentExporterOoxmlTest {
   }
 
   @Test
-  fun mergeChunkResultsRemapsImagePageIndexAndInsertsPageBreaks() {
-    val c1 =
+  fun mergeChunkResultsRemapsImagePageIndexAndInsertsSmartPageBreaks() {
+    // 1. Mid-sentence flowing continuation (e.g. multi-page circular): NO hard PAGE_BREAK
+    val flow1 =
       AiAnalysisResult(
         documentType = "Công văn",
         extractedText = "Trang 1-2 gốc",
         correctedText = "Trang 1-2 sửa",
         layout =
           DocumentLayout(
-            blocks = listOf(DocumentBlock(type = "PARAGRAPH", text = "P1")),
+            blocks = listOf(DocumentBlock(type = "PARAGRAPH", text = "Nội dung câu đang dở")),
           ),
       )
-    val c2 =
+    val flow2 =
       AiAnalysisResult(
         documentType = "Công văn",
         extractedText = "Trang 3-4 gốc",
@@ -342,16 +343,28 @@ class DocumentExporterOoxmlTest {
           DocumentLayout(
             blocks =
               listOf(
+                DocumentBlock(type = "PARAGRAPH", text = "tiếp nối sang trang sau."),
                 DocumentBlock(type = "IMAGE", pageIndex = 1, bbox = listOf(10, 10, 200, 200)),
-                DocumentBlock(type = "PARAGRAPH", text = "P4"),
               ),
           ),
       )
-    val merged = com.scanai.app.data.remote.ScanAiApiClient.mergeChunkResults(listOf(0 to c1, 2 to c2))
-    assertTrue(merged.extractedText.contains("Trang 1-2 gốc") && merged.extractedText.contains("Trang 3-4 gốc"))
-    assertTrue("Should NOT inject hard PAGE_BREAK that causes 9-page docs to double to 18 pages", merged.layout.blocks.none { it.type == "PAGE_BREAK" })
-    val imgBlock = merged.layout.blocks.first { it.type == "IMAGE" }
+    val mergedFlow = com.scanai.app.data.remote.ScanAiApiClient.mergeChunkResults(listOf(0 to flow1, 2 to flow2))
+    assertTrue(mergedFlow.extractedText.contains("Trang 1-2 gốc") && mergedFlow.extractedText.contains("Trang 3-4 gốc"))
+    assertTrue("Mid-sentence flowing continuation must NOT inject PAGE_BREAK", mergedFlow.layout.blocks.none { it.type == "PAGE_BREAK" })
+    val imgBlock = mergedFlow.layout.blocks.first { it.type == "IMAGE" }
     assertEquals("Chunk-2 relative pageIndex 1 with offset 2 must map to page 3", 3, imgBlock.pageIndex)
+
+    // 2. Independent invoice/form pages (signature -> new TITLE): MUST inject PAGE_BREAK
+    val inv1 =
+      AiAnalysisResult(
+        layout = DocumentLayout(blocks = listOf(DocumentBlock(type = "TWO_COLUMN", rightLines = listOf("Người bán hàng")))),
+      )
+    val inv2 =
+      AiAnalysisResult(
+        layout = DocumentLayout(blocks = listOf(DocumentBlock(type = "TITLE", text = "PHIẾU XUẤT KHO"))),
+      )
+    val mergedInvoices = com.scanai.app.data.remote.ScanAiApiClient.mergeChunkResults(listOf(0 to inv1, 1 to inv2))
+    assertTrue("Independent invoice pages MUST inject PAGE_BREAK between pages", mergedInvoices.layout.blocks.any { it.type == "PAGE_BREAK" })
   }
 
   @Test

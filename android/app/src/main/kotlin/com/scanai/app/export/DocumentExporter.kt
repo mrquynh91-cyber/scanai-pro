@@ -1131,10 +1131,12 @@ $sheetTags
       val xMaxNorm = max(bbox[1], bbox[3]).coerceIn(0, 1000)
       if (yMaxNorm - yMinNorm < 12 || xMaxNorm - xMinNorm < 12) return null
 
-      // Add ~3.2% horizontal / 2.8% vertical safety margin for normal figures & technical diagrams
-      // so outer callout numbers (1, 2, 3, 4, 5, 6) and arrow labels around diagrams are NEVER clipped!
-      val padX = (bw * 0.032f).roundToInt()
-      val padY = (bh * 0.028f).roundToInt()
+      // Use tight 0.8% padding for signatures/stamps & compact barcodes (height < 22% of page)
+      // so crops NEVER bleed into adjacent printed lines (e.g. "PHIẾU XUẤT KHO", "Người bán hàng").
+      // Keep 2.5% padding for larger technical diagrams/figures so callout labels stay intact.
+      val isCompactElement = isolateColoredStamp || (yMaxNorm - yMinNorm) < 220
+      val padX = (bw * if (isCompactElement) 0.008f else 0.025f).roundToInt()
+      val padY = (bh * if (isCompactElement) 0.008f else 0.022f).roundToInt()
       val x0 = ((xMinNorm / 1000f) * bw - padX).roundToInt().coerceIn(0, bw - 2)
       val y0 = ((yMinNorm / 1000f) * bh - padY).roundToInt().coerceIn(0, bh - 2)
       val x1 = ((xMaxNorm / 1000f) * bw + padX).roundToInt().coerceIn(x0 + 1, bw)
@@ -1183,7 +1185,41 @@ $sheetTags
         }
       }
 
-      val finalBmp = isolatedBmp ?: android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      val rawFinal = isolatedBmp ?: android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
+      // When cropping a black-ink signature or barcode (no colored stamp isolated), whiten any
+      // yellowish/gray scanned paper background to pure #FFFFFF so it blends seamlessly in Word!
+      val finalBmp =
+        if (isolatedBmp == null && (isolateColoredStamp || (yMaxNorm - yMinNorm) < 220)) {
+          val w = rawFinal.width
+          val h = rawFinal.height
+          val px = IntArray(w * h)
+          rawFinal.getPixels(px, 0, w, 0, 0, w, h)
+          for (i in px.indices) {
+            val c = px[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val luma = (r * 77 + g * 150 + b * 29) shr 8
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            val sat = maxC - minC
+            if (luma >= 195 && sat < 45) {
+              px[i] = 0xFFFFFFFF.toInt()
+            } else if (luma >= 165 && sat < 35) {
+              val t = (luma - 165) / 30f
+              val nr = (r + (255 - r) * t).roundToInt().coerceIn(0, 255)
+              val ng = (g + (255 - g) * t).roundToInt().coerceIn(0, 255)
+              val nb = (b + (255 - b) * t).roundToInt().coerceIn(0, 255)
+              px[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+          }
+          val whitened = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+          whitened.setPixels(px, 0, w, 0, 0, w, h)
+          if (rawFinal !== bmp) rawFinal.recycle()
+          whitened
+        } else {
+          rawFinal
+        }
       try {
         val baos = java.io.ByteArrayOutputStream()
         finalBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
@@ -1602,8 +1638,8 @@ $sheetTags
                   italic = block.italic,
                   underline = block.underline,
                   fontFamily = fontFamily,
-                  indentLeftDxa = 320,
-                  spaceAfter = 60,
+                  indentLeftDxa = 280,
+                  spaceAfter = 35,
                   textColor = block.textColor,
                 )
               )
@@ -1656,7 +1692,7 @@ $sheetTags
                     italic = true,
                     fontFamily = fontFamily,
                     spaceBefore = 20,
-                    spaceAfter = 80,
+                    spaceAfter = 45,
                   )
                 )
               }
@@ -1700,7 +1736,7 @@ $sheetTags
                     italic = block.italic,
                     underline = block.underline,
                     fontFamily = fontFamily,
-                    spaceAfter = 80,
+                    spaceAfter = 45,
                     firstLineIndentDxa = if (block.firstLineIndent) 567 else 0,
                     textColor = block.textColor,
                     borderColor = block.borderColor,
@@ -1951,9 +1987,9 @@ $sheetTags
 
       val sectPr =
         if (landscape) {
-          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="1020" w:bottom="850" w:left="1020" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="640" w:right="860" w:bottom="640" w:left="860" w:header="480" w:footer="480" w:gutter="0"/></w:sectPr>"""
         } else {
-          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="850" w:right="960" w:bottom="850" w:left="1300" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="640" w:right="860" w:bottom="640" w:left="980" w:header="480" w:footer="480" w:gutter="0"/></w:sectPr>"""
         }
 
       val documentXml = buildString {
