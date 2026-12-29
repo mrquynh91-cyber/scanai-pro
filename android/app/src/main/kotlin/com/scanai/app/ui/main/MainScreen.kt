@@ -295,7 +295,7 @@ fun MainScreen(
     val options =
       GmsDocumentScannerOptions.Builder()
         .setGalleryImportAllowed(true)
-        .setPageLimit(20)
+        .setPageLimit(30)
         .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
         .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
         .build()
@@ -306,7 +306,7 @@ fun MainScreen(
         idCardAiScannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
       }
       .addOnFailureListener {
-        launchDirectCameraScan(batchMode = false)
+        openMultiPageScanner()
       }
   }
 
@@ -416,7 +416,7 @@ fun MainScreen(
           colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
           actions = {
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
-              IconButton(onClick = { openMultiPageScanner() }) {
+              IconButton(onClick = { launchGoogleAiDocScanner() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Quét thêm trang bằng AI")
               }
               Box {
@@ -529,9 +529,9 @@ fun MainScreen(
             ScanTabContent(
               uiState = uiState,
               viewModel = viewModel,
-              onDirectCameraClick = { openMultiPageScanner() },
+              onDirectCameraClick = { launchGoogleAiDocScanner() },
               onGoogleAiScanClick = { launchGoogleAiDocScanner() },
-              onMlKitScanClick = { openMultiPageScanner() },
+              onMlKitScanClick = { launchGoogleAiDocScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
               onImportLinkClick = {
                 importLinkInitialText = ""
@@ -1163,7 +1163,7 @@ private fun EmptyScanHero(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(
-          onClick = onDirectCameraClick,
+          onClick = onGoogleAiScanClick,
           modifier = Modifier.fillMaxWidth().height(54.dp),
           shape = RoundedCornerShape(14.dp),
         ) {
