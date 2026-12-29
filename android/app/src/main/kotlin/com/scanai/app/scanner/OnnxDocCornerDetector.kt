@@ -31,6 +31,8 @@ object OnnxDocCornerDetector {
   @Volatile private var inputName: String = "img"
   @Volatile private var initAttempted = false
 
+  fun isSessionReady(): Boolean = ortSession != null
+
   private fun ensureSession(context: Context): OrtSession? {
     ortSession?.let { return it }
     if (initAttempted) return null

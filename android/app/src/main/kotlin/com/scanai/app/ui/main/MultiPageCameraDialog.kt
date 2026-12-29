@@ -176,6 +176,7 @@ fun MultiPageCameraDialog(
 
   val captureBusyFlag = remember { AtomicBoolean(false) }
   val autoCaptureEnabledFlag = remember { AtomicBoolean(initialAutoCapture) }
+  val aiDocPresentFlag = remember { AtomicBoolean(false) }
   val stateMachine = remember { AutoCaptureStateMachine() }
   val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
   val cropExecutor = remember { Executors.newSingleThreadExecutor() }
@@ -402,38 +403,6 @@ fun MultiPageCameraDialog(
                             val shouldRunAuto = autoCaptureEnabledFlag.get() && nowMs - lastAnalyzedMs >= 120L
                             val shouldRunCorners = !captureBusyFlag.get() && nowMs - lastCornerMs >= 180L
 
-                            if (shouldRunAuto) {
-                              lastAnalyzedMs = nowMs
-                              val metrics = extractFrameMetrics(imageProxy)
-                              val decision =
-                                stateMachine.onFrame(
-                                  metrics = metrics,
-                                  nowMs = nowMs,
-                                  isCaptureBusy = captureBusyFlag.get(),
-                                )
-                              mainExecutor.execute {
-                                if (autoCaptureEnabledFlag.get()) {
-                                  autoPhase = decision.phase
-                                  holdProgress = decision.holdProgress
-                                  if (!captureBusyFlag.get()) {
-                                    statusHint =
-                                      if (
-                                        decision.phase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE &&
-                                          capturedUris.isNotEmpty() &&
-                                          !decision.hintText.contains("đã chụp")
-                                      ) {
-                                        "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
-                                      } else {
-                                        decision.hintText
-                                      }
-                                  }
-                                  if (decision.shouldCapture) {
-                                    captureOnePage(fromAuto = true)
-                                  }
-                                }
-                              }
-                            }
-
                             if (shouldRunCorners) {
                               lastCornerMs = nowMs
                               val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 256)
@@ -441,11 +410,16 @@ fun MultiPageCameraDialog(
                                 if (rgbData != null) {
                                   val (rgb, rw, rh) = rgbData
                                   runCatching {
-                                    (OnnxDocCornerDetector.detectCornersFromPixels(context, rgb, rw, rh)
-                                      ?: LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh))
-                                      ?.corners
+                                    val aiRes = OnnxDocCornerDetector.detectCornersFromPixels(context, rgb, rw, rh)
+                                    if (OnnxDocCornerDetector.isSessionReady()) {
+                                      aiDocPresentFlag.set(aiRes != null)
+                                      aiRes?.corners
+                                    } else {
+                                      LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh)?.corners
+                                    }
                                   }.getOrNull()
                                 } else {
+                                  if (OnnxDocCornerDetector.isSessionReady()) aiDocPresentFlag.set(false)
                                   null
                                 }
                               mainExecutor.execute {
@@ -479,6 +453,50 @@ fun MultiPageCameraDialog(
                                   cornerMissCount++
                                   if (cornerMissCount >= 3) {
                                     liveCorners = null
+                                  }
+                                }
+                              }
+                            }
+
+                            if (shouldRunAuto) {
+                              lastAnalyzedMs = nowMs
+                              val rawMetrics = extractFrameMetrics(imageProxy)
+                              // When Deep Learning AI is active and sees NO document (e.g. empty table,
+                              // slipper/foot, wall), gate AutoCapture so it NEVER false-triggers!
+                              val metrics =
+                                if (OnnxDocCornerDetector.isSessionReady() && !aiDocPresentFlag.get()) {
+                                  rawMetrics.copy(
+                                    whitePaperFraction = 0f,
+                                    textEdgeCount = 0,
+                                    smoothWhiteFraction = 0f,
+                                  )
+                                } else {
+                                  rawMetrics
+                                }
+                              val decision =
+                                stateMachine.onFrame(
+                                  metrics = metrics,
+                                  nowMs = nowMs,
+                                  isCaptureBusy = captureBusyFlag.get(),
+                                )
+                              mainExecutor.execute {
+                                if (autoCaptureEnabledFlag.get()) {
+                                  autoPhase = decision.phase
+                                  holdProgress = decision.holdProgress
+                                  if (!captureBusyFlag.get()) {
+                                    statusHint =
+                                      if (
+                                        decision.phase == AutoCapturePhase.WAITING_FOR_NEXT_PAGE &&
+                                          capturedUris.isNotEmpty() &&
+                                          !decision.hintText.contains("đã chụp")
+                                      ) {
+                                        "✓ Đã chụp trang ${capturedUris.size} • Đổi sang tờ tiếp theo..."
+                                      } else {
+                                        decision.hintText
+                                      }
+                                  }
+                                  if (decision.shouldCapture) {
+                                    captureOnePage(fromAuto = true)
                                   }
                                 }
                               }
