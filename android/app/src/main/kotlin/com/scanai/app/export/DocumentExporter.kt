@@ -1120,12 +1120,13 @@ $sheetTags
       val maxC = max(r, max(g, b))
       val minC = min(r, min(g, b))
       val chroma = maxC - minC
-      val luma = (r * 77 + g * 150 + b * 29) shr 8
-      // Reject pale yellow/cream scanned paper (R≈G > B, high luma) so yellowed paper NEVER fools
-      // the stamp detector into thinking the whole background is colored ink!
-      val isPaleYellowPaper = luma >= 190 && r >= b + 10 && g >= b + 10 && abs(r - g) <= 26
-      // Red/crimson stamp or blue/navy/indigo/violet/green pen ink (captures faint/dark-blue strokes while rejecting gray/black print & yellow paper)
-      if (!isPaleYellowPaper && chroma >= 20 && minC < 230) {
+      // Explicit true-color hue check (red/crimson stamp, blue/navy/indigo/violet pen, or green stamp).
+      // Completely rejects warm yellow/cream scanned paper AND yellowish anti-alias fringes around
+      // black printed text or black-ink signatures so monochrome signatures stay 100% unbroken!
+      val isRedInk = r - g >= 26 && r - b >= 30
+      val isBlueVioletInk = b - r >= 22 && b - g >= 12
+      val isGreenInk = g - r >= 24 && g - b >= 24
+      if ((isRedInk || isBlueVioletInk || isGreenInk) && chroma >= 22 && minC < 225) {
         colored[i] = true
         coloredCount++
       }
@@ -1297,11 +1298,13 @@ $sheetTags
           whitened.setPixels(px, 0, w, 0, 0, w, h)
           if (rawFinal !== bmp) rawFinal.recycle()
 
-          // For monochrome signatures (isolateColoredStamp == true), split into vertical ink bands
-          // separated by >= 6 pure-white rows. If printed header/footer text ("Người bán hàng",
+          // For monochrome signatures AND compact barcode strips (height < 22% of page),
+          // split into vertical ink bands separated by >= 5 pure-white rows.
+          // If neighboring printed lines ("PHIẾU XUẤT KHO KIÊM", "Khách hàng:", "Người bán hàng",
           // "Đinh Văn Quynh") leaked into the top/bottom of Gemini's bbox, keep ONLY the tallest
-          // signature band!
-          if (isolateColoredStamp && h >= 40) {
+          // main band (the barcode bars or handwritten signature flourish)!
+          val shouldAutoTrimBands = isolateColoredStamp || (yMaxNorm - yMinNorm) < 220
+          if (shouldAutoTrimBands && h >= 36) {
             val bands = mutableListOf<IntArray>()
             var bStart = -1
             var whiteGap = 0
@@ -1312,7 +1315,7 @@ $sheetTags
                 whiteGap = 0
               } else if (bStart >= 0) {
                 whiteGap++
-                if (whiteGap >= 6) {
+                if (whiteGap >= 5) {
                   bands.add(intArrayOf(bStart, y - whiteGap))
                   bStart = -1
                   whiteGap = 0
@@ -1323,7 +1326,7 @@ $sheetTags
             if (bands.size >= 2) {
               val tallest = bands.maxByOrNull { it[1] - it[0] }!!
               val tallestH = tallest[1] - tallest[0] + 1
-              if (tallestH >= (h * 0.32f).toInt() && tallestH < (h * 0.88f).toInt()) {
+              if (tallestH >= (h * 0.28f).toInt() && tallestH < (h * 0.88f).toInt()) {
                 val ty0 = (tallest[0] - 4).coerceAtLeast(0)
                 val ty1 = (tallest[1] + 4).coerceAtMost(h - 1)
                 val trimmed = android.graphics.Bitmap.createBitmap(whitened, 0, ty0, w, ty1 - ty0 + 1)
