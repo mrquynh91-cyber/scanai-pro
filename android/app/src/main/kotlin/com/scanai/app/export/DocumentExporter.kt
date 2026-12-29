@@ -22,6 +22,7 @@ import com.scanai.app.data.model.MeetingAnalysisResult
 import com.scanai.app.data.model.ScannedPage
 import com.scanai.app.data.model.SlideData
 import com.scanai.app.data.model.TableData
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -445,16 +446,53 @@ object DocumentExporter {
       else if (data.tables.isNotEmpty()) "Arial"
       else "Times New Roman"
 
-    // Respect the user's "Bản gốc OCR" (useCorrectedText = false) choice while preserving full
-    // structured layout (2-column header/footer, stamps, signatures) whenever no AI text rewrite
-    // occurred (e.g. Chuyển Word nhanh where extractedText == correctedText)!
+    // Preserve full structured layout (tables, 2-column headers/signatures, barcodes, page breaks)
+    // for BOTH "Word đã sửa AI" and "Word nguyên gốc"!
+    // Only fall back to plain `extractedText` if there are no rich structured blocks AND the text
+    // was substantially rewritten (legacy text-only case). When keeping structured blocks with
+    // `useCorrectedText = false`, revert any exact AI spelling suggestions back to original OCR.
     val sameOriginalAndCorrected =
       data.correctedText.isBlank() || data.extractedText.trim() == data.correctedText.trim()
-    if ((useCorrectedText || sameOriginalAndCorrected) && data.layout.blocks.isNotEmpty()) {
+    val hasRichStructuredBlocks =
+      data.layout.blocks.any { b ->
+        b.type.uppercase() in setOf("TABLE", "TWO_COLUMN", "MULTI_COLUMN", "IMAGE", "PAGE_BREAK")
+      }
+    if ((useCorrectedText || sameOriginalAndCorrected || hasRichStructuredBlocks) && data.layout.blocks.isNotEmpty()) {
+      val finalBlocks =
+        if (!useCorrectedText && data.auditReport.punctuationAndSpellingIssues.isNotEmpty()) {
+          val revertPairs =
+            data.auditReport.punctuationAndSpellingIssues
+              .mapNotNull { issue ->
+                val orig = issue.original.trim()
+                val sugg = issue.suggested.trim()
+                if (orig.isNotEmpty() && sugg.isNotEmpty() && orig != sugg) sugg to orig else null
+              }
+          if (revertPairs.isEmpty()) {
+            data.layout.blocks
+          } else {
+            fun revertText(s: String): String {
+              var out = s
+              revertPairs.forEach { (sugg, orig) ->
+                if (out.contains(sugg)) out = out.replace(sugg, orig)
+              }
+              return out
+            }
+            data.layout.blocks.map { b ->
+              b.copy(
+                text = revertText(b.text),
+                leftLines = b.leftLines.map(::revertText),
+                rightLines = b.rightLines.map(::revertText),
+                rows = b.rows.map { row -> row.map(::revertText) },
+              )
+            }
+          }
+        } else {
+          data.layout.blocks
+        }
       return DocumentLayout(
         orientation = if (isLandscape) "LANDSCAPE" else "PORTRAIT",
         fontFamily = fontFamily,
-        blocks = data.layout.blocks,
+        blocks = finalBlocks,
       )
     }
 
@@ -1203,10 +1241,10 @@ $sheetTags
             val maxC = max(r, max(g, b))
             val minC = min(r, min(g, b))
             val sat = maxC - minC
-            if (luma >= 195 && sat < 45) {
+            if (luma >= 180 && sat < 85) {
               px[i] = 0xFFFFFFFF.toInt()
-            } else if (luma >= 165 && sat < 35) {
-              val t = (luma - 165) / 30f
+            } else if (luma >= 152 && sat < 75) {
+              val t = (luma - 152) / 28f
               val nr = (r + (255 - r) * t).roundToInt().coerceIn(0, 255)
               val ng = (g + (255 - g) * t).roundToInt().coerceIn(0, 255)
               val nb = (b + (255 - b) * t).roundToInt().coerceIn(0, 255)
@@ -1332,7 +1370,7 @@ $sheetTags
     val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
     val layout = resolveDocumentLayout(data, pages, useCorrectedText)
     val isLandscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true)
-    val contentWidthDxa = if (isLandscape) 14570 else 9355
+    val contentWidthDxa = if (isLandscape) 15118 else 10186
     val fontFamily = layout.fontFamily
     val embeddedImages = mutableListOf<DocxEmbeddedImage>()
 
@@ -1604,6 +1642,14 @@ $sheetTags
                 )
               )
             }
+            val tableColCount = max(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0)
+            val tableSizeHalfPt =
+              when {
+                tableColCount >= 8 -> 16 // 8pt for wide 8-9 column tables so numbers/dates never wrap mid-word
+                tableColCount >= 6 -> 18 // 9pt for medium-wide tables
+                block.fontSizePt != 11 -> szHalf
+                else -> 19 // 9.5pt compact default for standard invoice/warranty tables
+              }
             append(
               docxTable(
                 headers = block.headers,
@@ -1616,7 +1662,7 @@ $sheetTags
                 borderColor = block.borderColor,
                 fillColor = block.fillColor,
                 textColor = block.textColor,
-                sizeHalfPt = if (block.fontSizePt != 11) szHalf else 20,
+                sizeHalfPt = tableSizeHalfPt,
               )
             )
           }
@@ -1655,18 +1701,25 @@ $sheetTags
               embeddedImages.add(DocxEmbeddedImage(rId, mediaName, pngBytes, cropW, cropH))
 
               val contentWidthEmu = contentWidthDxa.toLong() * 635L
+              val bboxHeightNorm =
+                if (block.bbox.size == 4) abs(block.bbox[2] - block.bbox[0]) else 300
+              val isCompactStrip = bboxHeightNorm < 180
               val bboxWidthPct =
                 if (block.bbox.size == 4) {
-                  ((max(block.bbox[1], block.bbox[3]) - min(block.bbox[1], block.bbox[3])) / 10).coerceIn(22, 95)
+                  ((max(block.bbox[1], block.bbox[3]) - min(block.bbox[1], block.bbox[3])) / 10).coerceIn(20, 95)
                 } else {
                   60
                 }
-              val effectivePct =
+              val rawEffectivePct =
                 if (block.widthPercent in 15..98) block.widthPercent else bboxWidthPct
+              val effectivePct =
+                if (isCompactStrip) min(rawEffectivePct, 36) else rawEffectivePct
               var widthEmu = (contentWidthEmu * effectivePct) / 100L
               var heightEmu =
                 (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
-              val maxHeightEmu = 7_200_000L // ~7.9 inches max so an image never overflows an A4 page
+              // Cap compact strips (barcodes, small headers/logos) to ~0.72 in so they never blow up
+              // an invoice page and push the signature onto a second page!
+              val maxHeightEmu = if (isCompactStrip) 660_000L else 6_800_000L
               if (heightEmu > maxHeightEmu) {
                 val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
                 heightEmu = maxHeightEmu
@@ -1987,9 +2040,9 @@ $sheetTags
 
       val sectPr =
         if (landscape) {
-          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="640" w:right="860" w:bottom="640" w:left="860" w:header="480" w:footer="480" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
         } else {
-          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="640" w:right="860" w:bottom="640" w:left="980" w:header="480" w:footer="480" w:gutter="0"/></w:sectPr>"""
+          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
         }
 
       val documentXml = buildString {
@@ -2271,13 +2324,13 @@ $sheetTags
     val aspect = cropW.toDouble() / max(1, cropH).toDouble()
     val colPct =
       when {
-        aspect >= 1.35 -> 90
-        aspect >= 1.15 -> 74
-        else -> 56
+        aspect >= 1.35 -> 72
+        aspect >= 1.15 -> 60
+        else -> 48
       }
     var widthEmu = (colWidthEmu * colPct) / 100L
     var heightEmu = (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
-    val maxHeightEmu = 2_400_000L // ~2.6 inches max inside signature cell
+    val maxHeightEmu = 960_000L // ~1.05 inches max inside signature cell so signatures never spill onto page 2!
     if (heightEmu > maxHeightEmu) {
       val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
       heightEmu = maxHeightEmu
@@ -2464,7 +2517,7 @@ $sheetTags
       append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
       append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
       append("</w:tblBorders>")
-      append("<w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/></w:tblCellMar>")
+      append("<w:tblCellMar><w:top w:w=\"36\" w:type=\"dxa\"/><w:left w:w=\"75\" w:type=\"dxa\"/><w:bottom w:w=\"36\" w:type=\"dxa\"/><w:right w:w=\"75\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid>")
       columnWidthsDxa.forEach { w -> append("<w:gridCol w:w=\"$w\"/>") }
@@ -2583,7 +2636,9 @@ $sheetTags
         append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$innerColor\"/>")
       }
       append("</w:tblBorders>")
-      append("<w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/></w:tblCellMar>")
+      val cellPadV = if (colCount >= 7 || allRows.size >= 10) 24 else 36
+      val cellPadH = if (colCount >= 7) 45 else 75
+      append("<w:tblCellMar><w:top w:w=\"$cellPadV\" w:type=\"dxa\"/><w:left w:w=\"$cellPadH\" w:type=\"dxa\"/><w:bottom w:w=\"$cellPadV\" w:type=\"dxa\"/><w:right w:w=\"$cellPadH\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid>")
       colWidths.forEach { w -> append("<w:gridCol w:w=\"$w\"/>") }
