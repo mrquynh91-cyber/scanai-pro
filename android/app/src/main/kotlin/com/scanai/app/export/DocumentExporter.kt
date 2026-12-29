@@ -1120,13 +1120,18 @@ $sheetTags
       val maxC = max(r, max(g, b))
       val minC = min(r, min(g, b))
       val chroma = maxC - minC
-      // Red/crimson stamp or blue/navy/indigo/violet/green pen ink (captures faint/dark-blue strokes while rejecting gray/black print)
-      if (chroma >= 16 && minC < 240) {
+      val luma = (r * 77 + g * 150 + b * 29) shr 8
+      // Reject pale yellow/cream scanned paper (R≈G > B, high luma) so yellowed paper NEVER fools
+      // the stamp detector into thinking the whole background is colored ink!
+      val isPaleYellowPaper = luma >= 190 && r >= b + 10 && g >= b + 10 && abs(r - g) <= 26
+      // Red/crimson stamp or blue/navy/indigo/violet/green pen ink (captures faint/dark-blue strokes while rejecting gray/black print & yellow paper)
+      if (!isPaleYellowPaper && chroma >= 20 && minC < 230) {
         colored[i] = true
         coloredCount++
       }
     }
-    if (coloredCount < max(25, (total * 0.002f).toInt())) return null
+    // A real stamp/signature covers 0.2%..45% of the expanded box; >45% means tinted paper background!
+    if (coloredCount < max(25, (total * 0.002f).toInt()) || coloredCount > (total * 0.45f).toInt()) return null
 
     // 3px dilation halo so anti-aliased edges and thin dark-blue pen strokes stay 100% continuous
     val keep = BooleanArray(total)
@@ -1246,36 +1251,93 @@ $sheetTags
 
       val rawFinal = isolatedBmp ?: android.graphics.Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
       // When cropping a black-ink signature or barcode (no colored stamp isolated), whiten any
-      // yellowish/gray scanned paper background to pure #FFFFFF so it blends seamlessly in Word!
+      // yellowish/gray scanned paper background to pure #FFFFFF, reject empty white boxes,
+      // and auto-strip detached thin printed label lines ("Người bán hàng", "Đinh Văn Quynh")
+      // above/below monochrome signatures!
       val finalBmp =
         if (isolatedBmp == null && (isolateColoredStamp || (yMaxNorm - yMinNorm) < 220)) {
           val w = rawFinal.width
           val h = rawFinal.height
           val px = IntArray(w * h)
           rawFinal.getPixels(px, 0, w, 0, 0, w, h)
-          for (i in px.indices) {
-            val c = px[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            val luma = (r * 77 + g * 150 + b * 29) shr 8
-            val maxC = max(r, max(g, b))
-            val minC = min(r, min(g, b))
-            val sat = maxC - minC
-            if (luma >= 180 && sat < 85) {
-              px[i] = 0xFFFFFFFF.toInt()
-            } else if (luma >= 152 && sat < 75) {
-              val t = (luma - 152) / 28f
-              val nr = (r + (255 - r) * t).roundToInt().coerceIn(0, 255)
-              val ng = (g + (255 - g) * t).roundToInt().coerceIn(0, 255)
-              val nb = (b + (255 - b) * t).roundToInt().coerceIn(0, 255)
-              px[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+          var inkCount = 0
+          val rowInk = IntArray(h)
+          for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+              val i = rowOff + x
+              val c = px[i]
+              val r = (c shr 16) and 0xFF
+              val g = (c shr 8) and 0xFF
+              val b = c and 0xFF
+              val luma = (r * 77 + g * 150 + b * 29) shr 8
+              val maxC = max(r, max(g, b))
+              val minC = min(r, min(g, b))
+              val sat = maxC - minC
+              if (luma >= 180 && sat < 85) {
+                px[i] = 0xFFFFFFFF.toInt()
+              } else if (luma >= 152 && sat < 75) {
+                val t = (luma - 152) / 28f
+                val nr = (r + (255 - r) * t).roundToInt().coerceIn(0, 255)
+                val ng = (g + (255 - g) * t).roundToInt().coerceIn(0, 255)
+                val nb = (b + (255 - b) * t).roundToInt().coerceIn(0, 255)
+                px[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+              } else {
+                inkCount++
+                rowInk[y]++
+              }
             }
+          }
+          // Reject completely blank/empty signature placeholders (< 0.25% ink)
+          if (inkCount < max(20, (w * h * 0.0025f).toInt())) {
+            if (rawFinal !== bmp) rawFinal.recycle()
+            return null
           }
           val whitened = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
           whitened.setPixels(px, 0, w, 0, 0, w, h)
           if (rawFinal !== bmp) rawFinal.recycle()
-          whitened
+
+          // For monochrome signatures (isolateColoredStamp == true), split into vertical ink bands
+          // separated by >= 6 pure-white rows. If printed header/footer text ("Người bán hàng",
+          // "Đinh Văn Quynh") leaked into the top/bottom of Gemini's bbox, keep ONLY the tallest
+          // signature band!
+          if (isolateColoredStamp && h >= 40) {
+            val bands = mutableListOf<IntArray>()
+            var bStart = -1
+            var whiteGap = 0
+            val minRowInk = max(2, (w * 0.004f).toInt())
+            for (y in 0 until h) {
+              if (rowInk[y] >= minRowInk) {
+                if (bStart < 0) bStart = y
+                whiteGap = 0
+              } else if (bStart >= 0) {
+                whiteGap++
+                if (whiteGap >= 6) {
+                  bands.add(intArrayOf(bStart, y - whiteGap))
+                  bStart = -1
+                  whiteGap = 0
+                }
+              }
+            }
+            if (bStart >= 0) bands.add(intArrayOf(bStart, h - 1))
+            if (bands.size >= 2) {
+              val tallest = bands.maxByOrNull { it[1] - it[0] }!!
+              val tallestH = tallest[1] - tallest[0] + 1
+              if (tallestH >= (h * 0.32f).toInt() && tallestH < (h * 0.88f).toInt()) {
+                val ty0 = (tallest[0] - 4).coerceAtLeast(0)
+                val ty1 = (tallest[1] + 4).coerceAtMost(h - 1)
+                val trimmed = android.graphics.Bitmap.createBitmap(whitened, 0, ty0, w, ty1 - ty0 + 1)
+                whitened.recycle()
+                trimmed
+              } else {
+                whitened
+              }
+            } else {
+              whitened
+            }
+          } else {
+            whitened
+          }
         } else {
           rawFinal
         }
