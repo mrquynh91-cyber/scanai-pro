@@ -107,6 +107,7 @@ import com.scanai.app.scanner.AutoCaptureStateMachine
 import com.scanai.app.scanner.DuplicatePageDetector
 import com.scanai.app.scanner.LichAmDocScannerEngine
 import com.scanai.app.scanner.NormPoint
+import com.scanai.app.scanner.OnnxDocCornerDetector
 import com.scanai.app.scanner.PageContentFingerprint
 import java.io.File
 import java.io.FileOutputStream
@@ -435,12 +436,14 @@ fun MultiPageCameraDialog(
 
                             if (shouldRunCorners) {
                               lastCornerMs = nowMs
-                              val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 240)
+                              val rgbData = extractDownsampledRgbForCorners(imageProxy, maxDim = 256)
                               val detected =
                                 if (rgbData != null) {
                                   val (rgb, rw, rh) = rgbData
                                   runCatching {
-                                    LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh)?.corners
+                                    (OnnxDocCornerDetector.detectCornersFromPixels(context, rgb, rw, rh)
+                                      ?: LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh))
+                                      ?.corners
                                   }.getOrNull()
                                 } else {
                                   null

@@ -2,6 +2,8 @@ package com.scanai.app.scanner
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -641,6 +643,56 @@ class LichAmDocScannerGuardsTest {
     val repaired = LichAmDocScannerEngine.repairDogEaredCorner(dented, imgW, imgH)
     assertEquals(120f / imgW, repaired[0].x, 0.01f)
     assertEquals(-80f / imgH, repaired[0].y, 0.01f)
+  }
+
+  @Test
+  fun onnxHeatmapExtractorLocatesDiagonalFourCornersWithSubpixelAccuracy() {
+    val hmW = 64
+    val hmH = 64
+    val plane = hmW * hmH
+    val heatmaps = FloatArray(4 * plane)
+    // Tilted diagonal sheet corners in 64x64 heatmap space
+    val targets =
+      arrayOf(
+        14 to 8, // TL
+        54 to 16, // TR
+        46 to 56, // BR
+        6 to 48, // BL
+      )
+    for (ch in 0 until 4) {
+      val (tx, ty) = targets[ch]
+      val base = ch * plane
+      for (dy in -2..2) {
+        for (dx in -2..2) {
+          val x = tx + dx
+          val y = ty + dy
+          val d2 = dx * dx + dy * dy
+          val v = if (d2 == 0) 0.92f else if (d2 <= 2) 0.65f else 0.35f
+          heatmaps[base + y * hmW + x] = v
+        }
+      }
+    }
+
+    val res = OnnxDocCornerDetector.extractCornersFromHeatmaps(heatmaps, hmW, hmH, imgW = 1000, imgH = 1400)
+    assertNotNull("Expected valid 4-corner detection from ONNX heatmaps", res)
+    assertEquals((14.5f / 64f), res!!.corners[0].x, 0.015f)
+    assertEquals((8.5f / 64f), res.corners[0].y, 0.015f)
+    assertEquals((54.5f / 64f), res.corners[1].x, 0.015f)
+    assertEquals((16.5f / 64f), res.corners[1].y, 0.015f)
+    assertEquals((46.5f / 64f), res.corners[2].x, 0.015f)
+    assertEquals((56.5f / 64f), res.corners[2].y, 0.015f)
+    assertEquals((6.5f / 64f), res.corners[3].x, 0.015f)
+    assertEquals((48.5f / 64f), res.corners[3].y, 0.015f)
+    assertTrue("Expected high AI confidence >= 0.85", res.confidence >= 0.85f)
+  }
+
+  @Test
+  fun onnxHeatmapExtractorReturnsNullWhenCornerConfidenceIsLow() {
+    val hmW = 64
+    val hmH = 64
+    val heatmaps = FloatArray(4 * hmW * hmH) { 0.12f }
+    val res = OnnxDocCornerDetector.extractCornersFromHeatmaps(heatmaps, hmW, hmH, imgW = 1000, imgH = 1400)
+    assertNull("Empty/low-confidence heatmap must return null (no false capture)", res)
   }
 
   @Test

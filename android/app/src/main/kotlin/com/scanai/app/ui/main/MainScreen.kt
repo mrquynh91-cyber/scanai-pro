@@ -416,7 +416,7 @@ fun MainScreen(
           colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
           actions = {
             if (uiState.currentTab == AppBottomTab.SCAN && uiState.hasAnyDocument) {
-              IconButton(onClick = { launchGoogleAiDocScanner() }) {
+              IconButton(onClick = { openMultiPageScanner() }) {
                 Icon(Icons.Default.AddAPhoto, contentDescription = "Quét thêm trang bằng AI")
               }
               Box {
@@ -529,9 +529,9 @@ fun MainScreen(
             ScanTabContent(
               uiState = uiState,
               viewModel = viewModel,
-              onDirectCameraClick = { launchGoogleAiDocScanner() },
-              onGoogleAiScanClick = { launchGoogleAiDocScanner() },
-              onMlKitScanClick = { launchGoogleAiDocScanner() },
+              onDirectCameraClick = { openMultiPageScanner() },
+              onGoogleAiScanClick = { openMultiPageScanner() },
+              onMlKitScanClick = { openMultiPageScanner() },
               onOpenFileClick = { launchDocumentFilePicker() },
               onImportLinkClick = {
                 importLinkInitialText = ""

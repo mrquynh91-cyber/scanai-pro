@@ -32,3 +32,7 @@
 -keep class androidx.camera.lifecycle.** { *; }
 -keep class androidx.camera.view.** { *; }
 -keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }
+
+# Keep ONNX Runtime Android JNI classes for on-device Deep Learning document corner detection
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

@@ -23,8 +23,8 @@ fun readConfig(name: String, defaultValue: String = ""): String {
   return readRawConfig(name, defaultValue).replace("\"", "\\\"")
 }
 
-val appVersionName = readConfig("APP_VERSION_NAME", "1.2.73")
-val appVersionCode = readConfig("APP_VERSION_CODE", "90").toIntOrNull() ?: 90
+val appVersionName = readConfig("APP_VERSION_NAME", "1.2.74")
+val appVersionCode = readConfig("APP_VERSION_CODE", "91").toIntOrNull() ?: 91
 
 android {
   namespace = "com.scanai.app"
@@ -168,6 +168,9 @@ dependencies {
   implementation(libs.androidx.camera.camera2)
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
+
+  // On-Device Deep Learning Document 4-Corner Detector (DocAligner PP-LCNet100 ONNX, 16KB aligned)
+  implementation(libs.onnxruntime.android)
 
   // Networking & Serialization for Encrypted Gemini Backend
   implementation(libs.okhttp)

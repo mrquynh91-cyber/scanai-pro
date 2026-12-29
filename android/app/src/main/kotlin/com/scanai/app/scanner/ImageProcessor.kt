@@ -54,7 +54,11 @@ object ImageProcessor {
     withContext(Dispatchers.IO) {
       val bitmap = decodeSafeBitmap(originalPath, maxDim = 4200)
       try {
-        val detected = if (skipAutoCrop) null else LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
+        val detected =
+          if (skipAutoCrop) null
+          else
+            OnnxDocCornerDetector.detectCorners(context, bitmap)
+              ?: LichAmDocScannerEngine.detectPaperCornersCV(bitmap)
         val validDetected = detected?.takeIf { it.confidence >= 0.45f }
         val useAutoCrop = validDetected != null
         val corners = validDetected?.corners ?: LichAmDocScannerEngine.DEFAULT_FULL_CORNERS
@@ -135,7 +139,9 @@ object ImageProcessor {
         originalPaths.map { path ->
           val smallBmp = decodeSafeBitmap(path, maxDim = 640)
           try {
-            val detected = LichAmDocScannerEngine.detectPaperCornersCV(smallBmp)
+            val detected =
+              OnnxDocCornerDetector.detectCorners(context, smallBmp)
+                ?: LichAmDocScannerEngine.detectPaperCornersCV(smallBmp)
             val valid = detected?.takeIf { it.confidence >= 0.45f }
             if (valid != null) {
               BatchCornerCandidate(
