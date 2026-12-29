@@ -559,6 +559,46 @@ class LichAmDocScannerGuardsTest {
   }
 
   @Test
+  fun cleanBlackScanBordersWipesLargeStripedWoodGrainCornerWedgeWhilePreservingText() {
+    val w = 400
+    val h = 560
+    val finalL = FloatArray(w * h) { 255f }
+
+    // Large top-left dog-eared corner exposing striped wood-grain table (27% wide x 25% tall)
+    // with 4px white gaps between dark wood-grain streaks (matches user's v1.2.70 Pages 2, 4, 8).
+    val maxX = (w * 0.27f).toInt()
+    val maxY = (h * 0.25f).toInt()
+    for (y in 0..maxY) {
+      val rowMaxX = ((1f - y.toFloat() / maxY) * maxX).toInt()
+      for (x in 0..rowMaxX) {
+        val streak = ((x + y) % 8) < 4
+        if (streak) {
+          finalL[y * w + x] = 45f
+        }
+      }
+    }
+
+    // Real printed header text in the interior right outside the corner pocket
+    for (y in 180..188) {
+      for (x in 60..320) {
+        finalL[y * w + x] = 20f
+      }
+    }
+
+    val erased = LichAmDocScannerEngine.cleanBlackScanBorders(finalL, null, null, w, h)
+    assertTrue("Expected large wood-grain corner wedge to be wiped, got $erased", erased > 2000)
+
+    // Entire striped corner wedge (near corner + mid-wedge + far tip) must be snow-white #FFFFFF
+    assertEquals(255f, finalL[10 * w + 10], 0.01f)
+    assertEquals(255f, finalL[40 * w + 40], 0.01f)
+    assertEquals(255f, finalL[8 * w + 96], 0.01f)
+    assertEquals(255f, finalL[112 * w + 8], 0.01f)
+
+    // Real interior text must remain 100% intact
+    assertEquals(20f, finalL[184 * w + 120], 0.01f)
+  }
+
+  @Test
   fun autoCaptureYuvAcceptsWhiteAndPastelBlueReceiptsWhileRejectingKeyboardAndDarkDesk() {
     // 1. Neutral white paper -> accepted
     assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 205, chromaDist = 8.0))

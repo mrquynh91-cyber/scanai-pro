@@ -90,6 +90,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -319,6 +320,14 @@ fun MultiPageCameraDialog(
         dismissOnClickOutside = false,
       ),
   ) {
+    val dialogView = LocalView.current
+    DisposableEffect(dialogView) {
+      val prevKeepScreenOn = dialogView.keepScreenOn
+      dialogView.keepScreenOn = true
+      onDispose {
+        dialogView.keepScreenOn = prevKeepScreenOn
+      }
+    }
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
       if (cameraError == null) {
         AndroidView(
@@ -326,6 +335,7 @@ fun MultiPageCameraDialog(
           factory = { ctx ->
             val previewView =
               PreviewView(ctx).apply {
+                keepScreenOn = true
                 scaleType = PreviewView.ScaleType.FILL_CENTER
                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
               }

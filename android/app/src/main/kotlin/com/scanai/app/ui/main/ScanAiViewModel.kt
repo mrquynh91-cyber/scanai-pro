@@ -755,6 +755,92 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     )
   }
 
+  fun fixOrientationAllPages() {
+    val state = _uiState.value
+    val targetIndices =
+      state.pages.indices.filter { idx ->
+        val p = state.pages[idx]
+        p.orientationFixDegrees != 0 && !p.orientationWarningDismissed
+      }
+    if (targetIndices.isEmpty()) return
+
+    val currentIdx = state.selectedPageIndex.coerceIn(0, state.pages.lastIndex)
+    val orderedIndices = buildList {
+      if (currentIdx in targetIndices) add(currentIdx)
+      for (idx in targetIndices) if (idx != currentIdx) add(idx)
+    }
+    val ctx = getApplication<Application>()
+
+    viewModelScope.launch {
+      activeImageTasks.incrementAndGet()
+      _uiState.update {
+        it.copy(
+          isProcessingImage = true,
+          errorMessage = null,
+          statusMessage = "Đang xoay đúng chiều ${orderedIndices.size} trang bị ngược/ngang...",
+        )
+      }
+      var rotatedCount = 0
+      try {
+        for (idx in orderedIndices) {
+          val page = _uiState.value.pages.getOrNull(idx) ?: continue
+          val fixDeg = page.orientationFixDegrees
+          if (fixDeg == 0) continue
+          val newRot = (page.rotationDegrees + fixDeg) % 360
+          val res =
+            ImageProcessor.processPage(
+              context = ctx,
+              originalPath = page.originalPath,
+              corners = page.corners,
+              filterMode = page.filterMode,
+              rotationDegrees = newRot,
+              dewarpEnabled = page.dewarpEnabled,
+              strongDewarpEnabled = page.strongDewarpEnabled,
+              removeShadowEnabled = page.removeShadowEnabled,
+              removeFingersEnabled = page.removeFingersEnabled,
+              sharpenTextEnabled = page.sharpenTextEnabled,
+              manualDeg = page.manualDeg,
+              manualArch = page.manualArch,
+              manualTiltTop = page.manualTiltTop,
+            )
+          val updatedPage =
+            page.copy(
+              processedPath = res.processedPath,
+              rotationDegrees = newRot,
+              orientationFixDegrees = 0,
+              orientationWarningDismissed = true,
+              straightenSummary = res.straightenSummary,
+            )
+          _uiState.update { s ->
+            val mutable = s.pages.toMutableList()
+            if (idx in mutable.indices && mutable[idx].id == page.id) {
+              mutable[idx] = updatedPage
+            }
+            s.copy(pages = mutable)
+          }
+          rotatedCount++
+        }
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
+        _uiState.update {
+          it.copy(
+            isProcessingImage = remaining > 0,
+            statusMessage =
+              if (rotatedCount > 1) "Đã xoay đúng chiều tất cả $rotatedCount trang bị ngược/ngang."
+              else "Đã xoay đúng chiều trang bị ngược/ngang.",
+          )
+        }
+      } catch (e: Exception) {
+        val remaining = activeImageTasks.decrementAndGet().coerceAtLeast(0)
+        _uiState.update {
+          it.copy(
+            isProcessingImage = remaining > 0,
+            errorMessage = "Lỗi xoay trang hàng loạt: ${e.message}",
+          )
+        }
+      }
+    }
+  }
+
   private fun recomputeDuplicateFlags(pages: List<ScannedPage>): List<ScannedPage> {
     if (pages.size < 2) {
       return pages.map { it.copy(duplicateOfPageNumber = null, duplicateSimilarity = 0f) }

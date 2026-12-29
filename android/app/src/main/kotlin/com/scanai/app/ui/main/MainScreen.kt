@@ -743,6 +743,10 @@ private fun ScanTabContent(
             uiState.pages[idx].orientationFixDegrees != 0 &&
             !uiState.pages[idx].orientationWarningDismissed
         }
+      val misorientedPagesCount =
+        uiState.pages.count { page ->
+          page.orientationFixDegrees != 0 && !page.orientationWarningDismissed
+        }
 
       PagePreviewCard(
         imagePath = if (showOriginalPreview) currentPage.originalPath else currentPage.processedPath,
@@ -761,6 +765,7 @@ private fun ScanTabContent(
           if (currentPage.orientationWarningDismissed) 0 else currentPage.orientationFixDegrees,
         otherOrientationPageIndex = otherOrientIdx,
         otherOrientationFixDegrees = otherOrientIdx?.let { uiState.pages[it].orientationFixDegrees } ?: 0,
+        misorientedPagesCount = misorientedPagesCount,
         onToggleCompare = { showOriginalPreview = !showOriginalPreview },
         onAddMorePages = onGoogleAiScanClick,
         onQuickSavePdf = {
@@ -782,6 +787,7 @@ private fun ScanTabContent(
         onDelete = { viewModel.removeCurrentPage() },
         onDismissDuplicateWarning = { viewModel.dismissDuplicateWarningForCurrentPage() },
         onFixOrientation = { viewModel.fixOrientationCurrentPage() },
+        onFixAllOrientations = { viewModel.fixOrientationAllPages() },
         onDismissOrientationWarning = { viewModel.dismissOrientationWarningForCurrentPage() },
         onJumpToPage = { viewModel.selectPage(it) },
       )
@@ -1320,6 +1326,7 @@ private fun PagePreviewCard(
   orientationFixDegrees: Int = 0,
   otherOrientationPageIndex: Int? = null,
   otherOrientationFixDegrees: Int = 0,
+  misorientedPagesCount: Int = 0,
   onToggleCompare: () -> Unit,
   onAddMorePages: () -> Unit,
   onQuickSavePdf: () -> Unit,
@@ -1329,6 +1336,7 @@ private fun PagePreviewCard(
   onDelete: () -> Unit,
   onDismissDuplicateWarning: () -> Unit = {},
   onFixOrientation: () -> Unit = {},
+  onFixAllOrientations: () -> Unit = {},
   onDismissOrientationWarning: () -> Unit = {},
   onJumpToPage: (Int) -> Unit = {},
 ) {
@@ -1604,6 +1612,8 @@ private fun PagePreviewCard(
         val orientDesc =
           if (orientationFixDegrees == 180) "đang bị ngược mặt giấy (180°)"
           else "đang bị xoay ngang (${orientationFixDegrees}°)"
+        val extraSummary =
+          if (misorientedPagesCount > 1) " (tổng $misorientedPagesCount trang)" else ""
         Spacer(Modifier.height(8.dp))
         Surface(
           modifier = Modifier.fillMaxWidth(),
@@ -1613,31 +1623,65 @@ private fun PagePreviewCard(
         ) {
           Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Text(
-              text = "🔄 Cảnh báo: Trang ${currentIndex + 1} $orientDesc",
+              text = "🔄 Cảnh báo: Trang ${currentIndex + 1} $orientDesc$extraSummary",
               color = Color(0xFFBAE6FD),
               style = MaterialTheme.typography.labelMedium,
               fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              Button(
-                onClick = onFixOrientation,
-                enabled = !isProcessing,
-                shape = RoundedCornerShape(10.dp),
-                colors =
-                  ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF0284C7),
-                    contentColor = Color.White,
-                  ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-              ) {
-                Text("Xoay đúng chiều", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+              if (misorientedPagesCount > 1) {
+                Button(
+                  onClick = onFixAllOrientations,
+                  enabled = !isProcessing,
+                  shape = RoundedCornerShape(10.dp),
+                  colors =
+                    ButtonDefaults.buttonColors(
+                      containerColor = Color(0xFF0284C7),
+                      contentColor = Color.White,
+                    ),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                  Text(
+                    "Xoay tất cả ($misorientedPagesCount)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                  )
+                }
+                OutlinedButton(
+                  onClick = onFixOrientation,
+                  enabled = !isProcessing,
+                  shape = RoundedCornerShape(10.dp),
+                  border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                  Text(
+                    "Trang này",
+                    color = Color(0xFFBAE6FD),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                }
+              } else {
+                Button(
+                  onClick = onFixOrientation,
+                  enabled = !isProcessing,
+                  shape = RoundedCornerShape(10.dp),
+                  colors =
+                    ButtonDefaults.buttonColors(
+                      containerColor = Color(0xFF0284C7),
+                      contentColor = Color.White,
+                    ),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                  Text("Xoay đúng chiều", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                }
               }
               OutlinedButton(
                 onClick = onDismissOrientationWarning,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, Color(0xFF38BDF8)),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
               ) {
                 Text("Bỏ qua", color = Color(0xFFBAE6FD), style = MaterialTheme.typography.labelSmall)
               }
@@ -1646,6 +1690,14 @@ private fun PagePreviewCard(
         }
       } else if (otherOrientationPageIndex != null && otherOrientationFixDegrees != 0) {
         val shortDesc = if (otherOrientationFixDegrees == 180) "bị ngược mặt giấy" else "bị xoay ngang"
+        val bannerText =
+          if (misorientedPagesCount > 1) {
+            "🔄 Có $misorientedPagesCount trang đang bị xoay ngang/ngược"
+          } else {
+            "🔄 Trang ${otherOrientationPageIndex + 1} $shortDesc"
+          }
+        val rotateBtnLabel =
+          if (misorientedPagesCount > 1) "Xoay tất cả ($misorientedPagesCount)" else "Xoay ngay"
         Spacer(Modifier.height(8.dp))
         Surface(
           modifier = Modifier.fillMaxWidth().clickable { onJumpToPage(otherOrientationPageIndex) },
@@ -1654,24 +1706,35 @@ private fun PagePreviewCard(
           border = BorderStroke(1.dp, Color(0xFF0284C7)),
         ) {
           Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Text(
-              text = "🔄 Trang ${otherOrientationPageIndex + 1} $shortDesc",
+              text = bannerText,
               color = Color(0xFFBAE6FD),
               style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.SemiBold,
               modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            Text(
-              text = "Xem & xoay →",
-              color = Color(0xFF38BDF8),
-              style = MaterialTheme.typography.labelSmall,
-              fontWeight = FontWeight.Bold,
-            )
+            Button(
+              onClick = onFixAllOrientations,
+              enabled = !isProcessing,
+              shape = RoundedCornerShape(8.dp),
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = Color(0xFF0284C7),
+                  contentColor = Color.White,
+                ),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+            ) {
+              Text(
+                text = rotateBtnLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+              )
+            }
           }
         }
       }

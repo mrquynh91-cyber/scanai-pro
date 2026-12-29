@@ -5227,24 +5227,44 @@ object LichAmDocScannerEngine {
     val invGw = 1f / max(1, gw - 1)
     val invGh = 1f / max(1, gh - 1)
 
+    fun inCornerPocket(gx: Int, gy: Int): Boolean {
+      val dX = min(gx, gw - 1 - gx) * invGw
+      val dY = min(gy, gh - 1 - gy) * invGh
+      return (dX / 0.30f + dY / 0.30f) <= 1.0f
+    }
+
     fun inSafeZone(gx: Int, gy: Int): Boolean {
       val dX = min(gx, gw - 1 - gx) * invGw
       val dY = min(gy, gh - 1 - gy) * invGh
       if (dX <= 0.055f || dY <= 0.055f) return true
-      return (dX / 0.24f + dY / 0.24f) <= 1.0f
+      return (dX / 0.30f + dY / 0.30f) <= 1.0f
     }
 
     fun inTightSafeZone(gx: Int, gy: Int): Boolean {
       val dX = min(gx, gw - 1 - gx) * invGw
       val dY = min(gy, gh - 1 - gy) * invGh
       if (dX <= 0.045f || dY <= 0.045f) return true
-      return (dX / 0.20f + dY / 0.20f) <= 1.0f
+      return (dX / 0.24f + dY / 0.24f) <= 1.0f
     }
 
     fun inOuterRim(gx: Int, gy: Int): Boolean {
       val dX = min(gx, gw - 1 - gx) * invGw
       val dY = min(gy, gh - 1 - gy) * invGh
       return dX <= 0.010f || dY <= 0.010f
+    }
+
+    fun isDenseWoodGrainCell(gx: Int, gy: Int): Boolean {
+      var cnt = 0
+      for (oy in -1..1) {
+        val ny = gy + oy
+        if (ny !in 0 until gh) continue
+        val row = ny * gw
+        for (ox in -1..1) {
+          val nx = gx + ox
+          if (nx in 0 until gw && darkCell[row + nx].toInt() != 0) cnt++
+        }
+      }
+      return cnt >= 3
     }
 
     val visited = ByteArray(totalCells)
@@ -5273,23 +5293,34 @@ object LichAmDocScannerEngine {
         if (cx == 0 || cx == gw - 1 || cy == 0 || cy == gh - 1) {
           touchedOuterBorder = true
         }
-        for (dy in -1..1) {
+        val curInCorner = inCornerPocket(cx, cy)
+        val rad = if (curInCorner) 2 else 1
+        for (dy in -rad..rad) {
           val ny = cy + dy
           if (ny !in 0 until gh) continue
           val nRow = ny * gw
-          for (dx in -1..1) {
+          for (dx in -rad..rad) {
             if (dx == 0 && dy == 0) continue
             val nx = cx + dx
             if (nx !in 0 until gw) continue
             val nIdx = nRow + nx
             if (darkCell[nIdx].toInt() == 0) continue
-            if (inSafeZone(nx, ny)) {
-              if (visited[nIdx].toInt() == 0) {
+            val isDirect = abs(dx) <= 1 && abs(dy) <= 1
+            if (isDirect) {
+              if (inSafeZone(nx, ny)) {
+                if (visited[nIdx].toInt() == 0) {
+                  visited[nIdx] = 1
+                  queue[qt++] = nIdx
+                }
+              } else {
+                leakCells++
+              }
+            } else {
+              // 1-cell white-streak bridge ONLY inside corner pockets for striped wood-grain tables
+              if (visited[nIdx].toInt() == 0 && inCornerPocket(nx, ny) && isDenseWoodGrainCell(nx, ny)) {
                 visited[nIdx] = 1
                 queue[qt++] = nIdx
               }
-            } else {
-              leakCells++
             }
           }
         }
@@ -5303,7 +5334,7 @@ object LichAmDocScannerEngine {
           // 100% isolated from interior content by white paper -> safe to wipe completely
           for (i in 0 until compSize) eraseMask[compCells[i]] = 1
         }
-        leakCells <= 3 && compSize >= 16 -> {
+        (leakCells <= 3 && compSize >= 16) || (leakCells <= 6 && compSize >= 40) -> {
           // Large dark border wedge barely grazed a tiny crease speck -> wipe tight margin zone
           for (i in 0 until compSize) {
             val c = compCells[i]
