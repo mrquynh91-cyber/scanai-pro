@@ -1067,7 +1067,9 @@ object ScanAiApiClient {
           if (hasImageRef) {
             block.copy(pageIndex = block.pageIndex + pageOffset)
           } else {
-            block
+            // Stamp source pageIndex onto every block so DocumentExporter knows the exact
+            // Portrait/Landscape orientation of each page when generating Word sections!
+            block.copy(pageIndex = pageOffset)
           }
         mergedBlocks.add(remapped)
       }

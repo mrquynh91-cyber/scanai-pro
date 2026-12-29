@@ -1428,9 +1428,9 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     val autoPrefix =
       if (isSubset) {
         val compact = summary.replace(", ", "_").replace(" ", "")
-        "ScanAI_p$compact"
+        "ScanAI_PDF_Scan_p$compact"
       } else {
-        "ScanAI"
+        "ScanAI_PDF_Scan"
       }
 
     val ctx = getApplication<Application>()
@@ -1483,9 +1483,9 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     val autoPrefix =
       if (isSubset) {
         val compact = summary.replace(", ", "_").replace(" ", "")
-        "ScanAI_p$compact"
+        "ScanAI_Word_Anh_p$compact"
       } else {
-        "ScanAI"
+        "ScanAI_Word_Anh"
       }
 
     val ctx = getApplication<Application>()

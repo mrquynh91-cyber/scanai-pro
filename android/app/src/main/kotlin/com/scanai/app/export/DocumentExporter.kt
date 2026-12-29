@@ -122,7 +122,7 @@ object DocumentExporter {
     translationResult: BilingualTranslationResult?,
     useCorrectedText: Boolean,
     customPdfFileName: String? = null,
-    pdfFilePrefix: String = "ScanAI",
+    pdfFilePrefix: String = "ScanAI_PDF_Scan",
   ): File =
     withContext(Dispatchers.IO) {
       when (format) {
@@ -130,14 +130,14 @@ object DocumentExporter {
           if (pages.isNotEmpty() && mode == AiWorkspaceMode.AUDIT) {
             exportImagePdf(context, pages, customPdfFileName, pdfFilePrefix)
           } else if (mode == AiWorkspaceMode.CONTRACT && contractResult != null) {
-            exportTextPdf(context, "SoiHopDong", buildContractPlainReport(contractResult))
+            exportTextPdf(context, "ScanAI_SoiHopDong", buildContractPlainReport(contractResult))
           } else if (mode == AiWorkspaceMode.TRANSLATE && translationResult != null) {
-            exportTextPdf(context, "DichSongNgu", buildTranslationPlainReport(translationResult))
+            exportTextPdf(context, "ScanAI_DichSongNgu", buildTranslationPlainReport(translationResult))
           } else if (pages.isNotEmpty()) {
             exportImagePdf(context, pages, customPdfFileName, pdfFilePrefix)
           } else {
             val fallbackText = aiResult?.correctedText?.ifBlank { aiResult.extractedText }.orEmpty()
-            exportTextPdf(context, "ScanAI", fallbackText.ifBlank { "Không có nội dung" })
+            exportTextPdf(context, "ScanAI_PDF_ScanAI", fallbackText.ifBlank { "Không có nội dung" })
           }
         }
         ExportFormat.EXCEL -> {
@@ -152,8 +152,16 @@ object DocumentExporter {
           when (mode) {
             AiWorkspaceMode.CONTRACT -> exportContractDocx(context, contractResult)
             AiWorkspaceMode.TRANSLATE -> exportTranslationDocx(context, translationResult)
-            AiWorkspaceMode.AUDIT, AiWorkspaceMode.FAST_WORD, AiWorkspaceMode.VECTOR_PDF ->
-              exportAuditDocx(context, aiResult, pages, useCorrectedText)
+            AiWorkspaceMode.FAST_WORD ->
+              exportAuditDocx(context, aiResult, pages, useCorrectedText = false, filePrefix = "ScanAI_Word_Nhanh")
+            AiWorkspaceMode.AUDIT, AiWorkspaceMode.VECTOR_PDF ->
+              exportAuditDocx(
+                context = context,
+                aiResult = aiResult,
+                pages = pages,
+                useCorrectedText = useCorrectedText,
+                filePrefix = if (useCorrectedText) "ScanAI_Word_ScanAI_DaSua" else "ScanAI_Word_ScanAI_NguyenGoc",
+              )
           }
         }
         ExportFormat.POWERPOINT -> {
@@ -188,7 +196,7 @@ object DocumentExporter {
   ): File =
     withContext(Dispatchers.IO) {
       when (format) {
-        ExportFormat.PDF -> exportTextPdf(context, "BienBanHop", buildMeetingPlainReport(meeting))
+        ExportFormat.PDF -> exportTextPdf(context, "ScanAI_BienBanHop", buildMeetingPlainReport(meeting))
         ExportFormat.WORD -> {
           val paragraphs = buildString {
             append(docxParagraph("BIÊN BẢN CUỘC HỌP AI", bold = true, sizeHalfPt = 32))
@@ -216,7 +224,7 @@ object DocumentExporter {
             append(docxParagraph("4. NỘI DUNG GHI CHÉP CHI TIẾT (TRANSCRIPT)", bold = true, sizeHalfPt = 24))
             meeting.transcript.lines().forEach { line -> append(docxParagraph(line, false, 20)) }
           }
-          writeDocx(context, "BienBanHop", paragraphs)
+          writeDocx(context, "ScanAI_BienBanHop", paragraphs)
         }
         ExportFormat.EXCEL -> {
           val sheet1 = buildList<List<String>> {
@@ -251,7 +259,7 @@ object DocumentExporter {
               )
             }
           }
-          writePptx(context, "BienBanHop", slides)
+          writePptx(context, "ScanAI_BienBanHop", slides)
         }
       }
     }
@@ -426,11 +434,24 @@ object DocumentExporter {
     }
   }
 
-  private fun detectLandscapeFromPages(pages: List<ScannedPage>): Boolean {
-    val firstPath = pages.firstOrNull()?.processedPath ?: return false
+  private fun isPageImageLandscape(page: ScannedPage?): Boolean {
+    val path = page?.processedPath?.ifBlank { page.originalPath } ?: return false
     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(firstPath, opts)
-    return opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth > opts.outHeight * 1.12f
+    BitmapFactory.decodeFile(path, opts)
+    return opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth > opts.outHeight * 1.08f
+  }
+
+  private fun detectLandscapeFromPages(pages: List<ScannedPage>): Boolean {
+    return isPageImageLandscape(pages.firstOrNull())
+  }
+
+  internal fun buildWordSectPrXml(landscape: Boolean, nextPageBreak: Boolean = false): String {
+    val typeXml = if (nextPageBreak) "<w:type w:val=\"nextPage\"/>" else ""
+    return if (landscape) {
+      """<w:sectPr>$typeXml<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
+    } else {
+      """<w:sectPr>$typeXml<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
+    }
   }
 
   internal fun resolveDocumentLayout(
@@ -618,7 +639,7 @@ object DocumentExporter {
       }
     }
     val sheet2 = buildStyledSimpleSheet("KiemToanAI", sheet2Rows, landscape = true)
-    val outFile = File(exportDir(context), timestampName("ScanAI", "xlsx"))
+    val outFile = File(exportDir(context), timestampName("ScanAI_Excel_ScanAI", "xlsx"))
     FileOutputStream(outFile).use { fos ->
       writeStyledXlsxToStream(fos, listOf(sheet1, sheet2), fontFamily = layout.fontFamily)
     }
@@ -1346,7 +1367,7 @@ $sheetTags
         }
       }
 
-      val effectivePrefix = if (filePrefix == "ScanAI") "ScanAI_Anh" else filePrefix
+      val effectivePrefix = if (filePrefix == "ScanAI") "ScanAI_Word_Anh" else filePrefix
       val fileName = sanitizeCustomFileName(customFileName, "docx") ?: timestampName(effectivePrefix, "docx")
       val outFile = File(exportDir(context), fileName)
       FileOutputStream(outFile).use { fos ->
@@ -1366,39 +1387,91 @@ $sheetTags
     aiResult: AiAnalysisResult?,
     pages: List<ScannedPage> = emptyList(),
     useCorrectedText: Boolean = true,
+    filePrefix: String = if (useCorrectedText) "ScanAI_Word_ScanAI_DaSua" else "ScanAI_Word_ScanAI_NguyenGoc",
   ): File {
     val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
     val layout = resolveDocumentLayout(data, pages, useCorrectedText)
-    val isLandscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true)
-    val contentWidthDxa = if (isLandscape) 15118 else 10186
     val fontFamily = layout.fontFamily
     val embeddedImages = mutableListOf<DocxEmbeddedImage>()
+    val defaultLandscape = layout.orientation.equals("LANDSCAPE", ignoreCase = true)
+
+    // Split layout.blocks into per-page sections separated by PAGE_BREAK so Portrait and Landscape
+    // pages inside the SAME document each get their own native Word page orientation!
+    val rawSections = mutableListOf<List<DocumentBlock>>()
+    var currentSec = mutableListOf<DocumentBlock>()
+    layout.blocks.forEach { block ->
+      if (block.type.equals("PAGE_BREAK", ignoreCase = true)) {
+        if (currentSec.isNotEmpty()) {
+          rawSections.add(currentSec)
+          currentSec = mutableListOf()
+        }
+      } else {
+        currentSec.add(block)
+      }
+    }
+    if (currentSec.isNotEmpty()) rawSections.add(currentSec)
+    if (rawSections.isEmpty()) rawSections.add(emptyList())
+
+    val sectionOrientations =
+      rawSections.mapIndexed { secIdx, secBlocks ->
+        val pageIdx =
+          secBlocks.firstOrNull { it.pageIndex in pages.indices }?.pageIndex
+            ?: secIdx.takeIf { it in pages.indices }
+        val imgLandscape = if (pageIdx != null) isPageImageLandscape(pages[pageIdx]) else false
+        val hasWideTable =
+          secBlocks.any { b ->
+            b.type.equals("TABLE", ignoreCase = true) &&
+              max(b.headers.size, b.rows.maxOfOrNull { it.size } ?: 0) >= 8
+          }
+        val singlePageDefault = rawSections.size == 1 && defaultLandscape
+        imgLandscape || hasWideTable || singlePageDefault
+      }
+
+    val hasAuditNotes =
+      useCorrectedText &&
+        (data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty())
 
     val bodyXml = buildString {
-      append(
-        renderLayoutBlocksToWordXml(
-          blocks = layout.blocks,
-          fontFamily = fontFamily,
-          contentWidthDxa = contentWidthDxa,
-          imageResolver = { block ->
-            cropPageRegionToPng(
-              pages = pages,
-              pageIndex = block.pageIndex,
-              bbox = block.bbox,
-              isolateColoredStamp = block.type.equals("STAMP", ignoreCase = true),
-            )
-          },
-          embeddedImages = embeddedImages,
+      rawSections.forEachIndexed { secIdx, secBlocks ->
+        val secLandscape = sectionOrientations[secIdx]
+        val secContentWidthDxa = if (secLandscape) 15118 else 10186
+        append(
+          renderLayoutBlocksToWordXml(
+            blocks = secBlocks,
+            fontFamily = fontFamily,
+            contentWidthDxa = secContentWidthDxa,
+            imageResolver = { block ->
+              cropPageRegionToPng(
+                pages = pages,
+                pageIndex = block.pageIndex,
+                bbox = block.bbox,
+                isolateColoredStamp = block.type.equals("STAMP", ignoreCase = true),
+              )
+            },
+            embeddedImages = embeddedImages,
+          )
         )
-      )
+        if (secIdx < rawSections.lastIndex) {
+          val nextLandscape = sectionOrientations[secIdx + 1]
+          if (secLandscape != nextLandscape) {
+            // Native Word section break to switch Portrait <-> Landscape cleanly!
+            append("<w:p><w:pPr>${buildWordSectPrXml(landscape = secLandscape, nextPageBreak = true)}</w:pPr></w:p>\n")
+          } else {
+            append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+          }
+        }
+      }
 
       // Keep Pages 1..N 100% pure replica of original document; only append AI Audit on a clean
-      // separate appendix page when exporting the AI-corrected version and findings exist.
-      val hasAuditNotes =
-        useCorrectedText &&
-          (data.auditReport.mathChecks.isNotEmpty() || data.auditReport.punctuationAndSpellingIssues.isNotEmpty())
+      // separate Portrait appendix page when exporting the AI-corrected version and findings exist.
       if (hasAuditNotes) {
-        append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+        val lastSecLandscape = sectionOrientations.lastOrNull() ?: defaultLandscape
+        if (lastSecLandscape) {
+          append("<w:p><w:pPr>${buildWordSectPrXml(landscape = true, nextPageBreak = true)}</w:pPr></w:p>\n")
+        } else {
+          append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
+        }
+        val appendixWidthDxa = 10186
         append(docxParagraph("PHỤ LỤC: BÁO CÁO KIỂM TRA AI (${data.auditReport.overallStatus})", bold = true, sizeHalfPt = 26, align = "CENTER", fontFamily = fontFamily))
         if (data.auditReport.summary.isNotBlank()) {
           append(docxParagraph(data.auditReport.summary, bold = false, sizeHalfPt = 21, fontFamily = fontFamily))
@@ -1414,7 +1487,7 @@ $sheetTags
               columnWidthsPct = listOf(12, 26, 16, 16, 30),
               columnAligns = listOf("CENTER", "LEFT", "RIGHT", "RIGHT", "LEFT"),
               fontFamily = fontFamily,
-              tableWidthDxa = contentWidthDxa,
+              tableWidthDxa = appendixWidthDxa,
             )
           )
         }
@@ -1429,17 +1502,18 @@ $sheetTags
               columnWidthsPct = listOf(12, 16, 24, 24, 24),
               columnAligns = listOf("CENTER", "LEFT", "LEFT", "LEFT", "LEFT"),
               fontFamily = fontFamily,
-              tableWidthDxa = contentWidthDxa,
+              tableWidthDxa = appendixWidthDxa,
             )
           )
         }
       }
     }
+    val finalSectionLandscape = if (hasAuditNotes) false else (sectionOrientations.lastOrNull() ?: defaultLandscape)
     return writeDocx(
       context = context,
-      prefix = "ScanAI_Word",
+      prefix = filePrefix,
       paragraphsXml = bodyXml,
-      landscape = isLandscape,
+      landscape = finalSectionLandscape,
       fontFamily = fontFamily,
       embeddedImages = embeddedImages,
     )
@@ -1645,6 +1719,7 @@ $sheetTags
             val tableColCount = max(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0)
             val tableSizeHalfPt =
               when {
+                tableColCount >= 10 -> 15 // 7.5pt for ultra-wide 10-12 column landscape tables (EMS-COD)
                 tableColCount >= 8 -> 16 // 8pt for wide 8-9 column tables so numbers/dates never wrap mid-word
                 tableColCount >= 6 -> 18 // 9pt for medium-wide tables
                 block.fontSizePt != 11 -> szHalf
@@ -1836,7 +1911,7 @@ $sheetTags
         c.negotiationTips.forEach { tip -> append(docxParagraph("• $tip", false, 21)) }
       }
     }
-    return writeDocx(context, "SoiHopDong", paragraphs)
+    return writeDocx(context, "ScanAI_SoiHopDong", paragraphs)
   }
 
   private fun exportTranslationDocx(context: Context, translation: BilingualTranslationResult?): File {
@@ -1861,7 +1936,7 @@ $sheetTags
         append(docxParagraph(line, false, 22))
       }
     }
-    return writeDocx(context, "DichSongNgu", paragraphs)
+    return writeDocx(context, "ScanAI_DichSongNgu", paragraphs)
   }
 
   private fun writeDocx(
@@ -2637,7 +2712,7 @@ $sheetTags
       }
       append("</w:tblBorders>")
       val cellPadV = if (colCount >= 7 || allRows.size >= 10) 24 else 36
-      val cellPadH = if (colCount >= 7) 45 else 75
+      val cellPadH = if (colCount >= 10) 32 else if (colCount >= 7) 45 else 75
       append("<w:tblCellMar><w:top w:w=\"$cellPadV\" w:type=\"dxa\"/><w:left w:w=\"$cellPadH\" w:type=\"dxa\"/><w:bottom w:w=\"$cellPadV\" w:type=\"dxa\"/><w:right w:w=\"$cellPadH\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid>")
@@ -2697,7 +2772,7 @@ $sheetTags
     val data = aiResult ?: AiAnalysisResult(extractedText = "Chưa có dữ liệu AI")
     val layout = resolveDocumentLayout(data, emptyList(), useCorrectedText)
     val slides = buildStructuredSlidesFromLayout(data, layout)
-    return writePptx(context, "ScanAI", slides, fontFamily = layout.fontFamily)
+    return writePptx(context, "ScanAI_PPT_ScanAI", slides, fontFamily = layout.fontFamily)
   }
 
   internal fun buildStructuredSlidesFromLayout(
@@ -2836,7 +2911,7 @@ $sheetTags
         add(SlideData(title = "Gợi ý thương lượng trước khi ký", bullets = c.negotiationTips))
       }
     }
-    return writePptx(context, "SoiHopDong", slides)
+    return writePptx(context, "ScanAI_SoiHopDong", slides)
   }
 
   private fun exportTranslationPptx(context: Context, translation: BilingualTranslationResult?): File {
@@ -2862,7 +2937,7 @@ $sheetTags
         )
       }
     }
-    return writePptx(context, "DichSongNgu", slides)
+    return writePptx(context, "ScanAI_DichSongNgu", slides)
   }
 
   private fun writePptx(
