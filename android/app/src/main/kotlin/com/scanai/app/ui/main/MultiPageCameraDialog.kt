@@ -395,6 +395,7 @@ fun MultiPageCameraDialog(
 
                   var lastAnalyzedMs = 0L
                   var lastCornerMs = 0L
+                  var aiMissStreak = 0
                   val imageAnalysis =
                     ImageAnalysis.Builder()
                       .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -415,14 +416,25 @@ fun MultiPageCameraDialog(
                                   runCatching {
                                     val aiRes = OnnxDocCornerDetector.detectCornersFromPixels(context, rgb, rw, rh)
                                     if (OnnxDocCornerDetector.isSessionReady()) {
-                                      aiDocPresentFlag.set(aiRes != null)
+                                      if (aiRes != null) {
+                                        aiMissStreak = 0
+                                        aiDocPresentFlag.set(true)
+                                      } else {
+                                        aiMissStreak++
+                                        if (aiMissStreak >= 2) {
+                                          aiDocPresentFlag.set(false)
+                                        }
+                                      }
                                       aiRes?.corners
                                     } else {
                                       LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh)?.corners
                                     }
                                   }.getOrNull()
                                 } else {
-                                  if (OnnxDocCornerDetector.isSessionReady()) aiDocPresentFlag.set(false)
+                                  if (OnnxDocCornerDetector.isSessionReady()) {
+                                    aiMissStreak++
+                                    if (aiMissStreak >= 2) aiDocPresentFlag.set(false)
+                                  }
                                   null
                                 }
                               mainExecutor.execute {
@@ -464,15 +476,28 @@ fun MultiPageCameraDialog(
                             if (shouldRunAuto) {
                               lastAnalyzedMs = nowMs
                               val rawMetrics = extractFrameMetrics(imageProxy)
-                              // When Deep Learning AI is active and sees NO document (e.g. empty table,
-                              // slipper/foot, wall), gate AutoCapture so it NEVER false-triggers!
+                              // When Deep Learning AI (DocAligner ONNX) is active:
+                              // - If AI sees NO document (empty desk, slipper/foot, wall): zero metrics so
+                              //   AutoCapture NEVER false-triggers.
+                              // - If AI CONFIRMS all 4 document corners: trust the neural network even on
+                              //   shiny silver foil, bright white desks, or dim light where camera AE darkens
+                              //   the paper below fixed Y>=176 brightness heuristics! Keep lumaGrid untouched
+                              //   so steady-hand hold & page-swap detection remain 100% accurate.
                               val metrics =
-                                if (OnnxDocCornerDetector.isSessionReady() && !aiDocPresentFlag.get()) {
-                                  rawMetrics.copy(
-                                    whitePaperFraction = 0f,
-                                    textEdgeCount = 0,
-                                    smoothWhiteFraction = 0f,
-                                  )
+                                if (OnnxDocCornerDetector.isSessionReady()) {
+                                  if (aiDocPresentFlag.get()) {
+                                    rawMetrics.copy(
+                                      whitePaperFraction = maxOf(rawMetrics.whitePaperFraction, 0.55f),
+                                      textEdgeCount = maxOf(rawMetrics.textEdgeCount, 30),
+                                      smoothWhiteFraction = maxOf(rawMetrics.smoothWhiteFraction, 0.30f),
+                                    )
+                                  } else {
+                                    rawMetrics.copy(
+                                      whitePaperFraction = 0f,
+                                      textEdgeCount = 0,
+                                      smoothWhiteFraction = 0f,
+                                    )
+                                  }
                                 } else {
                                   rawMetrics
                                 }
