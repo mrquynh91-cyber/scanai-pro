@@ -599,6 +599,51 @@ class LichAmDocScannerGuardsTest {
   }
 
   @Test
+  fun fitRobustLineIgnores30PercentDogEaredCornerOutliersOnTiltedEdge() {
+    // True tilted paper edge: y = 40 + 0.20 * x for x in 70..200 (70% of points)
+    // Plus 30% dog-eared folded-corner points for x in 10..68 deviating strongly downward by up to 45px
+    val pts = ArrayList<DoubleArray>()
+    for (x in 10..68 step 2) {
+      val dogEarOffset = (70 - x) * 0.75
+      pts.add(doubleArrayOf(x.toDouble(), 40.0 + 0.20 * x + dogEarOffset))
+    }
+    for (x in 70..200 step 2) {
+      pts.add(doubleArrayOf(x.toDouble(), 40.0 + 0.20 * x))
+    }
+
+    val line = LichAmDocScannerEngine.fitRobustLine(pts, pts.first(), pts.last())
+    // Check that extrapolated y at x=10 and x=200 matches true line y = 40 + 0.20*x within 1.5px!
+    val yAt10 = -(line[0] * 10.0 + line[2]) / line[1]
+    val yAt200 = -(line[0] * 200.0 + line[2]) / line[1]
+    assertEquals(42.0, yAt10, 1.5)
+    assertEquals(80.0, yAt200, 1.5)
+  }
+
+  @Test
+  fun repairDogEaredCornerSupportsVirtualCornerOnDiagonalShot() {
+    // Diagonal sheet where top-left dog-eared corner's true virtual intersection lies slightly
+    // outside the frame (expX ≈ -0.04, expY ≈ 0.02) while opposite BR corner is ~90°
+    val imgW = 600
+    val imgH = 800
+    // Clean parallelogram in pixel space: TL=(-24, 16), TR=(480, 136), BR=(360, 640), BL=(-144? wait)
+    // Use in-frame BL=(80, 620), BR=(520, 730), TR=(595, 430) -> v1=(440, 110), v2=(75, -300), dot=33000-33000=0 (exact 90°!)
+    // True TL = BL + TR - BR = (155, 320)? Let's place BL=(10, 480), BR=(450, 590), TR=(540, 230) -> v1=(440,110), v2=(90,-360), dot=39600-39600=0!
+    // Wait: let's place BL=(20, 320), BR=(420, 420), TR=(520, 20) -> v1=(400,100), v2=(100,-400), dot=0!
+    // True TL = (20+520-420, 320+20-420) = (120, -80) -> norm (0.20, -0.10) — slightly outside top edge!
+    // Dented dog-eared TL pulled inward to (180, 40) -> norm (0.30, 0.05)
+    val dented =
+      listOf(
+        NormPoint(0.30f, 0.05f),
+        NormPoint(520f / imgW, 20f / imgH),
+        NormPoint(420f / imgW, 420f / imgH),
+        NormPoint(20f / imgW, 320f / imgH),
+      )
+    val repaired = LichAmDocScannerEngine.repairDogEaredCorner(dented, imgW, imgH)
+    assertEquals(120f / imgW, repaired[0].x, 0.01f)
+    assertEquals(-80f / imgH, repaired[0].y, 0.01f)
+  }
+
+  @Test
   fun autoCaptureYuvAcceptsWhiteAndPastelBlueReceiptsWhileRejectingKeyboardAndDarkDesk() {
     // 1. Neutral white paper -> accepted
     assertTrue(AutoCaptureStateMachine.isBrightDocumentPaperYuv(yVal = 205, chromaDist = 8.0))

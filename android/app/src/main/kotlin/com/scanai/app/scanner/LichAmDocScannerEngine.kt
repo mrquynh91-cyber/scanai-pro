@@ -274,7 +274,7 @@ object LichAmDocScannerEngine {
     return hypot(px - cx, py - cy) to t
   }
 
-  private fun fitRobustLine(
+  internal fun fitRobustLine(
     pts: List<DoubleArray>,
     fallbackA: DoubleArray,
     fallbackB: DoubleArray,
@@ -287,13 +287,63 @@ object LichAmDocScannerEngine {
       val b = dx / len
       return doubleArrayOf(a, b, -(a * fallbackA[0] + b * fallbackA[1]))
     }
-    val weights = DoubleArray(pts.size) { 1.0 }
+    val n = pts.size
+    val weights = DoubleArray(n) { 1.0 }
+
+    // Deterministic RANSAC-style consensus initialization so a 25-35% folded/dog-eared corner
+    // or shadow notch on one end of the edge NEVER tilts the initial line fit!
+    if (n >= 10) {
+      val sampleCnt = min(10, n)
+      val sampleIdx = IntArray(sampleCnt) { k -> ((k.toLong() * (n - 1)) / max(1, sampleCnt - 1)).toInt() }
+      var bestA = 0.0
+      var bestB = 1.0
+      var bestC = 0.0
+      var bestScore = Double.NEGATIVE_INFINITY
+      for (si in 0 until sampleCnt) {
+        val p1 = pts[sampleIdx[si]]
+        for (sj in si + 1 until sampleCnt) {
+          val p2 = pts[sampleIdx[sj]]
+          val dx = p2[0] - p1[0]
+          val dy = p2[1] - p1[1]
+          val len = hypot(dx, dy)
+          if (len < 6.0) continue
+          val ca = -dy / len
+          val cb = dx / len
+          val cc = -(ca * p1[0] + cb * p1[1])
+          var score = 0.0
+          for (k in 0 until n) {
+            val r = abs(ca * pts[k][0] + cb * pts[k][1] + cc)
+            if (r <= 2.5) {
+              score += 1.0 - (r / 5.0)
+            }
+          }
+          if (score > bestScore) {
+            bestScore = score
+            bestA = ca
+            bestB = cb
+            bestC = cc
+          }
+        }
+      }
+      if (bestScore >= max(4.0, n * 0.35)) {
+        for (i in 0 until n) {
+          val r = abs(bestA * pts[i][0] + bestB * pts[i][1] + bestC)
+          weights[i] =
+            when {
+              r <= 2.0 -> 1.0
+              r <= 5.0 -> (2.0 / r) * (2.0 / r)
+              else -> 0.01
+            }
+        }
+      }
+    }
+
     var line = doubleArrayOf(0.0, 1.0, 0.0)
     repeat(5) {
       var wSum = 0.0
       var mx = 0.0
       var my = 0.0
-      for (i in pts.indices) {
+      for (i in 0 until n) {
         val w = weights[i]
         wSum += w
         mx += w * pts[i][0]
@@ -305,7 +355,7 @@ object LichAmDocScannerEngine {
       var sxx = 0.0
       var sxy = 0.0
       var syy = 0.0
-      for (i in pts.indices) {
+      for (i in 0 until n) {
         val w = weights[i]
         val dx = pts[i][0] - mx
         val dy = pts[i][1] - my
@@ -318,9 +368,11 @@ object LichAmDocScannerEngine {
       val b = cos(theta)
       val c = -(a * mx + b * my)
       line = doubleArrayOf(a, b, c)
-      for (i in pts.indices) {
+      for (i in 0 until n) {
         val r = abs(a * pts[i][0] + b * pts[i][1] + c)
-        weights[i] = if (r <= 1.8) 1.0 else 1.8 / r
+        // Redescending Cauchy weight so large dog-ear outliers cannot pull the straight edge
+        val u = r / 2.0
+        weights[i] = 1.0 / (1.0 + u * u)
       }
     }
     return line
@@ -1163,7 +1215,7 @@ object LichAmDocScannerEngine {
 
       val expX = prev.x + next.x - opp.x
       val expY = prev.y + next.y - opp.y
-      if (expX !in 0.005f..0.995f || expY !in 0.005f..0.995f) continue
+      if (expX !in -0.14f..1.14f || expY !in -0.14f..1.14f) continue
 
       val shiftPx = hypot((expX - cur.x) * w, (expY - cur.y) * h)
       if (shiftPx < diagPx * 0.035) continue
@@ -1427,7 +1479,7 @@ object LichAmDocScannerEngine {
 
       val expX = prev.x + next.x - opp.x
       val expY = prev.y + next.y - opp.y
-      if (expX !in 0.005f..0.995f || expY !in 0.005f..0.995f) continue
+      if (expX !in -0.14f..1.14f || expY !in -0.14f..1.14f) continue
 
       val shiftPx = hypot((expX - cur.x) * w, (expY - cur.y) * h)
       if (shiftPx < diagPx * 0.035) continue
@@ -5807,8 +5859,11 @@ object LichAmDocScannerEngine {
           maxAutoDeg = 3.0,
         )
 
-      // 2. Thresholded Pure-Curvature Dewarp (zero linear tilt; skipped on flat documents)
-      if (lineArchAmplitudes.isNotEmpty() && archSamples.size >= 40) {
+      // 2. Thresholded Pure-Curvature Dewarp: ONLY active when user explicitly enables
+      // "Làm phẳng mạnh" (strongDewarp = true) for curved book spines. In default flat-sheet
+      // mode, pure 4-corner Homography + safe linear deskew keeps table borders 100% straight
+      // and NEVER bows landscape tables into U/V-shaped waves after 90°/270° rotation!
+      if (strongDewarp && lineArchAmplitudes.isNotEmpty() && archSamples.size >= 40) {
         lineArchAmplitudes.sort()
         val medianArchPx = lineArchAmplitudes[lineArchAmplitudes.size ushr 1]
         val sol = fitHuberBasis(archSamples, ::archBasis, 5, ridge = 2e-3, huberDelta = 3.0)
