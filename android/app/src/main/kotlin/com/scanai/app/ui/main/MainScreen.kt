@@ -1988,7 +1988,11 @@ private fun AiAuditResultSection(
         Spacer(Modifier.width(8.dp))
         Column {
           Text(
-            "Kiểm toán AI: ${result.auditReport.overallStatus} • ${result.documentType}",
+            if (isFastWordMode) {
+              "Chuyển Word nhanh (Bản gốc OCR) • ${result.documentType}"
+            } else {
+              "Kiểm toán AI: ${result.auditReport.overallStatus} • ${result.documentType}"
+            },
             fontWeight = FontWeight.Bold,
             color = statusColor,
           )

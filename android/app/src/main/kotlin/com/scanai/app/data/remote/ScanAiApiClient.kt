@@ -696,11 +696,10 @@ object ScanAiApiClient {
         }
       }
 
-      // Process 1 page per Gemini call in parallel (up to 4 concurrent) so consecutive pages
-      // with identical templates (e.g. multiple invoices/receipts) are NEVER skipped by fastMode,
-      // and every page's bbox/pageIndex is guaranteed 100% accurate!
+      // Process 1 page per Gemini call in parallel (up to 3 concurrent to prevent burst 429 rate-limits)
+      // so consecutive pages with identical templates are NEVER skipped and every page gets full layout!
       val total = imagePaths.size
-      val semaphore = Semaphore(permits = 4)
+      val semaphore = Semaphore(permits = 3)
       val completedPages = AtomicInteger(0)
       onProgress?.invoke("Đang chuyển song song $total trang sang Word...")
 
@@ -741,12 +740,25 @@ object ScanAiApiClient {
     systemPrompt: String,
     pageOffset: Int,
   ): AiAnalysisResult {
+    // Attempt 1: Fast structured JSON (tables, signatures, barcodes, Portrait/Landscape)
     val structured =
       runCatching {
-        extractFastWordBatch(endpoint, listOf(singlePath), null, systemPrompt, pageOffset = pageOffset)
+        extractFastWordBatch(endpoint, listOf(singlePath), null, systemPrompt, pageOffset = pageOffset, fastMode = true)
       }.getOrNull()
-    if (structured != null && (structured.layout.blocks.isNotEmpty() || structured.extractedText.isNotBlank())) {
+    if (structured != null && structured.layout.blocks.isNotEmpty()) {
       return structured
+    }
+
+    // Attempt 2: Retry structured JSON after brief 1.5s backoff with full-quality model
+    // so a transient 429 rate-limit or JSON hiccup NEVER degrades a structured invoice page
+    // into broken plain-text offline OCR!
+    runCatching { Thread.sleep(1500L) }
+    val retriedStructured =
+      runCatching {
+        extractFastWordBatch(endpoint, listOf(singlePath), null, systemPrompt, pageOffset = pageOffset, fastMode = false)
+      }.getOrNull()
+    if (retriedStructured != null && retriedStructured.layout.blocks.isNotEmpty()) {
+      return retriedStructured
     }
 
     val plainText =
@@ -862,6 +874,7 @@ object ScanAiApiClient {
     documentText: String?,
     systemPrompt: String,
     pageOffset: Int,
+    fastMode: Boolean = true,
   ): AiAnalysisResult {
     val pageHint =
       if (pageOffset > 0) " (trang ${pageOffset + 1}..${pageOffset + imagePaths.size})"
@@ -875,9 +888,9 @@ object ScanAiApiClient {
             imagePaths = imagePaths,
             documentText = documentText,
             instruction =
-              "Chuyển toàn bộ tài liệu$pageHint sang JSON `layout.blocks` để xuất Word chỉnh sửa được. BẮT BUỘC: (1) giữ đúng font Times New Roman cỡ 13 (công văn) hoặc Arial 11 (phiếu bảng); (2) giữ mọi đoạn **in đậm**, *in nghiêng* (đặc biệt trích dẫn trong ngoặc kép), ***đậm nghiêng*** (`***Trả lời:***`) bằng cú pháp `**...**` / `*...*` / `***...***` trong `text`; (3) giữ thụt đầu dòng `firstLineIndent` và khối 2 cột `TWO_COLUMN` cho Nơi nhận + Ký tên; (4) cắt giữ con dấu + chữ ký bằng `rightImageBbox` ôm sát vùng dấu/chữ ký. KHÔNG kiểm lỗi.",
-            maxImageEdge = 1152,
-            jpegQuality = 75,
+              "Chuyển toàn bộ tài liệu$pageHint sang JSON `layout.blocks` để xuất Word chỉnh sửa được. BẮT BUỘC: (1) giữ đúng font Times New Roman cỡ 13 (công văn) hoặc Arial 11 (phiếu bảng); (2) giữ mọi đoạn **in đậm**, *in nghiêng* (đặc biệt trích dẫn trong ngoặc kép), ***đậm nghiêng*** (`***Trả lời:***`) bằng cú pháp `**...**` / `*...*` / `***...***` trong `text`; (3) giữ thụt đầu dòng `firstLineIndent`, khối 2 cột `TWO_COLUMN`, và khối 3–4 cột ngang `MULTI_COLUMN` cho hàng chữ ký 3–4 cột; (4) cắt giữ con dấu + chữ ký bằng `rightImageBbox` ôm sát RIÊNG nét ký, KHÔNG cắt ngày tháng viết tay trong bảng thành ảnh. KHÔNG kiểm lỗi.",
+            maxImageEdge = 1408,
+            jpegQuality = 82,
           ),
         )
       }
@@ -890,7 +903,7 @@ object ScanAiApiClient {
         expectJson = true,
         temperature = 0.05,
         maxOutputTokens = 16384,
-        fastMode = true,
+        fastMode = fastMode,
       )
     val parsed = json.decodeFromString<AiAnalysisResult>(cleanJsonResponse(text))
     val synthesizedText =
