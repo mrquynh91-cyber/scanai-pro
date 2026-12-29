@@ -1025,6 +1025,7 @@ private fun ScanTabContent(
         uiState.aiResult?.let { result ->
           AiAuditResultSection(
             result = result,
+            isFastWordMode = uiState.activeMode == AiWorkspaceMode.FAST_WORD,
             useCorrectedText = uiState.useCorrectedText,
             editableText = uiState.editableText,
             onToggleCorrected = { viewModel.toggleCorrectedText(it) },
@@ -1957,6 +1958,7 @@ private fun ExportChipButton(
 @Composable
 private fun AiAuditResultSection(
   result: AiAnalysisResult,
+  isFastWordMode: Boolean = false,
   useCorrectedText: Boolean,
   editableText: String,
   onToggleCorrected: (Boolean) -> Unit,
@@ -2015,17 +2017,26 @@ private fun AiAuditResultSection(
         result.auditReport.punctuationAndSpellingIssues.forEach { TextIssueItem(it) }
       }
 
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(
-          selected = useCorrectedText,
-          onClick = { onToggleCorrected(true) },
-          label = { Text("Bản chuẩn AI (đã sửa)") },
+      if (isFastWordMode) {
+        Text(
+          text = "📄 Chế độ Chuyển Word nhanh: chỉ xuất Bản gốc OCR (giữ nguyên 100% nội dung gốc).",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.Medium,
         )
-        FilterChip(
-          selected = !useCorrectedText,
-          onClick = { onToggleCorrected(false) },
-          label = { Text("Bản gốc OCR") },
-        )
+      } else {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          FilterChip(
+            selected = !useCorrectedText,
+            onClick = { onToggleCorrected(false) },
+            label = { Text("Bản gốc OCR (Mặc định)") },
+          )
+          FilterChip(
+            selected = useCorrectedText,
+            onClick = { onToggleCorrected(true) },
+            label = { Text("Bản đã sửa AI") },
+          )
+        }
       }
 
       OutlinedTextField(

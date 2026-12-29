@@ -75,7 +75,7 @@ data class ScanAiUiState(
   val vectorErrorMessage: String? = null,
   val contractResult: ContractReviewResult? = null,
   val translationResult: BilingualTranslationResult? = null,
-  val useCorrectedText: Boolean = true,
+  val useCorrectedText: Boolean = false,
   val editableText: String = "",
   val editableTranslationText: String = "",
   val processingLogs: List<String> = emptyList(),
@@ -1193,8 +1193,8 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
               it.copy(
                 isAnalyzingAi = false,
                 aiResult = result,
-                useCorrectedText = true,
-                editableText = result.correctedText.ifBlank { result.extractedText },
+                useCorrectedText = false,
+                editableText = result.extractedText.ifBlank { result.correctedText },
                 statusMessage = doneMsg,
               )
             }
@@ -1216,7 +1216,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
               it.copy(
                 aiResult = result,
-                useCorrectedText = true,
+                useCorrectedText = false,
                 editableText = result.extractedText,
                 statusMessage = "Đang đóng gói file Word (.docx) chỉnh sửa được...",
               )
@@ -1231,7 +1231,7 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
                 aiResult = result,
                 contractResult = null,
                 translationResult = null,
-                useCorrectedText = true,
+                useCorrectedText = false,
               )
             val doneMsg = "✅ Chuyển Word nhanh hoàn tất ($pageCount trang): ${docxFile.name}"
             _uiState.update {
