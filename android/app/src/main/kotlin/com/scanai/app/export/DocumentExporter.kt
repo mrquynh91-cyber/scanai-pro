@@ -1635,37 +1635,71 @@ $sheetTags
     imageResolver: (DocumentBlock) -> Triple<ByteArray, Int, Int>?,
     embeddedImages: MutableList<DocxEmbeddedImage>,
   ): String? {
-    if (secBlocks.size < 2 || totalWidthDxa < 14000) return null
+    if (secBlocks.isEmpty() || totalWidthDxa < 14000) return null
+    val isA3OrLarger = totalWidthDxa >= 20000
     val mediumTables =
       secBlocks.filter { b ->
         b.type.equals("TABLE", ignoreCase = true) &&
           max(b.headers.size, b.rows.maxOfOrNull { it.size } ?: 0) in 3..6
       }
-    if (mediumTables.isEmpty()) return null
+    val mediumMultiCols =
+      secBlocks.filter { b ->
+        b.type.equals("MULTI_COLUMN", ignoreCase = true) && b.columns.size in 3..6
+      }
 
-    val nonTables = secBlocks.filterNot { it.type.equals("TABLE", ignoreCase = true) }
+    // Case 1: Single tall 3..6-col table (>= 14 data rows) on an A3 Landscape sheet with no images
+    // (e.g. Gemini merged left table STT 22..32 and right table STT 33..42 into one 21-row table).
+    // Automatically split into 2 balanced side-by-side tables on the SAME A3 Landscape page!
+    val singleTallA3Table =
+      if (isA3OrLarger && mediumTables.size == 1 && secBlocks.size == 1 && mediumTables[0].rows.size >= 14) {
+        mediumTables[0]
+      } else {
+        null
+      }
+
+    val nonTables =
+      secBlocks.filterNot { b ->
+        b.type.equals("TABLE", ignoreCase = true) ||
+          (mediumTables.isEmpty() && b.type.equals("MULTI_COLUMN", ignoreCase = true) && b.columns.size in 3..6)
+      }
     val isTwinTables = mediumTables.size == 2 && nonTables.isEmpty()
+    val leftPrimaryBlock: DocumentBlock? =
+      when {
+        singleTallA3Table != null -> singleTallA3Table
+        mediumTables.size == 1 -> mediumTables[0]
+        mediumTables.isEmpty() && mediumMultiCols.size == 1 -> mediumMultiCols[0]
+        else -> null
+      }
     val isTablePlusImages =
-      mediumTables.size == 1 &&
-        nonTables.any { it.type.equals("IMAGE", ignoreCase = true) } &&
-        secBlocks.count { it.type.equals("TABLE", ignoreCase = true) } == 1
-    if (!isTwinTables && !isTablePlusImages) return null
+      singleTallA3Table == null &&
+        !isTwinTables &&
+        leftPrimaryBlock != null &&
+        nonTables.any { it.type.equals("IMAGE", ignoreCase = true) }
 
-    val isA3OrLarger = totalWidthDxa >= 20000
+    if (singleTallA3Table == null && !isTwinTables && !isTablePlusImages) return null
+
     val gapDxa = if (isA3OrLarger) 480 else 318
     val halfW = (totalWidthDxa - gapDxa) / 2
     val spreadTablePt = if (isA3OrLarger) 9 else 7
-    val compactLeft = listOf(mediumTables[0].copy(fontSizePt = spreadTablePt))
-    val rightImgCount = nonTables.count { it.type.equals("IMAGE", ignoreCase = true) }
-    val compactRight =
-      if (isTwinTables) {
-        listOf(mediumTables[1].copy(fontSizePt = spreadTablePt))
-      } else {
-        val imgPct = if (rightImgCount >= 2) 86 else 96
+
+    val compactLeft: List<DocumentBlock>
+    val compactRight: List<DocumentBlock>
+    if (singleTallA3Table != null) {
+      val splitAt = (singleTallA3Table.rows.size + 1) / 2
+      compactLeft = listOf(singleTallA3Table.copy(rows = singleTallA3Table.rows.take(splitAt), fontSizePt = spreadTablePt))
+      compactRight = listOf(singleTallA3Table.copy(rows = singleTallA3Table.rows.drop(splitAt), fontSizePt = spreadTablePt))
+    } else if (isTwinTables) {
+      compactLeft = listOf(mediumTables[0].copy(fontSizePt = spreadTablePt))
+      compactRight = listOf(mediumTables[1].copy(fontSizePt = spreadTablePt))
+    } else {
+      compactLeft = listOf(leftPrimaryBlock!!.copy(fontSizePt = spreadTablePt))
+      val rightImgCount = nonTables.count { it.type.equals("IMAGE", ignoreCase = true) }
+      val imgPct = if (rightImgCount >= 2) 86 else 96
+      compactRight =
         nonTables.map { b ->
           if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = imgPct) else b
         }
-      }
+    }
     // Scale max image height cleanly to actual page height (e.g. ~8.8 in on A3 Landscape, ~5.1 in on A4 Landscape)
     val spreadMaxImgHeightEmu = ((pageHeightDxa - 2800).coerceAtLeast(6000).toLong() * 635L)
     val leftXml =
