@@ -1500,22 +1500,39 @@ $sheetTags
       rawSections.forEachIndexed { secIdx, secBlocks ->
         val secLandscape = sectionOrientations[secIdx]
         val secContentWidthDxa = if (secLandscape) 15118 else 10186
-        append(
-          renderLayoutBlocksToWordXml(
-            blocks = secBlocks,
-            fontFamily = fontFamily,
-            contentWidthDxa = secContentWidthDxa,
-            imageResolver = { block ->
-              cropPageRegionToPng(
-                pages = pages,
-                pageIndex = block.pageIndex,
-                bbox = block.bbox,
-                isolateColoredStamp = block.type.equals("STAMP", ignoreCase = true),
-              )
-            },
-            embeddedImages = embeddedImages,
+        val blockImageResolver: (DocumentBlock) -> Triple<ByteArray, Int, Int>? = { block ->
+          cropPageRegionToPng(
+            pages = pages,
+            pageIndex = block.pageIndex,
+            bbox = block.bbox,
+            isolateColoredStamp = block.type.equals("STAMP", ignoreCase = true),
           )
-        )
+        }
+        val spreadXml =
+          if (secLandscape) {
+            tryRenderLandscapeBookletSpread(
+              secBlocks = secBlocks,
+              fontFamily = fontFamily,
+              totalWidthDxa = secContentWidthDxa,
+              imageResolver = blockImageResolver,
+              embeddedImages = embeddedImages,
+            )
+          } else {
+            null
+          }
+        if (spreadXml != null) {
+          append(spreadXml)
+        } else {
+          append(
+            renderLayoutBlocksToWordXml(
+              blocks = secBlocks,
+              fontFamily = fontFamily,
+              contentWidthDxa = secContentWidthDxa,
+              imageResolver = blockImageResolver,
+              embeddedImages = embeddedImages,
+            )
+          )
+        }
         if (secIdx < rawSections.lastIndex) {
           val nextLandscape = sectionOrientations[secIdx + 1]
           if (secLandscape != nextLandscape) {
@@ -1582,6 +1599,85 @@ $sheetTags
       fontFamily = fontFamily,
       embeddedImages = embeddedImages,
     )
+  }
+
+  /**
+   * Detects Landscape 2-page Booklet Spreads (e.g. Company Profile / Hồ sơ năng lực):
+   * - Case 1: Twin 3..6-column tables (Left half + Right half) -> side-by-side on 1 Landscape page!
+   * - Case 2: Left 3..6-column table + Right Title/Heading & Photo(s) -> side-by-side on 1 Landscape page!
+   */
+  private fun tryRenderLandscapeBookletSpread(
+    secBlocks: List<DocumentBlock>,
+    fontFamily: String,
+    totalWidthDxa: Int,
+    imageResolver: (DocumentBlock) -> Triple<ByteArray, Int, Int>?,
+    embeddedImages: MutableList<DocxEmbeddedImage>,
+  ): String? {
+    if (secBlocks.size < 2 || totalWidthDxa < 14000) return null
+    val first = secBlocks.first()
+    if (!first.type.equals("TABLE", ignoreCase = true)) return null
+    val firstCols = max(first.headers.size, first.rows.maxOfOrNull { it.size } ?: 0)
+    if (firstCols !in 3..6) return null
+
+    val rest = secBlocks.drop(1)
+    val isTwinTables =
+      rest.size == 1 &&
+        rest[0].type.equals("TABLE", ignoreCase = true) &&
+        max(rest[0].headers.size, rest[0].rows.maxOfOrNull { it.size } ?: 0) in 3..6
+    val isTablePlusImages =
+      !isTwinTables &&
+        rest.any { it.type.equals("IMAGE", ignoreCase = true) } &&
+        rest.none { it.type.equals("TABLE", ignoreCase = true) }
+    if (!isTwinTables && !isTablePlusImages) return null
+
+    val gapDxa = 318
+    val halfW = (totalWidthDxa - gapDxa) / 2
+    val compactLeft = listOf(first.copy(fontSizePt = 7))
+    val compactRight =
+      if (isTwinTables) {
+        listOf(rest[0].copy(fontSizePt = 7))
+      } else {
+        rest.map { b ->
+          if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = 96) else b
+        }
+      }
+    val leftXml =
+      renderLayoutBlocksToWordXml(
+        blocks = compactLeft,
+        fontFamily = fontFamily,
+        contentWidthDxa = halfW,
+        imageResolver = imageResolver,
+        embeddedImages = embeddedImages,
+      )
+    val rightXml =
+      renderLayoutBlocksToWordXml(
+        blocks = compactRight,
+        fontFamily = fontFamily,
+        contentWidthDxa = halfW,
+        imageResolver = imageResolver,
+        embeddedImages = embeddedImages,
+      )
+    val trailingP = "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>\n"
+    return buildString {
+      append("<w:tbl><w:tblPr>")
+      append("<w:tblW w:w=\"$totalWidthDxa\" w:type=\"dxa\"/>")
+      append("<w:tblBorders>")
+      append("<w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:left w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:insideH w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("<w:insideV w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>")
+      append("</w:tblBorders>")
+      append("<w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar>")
+      append("</w:tblPr>")
+      append("<w:tblGrid><w:gridCol w:w=\"$halfW\"/><w:gridCol w:w=\"$gapDxa\"/><w:gridCol w:w=\"$halfW\"/></w:tblGrid>")
+      append("<w:tr>")
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>$leftXml$trailingP</w:tc>")
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$gapDxa\" w:type=\"dxa\"/></w:tcPr>$trailingP</w:tc>")
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$halfW\" w:type=\"dxa\"/><w:vAlign w:val=\"top\"/></w:tcPr>$rightXml$trailingP</w:tc>")
+      append("</w:tr></w:tbl>\n")
+    }
   }
 
   internal fun renderLayoutBlocksToWordXml(
@@ -1857,9 +1953,14 @@ $sheetTags
               var widthEmu = (contentWidthEmu * effectivePct) / 100L
               var heightEmu =
                 (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
-              // Cap compact strips (barcodes, small headers/logos) to ~0.72 in so they never blow up
-              // an invoice page and push the signature onto a second page!
-              val maxHeightEmu = if (isCompactStrip) 660_000L else 6_800_000L
+              // Cap compact strips (barcodes, small headers/logos) to ~0.72 in; cap Landscape booklet
+              // images to ~5.6 in so a 2-page spread stays cleanly on 1 single Landscape page!
+              val maxHeightEmu =
+                when {
+                  isCompactStrip -> 660_000L
+                  contentWidthDxa <= 7600 -> 5_100_000L
+                  else -> 6_800_000L
+                }
               if (heightEmu > maxHeightEmu) {
                 val ratio = maxHeightEmu.toDouble() / heightEmu.toDouble()
                 heightEmu = maxHeightEmu
@@ -2776,8 +2877,8 @@ $sheetTags
         append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$innerColor\"/>")
       }
       append("</w:tblBorders>")
-      val cellPadV = if (colCount >= 7 || allRows.size >= 10) 24 else 36
-      val cellPadH = if (colCount >= 10) 32 else if (colCount >= 7) 45 else 75
+      val cellPadV = if (tableWidthDxa <= 7600 || colCount >= 7 || allRows.size >= 10) 18 else 36
+      val cellPadH = if (tableWidthDxa <= 7600) 36 else if (colCount >= 10) 32 else if (colCount >= 7) 45 else 75
       append("<w:tblCellMar><w:top w:w=\"$cellPadV\" w:type=\"dxa\"/><w:left w:w=\"$cellPadH\" w:type=\"dxa\"/><w:bottom w:w=\"$cellPadV\" w:type=\"dxa\"/><w:right w:w=\"$cellPadH\" w:type=\"dxa\"/></w:tblCellMar>")
       append("</w:tblPr>")
       append("<w:tblGrid>")
@@ -2793,8 +2894,21 @@ $sheetTags
           val rawCellText = cells.getOrNull(c).orEmpty()
           val cellText = if (tableImagePlaceholderRegex.matches(rawCellText.trim())) "" else rawCellText
           val w = colWidths[c]
+          val isDarkBg =
+            bgHex != null &&
+              run {
+                val rgb = bgHex.toIntOrNull(16) ?: 0xFFFFFF
+                val r = (rgb shr 16) and 0xFF
+                val g = (rgb shr 8) and 0xFF
+                val b = rgb and 0xFF
+                ((r * 77 + g * 150 + b * 29) shr 8) < 150
+              }
           val shd =
             when {
+              bgHex != null && headers.isNotEmpty() && !borderless ->
+                if (isHeader) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgHex\"/>"
+                else if (isSummaryRow) "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/>"
+                else ""
               bgHex != null -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$bgHex\"/>"
               borderless -> ""
               isHeader -> "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>"
@@ -2808,6 +2922,12 @@ $sheetTags
               looksRightAlignedValue(cellText) -> "RIGHT"
               else -> "LEFT"
             }
+          val cellTextColor =
+            when {
+              isHeader && isDarkBg && !borderless -> "FFFFFF"
+              isHeader && borderless -> ""
+              else -> textColor
+            }
           append("<w:tc><w:tcPr><w:tcW w:w=\"$w\" w:type=\"dxa\"/>$shd<w:vAlign w:val=\"center\"/></w:tcPr>")
           append(
             docxParagraph(
@@ -2817,7 +2937,7 @@ $sheetTags
               align = align,
               fontFamily = fontFamily,
               spaceAfter = 20,
-              textColor = if (isHeader && borderless) "" else textColor,
+              textColor = cellTextColor,
             )
           )
           append("</w:tc>")
