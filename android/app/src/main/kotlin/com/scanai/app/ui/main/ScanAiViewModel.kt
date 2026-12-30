@@ -340,13 +340,16 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
         ) {
           is ImportedDocument.PdfPages -> {
             val newPages =
-              imported.imagePaths.map { path ->
+              imported.imagePaths.mapIndexed { idx, path ->
+                val sizePt = imported.pageSizesPt.getOrNull(idx)
                 ScannedPage(
                   id = UUID.randomUUID().toString(),
                   originalPath = path,
                   processedPath = path,
                   filterMode = ScanFilterMode.ORIGINAL,
                   rotationDegrees = 0,
+                  pageWidthPt = sizePt?.first ?: 0,
+                  pageHeightPt = sizePt?.second ?: 0,
                 )
               }
             val note =

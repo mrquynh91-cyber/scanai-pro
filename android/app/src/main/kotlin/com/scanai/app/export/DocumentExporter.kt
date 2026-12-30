@@ -445,13 +445,27 @@ object DocumentExporter {
     return isPageImageLandscape(pages.firstOrNull())
   }
 
-  internal fun buildWordSectPrXml(landscape: Boolean, nextPageBreak: Boolean = false): String {
-    val typeXml = if (nextPageBreak) "<w:type w:val=\"nextPage\"/>" else ""
-    return if (landscape) {
-      """<w:sectPr>$typeXml<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
-    } else {
-      """<w:sectPr>$typeXml<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
+  internal fun resolveWordPageSizeDxa(page: ScannedPage?, landscapeFallback: Boolean): Triple<Int, Int, Boolean> {
+    if (page != null && page.pageWidthPt > 100 && page.pageHeightPt > 100) {
+      // Preserve exact physical PDF page size (A3 = 23820x16840 dxa, A4 = 11906x16838 dxa, Letter, etc.)
+      val wDxa = (page.pageWidthPt * 20).coerceIn(7200, 31680)
+      val hDxa = (page.pageHeightPt * 20).coerceIn(7200, 31680)
+      return Triple(wDxa, hDxa, wDxa > hDxa)
     }
+    return if (landscapeFallback) Triple(16838, 11906, true) else Triple(11906, 16838, false)
+  }
+
+  internal fun buildWordSectPrXml(
+    landscape: Boolean,
+    nextPageBreak: Boolean = false,
+    pageWidthDxa: Int? = null,
+    pageHeightDxa: Int? = null,
+  ): String {
+    val typeXml = if (nextPageBreak) "<w:type w:val=\"nextPage\"/>" else ""
+    val w = pageWidthDxa ?: if (landscape) 16838 else 11906
+    val h = pageHeightDxa ?: if (landscape) 11906 else 16838
+    val orientAttr = if (w > h || landscape) " w:orient=\"landscape\"" else ""
+    return """<w:sectPr>$typeXml<w:pgSz w:w="$w" w:h="$h"$orientAttr/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
   }
 
   internal fun resolveDocumentLayout(
@@ -1477,19 +1491,21 @@ $sheetTags
     if (currentSec.isNotEmpty()) rawSections.add(currentSec)
     if (rawSections.isEmpty()) rawSections.add(emptyList())
 
-    val sectionOrientations =
+    val sectionPageSpecs =
       rawSections.mapIndexed { secIdx, secBlocks ->
         val pageIdx =
           secBlocks.firstOrNull { it.pageIndex in pages.indices }?.pageIndex
             ?: secIdx.takeIf { it in pages.indices }
-        val imgLandscape = if (pageIdx != null) isPageImageLandscape(pages[pageIdx]) else false
+        val page = pageIdx?.let { pages[it] }
+        val imgLandscape = if (page != null) isPageImageLandscape(page) else false
         val hasWideTable =
           secBlocks.any { b ->
             b.type.equals("TABLE", ignoreCase = true) &&
               max(b.headers.size, b.rows.maxOfOrNull { it.size } ?: 0) >= 8
           }
         val singlePageDefault = rawSections.size == 1 && defaultLandscape
-        imgLandscape || hasWideTable || singlePageDefault
+        val landscapeFallback = imgLandscape || hasWideTable || singlePageDefault
+        resolveWordPageSizeDxa(page, landscapeFallback)
       }
 
     val hasAuditNotes =
@@ -1498,8 +1514,8 @@ $sheetTags
 
     val bodyXml = buildString {
       rawSections.forEachIndexed { secIdx, secBlocks ->
-        val secLandscape = sectionOrientations[secIdx]
-        val secContentWidthDxa = if (secLandscape) 15118 else 10186
+        val (pgW, pgH, secLandscape) = sectionPageSpecs[secIdx]
+        val secContentWidthDxa = (pgW - 1720).coerceAtLeast(7200)
         val blockImageResolver: (DocumentBlock) -> Triple<ByteArray, Int, Int>? = { block ->
           cropPageRegionToPng(
             pages = pages,
@@ -1514,6 +1530,7 @@ $sheetTags
               secBlocks = secBlocks,
               fontFamily = fontFamily,
               totalWidthDxa = secContentWidthDxa,
+              pageHeightDxa = pgH,
               imageResolver = blockImageResolver,
               embeddedImages = embeddedImages,
             )
@@ -1534,10 +1551,10 @@ $sheetTags
           )
         }
         if (secIdx < rawSections.lastIndex) {
-          val nextLandscape = sectionOrientations[secIdx + 1]
-          if (secLandscape != nextLandscape) {
-            // Native Word section break to switch Portrait <-> Landscape cleanly!
-            append("<w:p><w:pPr>${buildWordSectPrXml(landscape = secLandscape, nextPageBreak = true)}</w:pPr></w:p>\n")
+          val (nextW, nextH, nextLandscape) = sectionPageSpecs[secIdx + 1]
+          if (pgW != nextW || pgH != nextH || secLandscape != nextLandscape) {
+            // Native Word section break to switch paper size (A3/A4) or Portrait <-> Landscape cleanly!
+            append("<w:p><w:pPr>${buildWordSectPrXml(landscape = secLandscape, nextPageBreak = true, pageWidthDxa = pgW, pageHeightDxa = pgH)}</w:pPr></w:p>\n")
           } else {
             append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
           }
@@ -1545,11 +1562,11 @@ $sheetTags
       }
 
       // Keep Pages 1..N 100% pure replica of original document; only append AI Audit on a clean
-      // separate Portrait appendix page when exporting the AI-corrected version and findings exist.
+      // separate A4 Portrait appendix page when exporting the AI-corrected version and findings exist.
       if (hasAuditNotes) {
-        val lastSecLandscape = sectionOrientations.lastOrNull() ?: defaultLandscape
-        if (lastSecLandscape) {
-          append("<w:p><w:pPr>${buildWordSectPrXml(landscape = true, nextPageBreak = true)}</w:pPr></w:p>\n")
+        val (lastW, lastH, lastSecLandscape) = sectionPageSpecs.lastOrNull() ?: Triple(11906, 16838, defaultLandscape)
+        if (lastSecLandscape || lastW != 11906 || lastH != 16838) {
+          append("<w:p><w:pPr>${buildWordSectPrXml(landscape = lastSecLandscape, nextPageBreak = true, pageWidthDxa = lastW, pageHeightDxa = lastH)}</w:pPr></w:p>\n")
         } else {
           append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
         }
@@ -1590,7 +1607,9 @@ $sheetTags
         }
       }
     }
-    val finalSectionLandscape = if (hasAuditNotes) false else (sectionOrientations.lastOrNull() ?: defaultLandscape)
+    val (finalW, finalH, finalSectionLandscape) =
+      if (hasAuditNotes) Triple(11906, 16838, false)
+      else (sectionPageSpecs.lastOrNull() ?: resolveWordPageSizeDxa(pages.lastOrNull(), defaultLandscape))
     return writeDocx(
       context = context,
       prefix = filePrefix,
@@ -1598,6 +1617,8 @@ $sheetTags
       landscape = finalSectionLandscape,
       fontFamily = fontFamily,
       embeddedImages = embeddedImages,
+      pageWidthDxa = finalW,
+      pageHeightDxa = finalH,
     )
   }
 
@@ -1610,6 +1631,7 @@ $sheetTags
     secBlocks: List<DocumentBlock>,
     fontFamily: String,
     totalWidthDxa: Int,
+    pageHeightDxa: Int = 11906,
     imageResolver: (DocumentBlock) -> Triple<ByteArray, Int, Int>?,
     embeddedImages: MutableList<DocxEmbeddedImage>,
   ): String? {
@@ -1629,21 +1651,23 @@ $sheetTags
         secBlocks.count { it.type.equals("TABLE", ignoreCase = true) } == 1
     if (!isTwinTables && !isTablePlusImages) return null
 
-    val gapDxa = 318
+    val isA3OrLarger = totalWidthDxa >= 20000
+    val gapDxa = if (isA3OrLarger) 480 else 318
     val halfW = (totalWidthDxa - gapDxa) / 2
-    val compactLeft = listOf(mediumTables[0].copy(fontSizePt = 7))
+    val spreadTablePt = if (isA3OrLarger) 9 else 7
+    val compactLeft = listOf(mediumTables[0].copy(fontSizePt = spreadTablePt))
     val rightImgCount = nonTables.count { it.type.equals("IMAGE", ignoreCase = true) }
     val compactRight =
       if (isTwinTables) {
-        listOf(mediumTables[1].copy(fontSizePt = 7))
+        listOf(mediumTables[1].copy(fontSizePt = spreadTablePt))
       } else {
-        // If Gemini emitted 2 stacked images on the right half, shrink widthPercent slightly so
-        // both images + titles fit comfortably on ONE single Landscape page!
         val imgPct = if (rightImgCount >= 2) 86 else 96
         nonTables.map { b ->
           if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = imgPct) else b
         }
       }
+    // Scale max image height cleanly to actual page height (e.g. ~8.8 in on A3 Landscape, ~5.1 in on A4 Landscape)
+    val spreadMaxImgHeightEmu = ((pageHeightDxa - 2800).coerceAtLeast(6000).toLong() * 635L)
     val leftXml =
       renderLayoutBlocksToWordXml(
         blocks = compactLeft,
@@ -1651,6 +1675,7 @@ $sheetTags
         contentWidthDxa = halfW,
         imageResolver = imageResolver,
         embeddedImages = embeddedImages,
+        maxImageHeightEmuOverride = spreadMaxImgHeightEmu,
       )
     val rightXml =
       renderLayoutBlocksToWordXml(
@@ -1659,6 +1684,7 @@ $sheetTags
         contentWidthDxa = halfW,
         imageResolver = imageResolver,
         embeddedImages = embeddedImages,
+        maxImageHeightEmuOverride = spreadMaxImgHeightEmu,
       )
     val trailingP = "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>\n"
     return buildString {
@@ -1689,6 +1715,7 @@ $sheetTags
     contentWidthDxa: Int = 9355,
     imageResolver: ((DocumentBlock) -> Triple<ByteArray, Int, Int>?)? = null,
     embeddedImages: MutableList<DocxEmbeddedImage>? = null,
+    maxImageHeightEmuOverride: Long? = null,
   ): String {
     if (blocks.isEmpty()) {
       return docxParagraph("Không có nội dung", bold = false, sizeHalfPt = 22, fontFamily = fontFamily)
@@ -1956,11 +1983,10 @@ $sheetTags
               var widthEmu = (contentWidthEmu * effectivePct) / 100L
               var heightEmu =
                 (widthEmu.toDouble() * cropH.toDouble() / max(1, cropW).toDouble()).toLong().coerceAtLeast(180_000L)
-              // Cap compact strips (barcodes, small headers/logos) to ~0.72 in; cap Landscape booklet
-              // images to ~5.6 in so a 2-page spread stays cleanly on 1 single Landscape page!
               val maxHeightEmu =
                 when {
                   isCompactStrip -> 660_000L
+                  maxImageHeightEmuOverride != null -> maxImageHeightEmuOverride
                   contentWidthDxa <= 7600 -> 5_100_000L
                   else -> 6_800_000L
                 }
@@ -2115,10 +2141,20 @@ $sheetTags
     landscape: Boolean = false,
     fontFamily: String = "Times New Roman",
     embeddedImages: List<DocxEmbeddedImage> = emptyList(),
+    pageWidthDxa: Int? = null,
+    pageHeightDxa: Int? = null,
   ): File {
     val outFile = File(exportDir(context), timestampName(prefix, "docx"))
     FileOutputStream(outFile).use { fos ->
-      writeDocxToStream(fos, paragraphsXml, landscape = landscape, fontFamily = fontFamily, embeddedImages = embeddedImages)
+      writeDocxToStream(
+        fos,
+        paragraphsXml,
+        landscape = landscape,
+        fontFamily = fontFamily,
+        embeddedImages = embeddedImages,
+        pageWidthDxa = pageWidthDxa,
+        pageHeightDxa = pageHeightDxa,
+      )
     }
     return outFile
   }
@@ -2126,7 +2162,7 @@ $sheetTags
   /**
    * Builds a 100% standards-compliant Office Open XML (.docx) archive verified against
    * Microsoft Word Desktop (Word 2016 / 2019 / 2021 / Microsoft 365), Google Docs & WPS Office:
-   * - Preserves original orientation (Portrait/Landscape A4), font family (Arial/Times New Roman/Calibri),
+   * - Preserves original paper size (A3/A4/Letter) & orientation (Portrait/Landscape), font family,
    *   two-column headers/signatures, alignments, bold/italic/underline, proportional native tables, and inline figures.
    */
   internal fun writeDocxToStream(
@@ -2135,6 +2171,8 @@ $sheetTags
     landscape: Boolean = false,
     fontFamily: String = "Times New Roman",
     embeddedImages: List<DocxEmbeddedImage> = emptyList(),
+    pageWidthDxa: Int? = null,
+    pageHeightDxa: Int? = null,
   ) {
     val safeFont = escapeXml(resolveNormalizedFont(fontFamily))
     val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -2283,11 +2321,12 @@ $sheetTags
       )
 
       val sectPr =
-        if (landscape) {
-          """<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
-        } else {
-          """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="540" w:right="860" w:bottom="540" w:left="860" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>"""
-        }
+        buildWordSectPrXml(
+          landscape = landscape,
+          nextPageBreak = false,
+          pageWidthDxa = pageWidthDxa,
+          pageHeightDxa = pageHeightDxa,
+        )
 
       val documentXml = buildString {
         append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")

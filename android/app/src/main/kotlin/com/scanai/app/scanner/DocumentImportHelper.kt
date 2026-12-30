@@ -18,8 +18,12 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 
 sealed interface ImportedDocument {
-  data class PdfPages(val fileName: String, val imagePaths: List<String>, val totalPdfPages: Int) :
-    ImportedDocument
+  data class PdfPages(
+    val fileName: String,
+    val imagePaths: List<String>,
+    val totalPdfPages: Int,
+    val pageSizesPt: List<Pair<Int, Int>> = emptyList(),
+  ) : ImportedDocument
 
   data class WordText(val fileName: String, val extractedText: String) : ImportedDocument
 }
@@ -85,6 +89,7 @@ object DocumentImportHelper {
         ?: error("Không thể mở file PDF: $fileName")
 
     val paths = mutableListOf<String>()
+    val pageSizes = mutableListOf<Pair<Int, Int>>()
     var totalCount = 0
 
     pfd.use { descriptor ->
@@ -119,6 +124,7 @@ object DocumentImportHelper {
             }
             bitmap.recycle()
             paths.add(outFile.absolutePath)
+            pageSizes.add(page.width to page.height)
           }
         }
       }
@@ -128,6 +134,7 @@ object DocumentImportHelper {
       fileName = fileName,
       imagePaths = paths,
       totalPdfPages = totalCount,
+      pageSizesPt = pageSizes,
     )
   }
 

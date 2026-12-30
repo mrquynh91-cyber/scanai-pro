@@ -63,6 +63,9 @@ data class ScannedPage(
   val duplicateWarningDismissed: Boolean = false,
   val orientationFixDegrees: Int = 0,
   val orientationWarningDismissed: Boolean = false,
+  /** Original PDF physical page size in points (1 pt = 1/72 in = 20 twips), e.g. 1191x842 for A3 Landscape. 0 for camera scans. */
+  val pageWidthPt: Int = 0,
+  val pageHeightPt: Int = 0,
 )
 
 data class ImportedTextDocument(
