@@ -518,4 +518,51 @@ class DocumentExporterOoxmlTest {
       )
     assertTrue("Expected spacer <w:p> between adjacent TWO_COLUMN and TABLE", invoiceXml.contains("</w:tbl>\n<w:p>") && !invoiceXml.contains("</w:tbl>\n<w:tbl>"))
   }
+
+  @Test
+  fun a3LandscapePdfPreservesA3SizeAndMergesSplitRightHalfImages() {
+    val a3Page =
+      com.scanai.app.data.model.ScannedPage(
+        id = "p1",
+        originalPath = "",
+        processedPath = "",
+        pageWidthPt = 1191,
+        pageHeightPt = 842,
+      )
+    val (wDxa, hDxa, isLand) = DocumentExporter.resolveWordPageSizeDxa(a3Page, landscapeFallback = false)
+    assertEquals(23820, wDxa)
+    assertEquals(16840, hDxa)
+    assertTrue(isLand)
+
+    val capturedBboxes = mutableListOf<List<Int>>()
+    val embedded = mutableListOf<DocumentExporter.DocxEmbeddedImage>()
+    val spreadBlocks =
+      listOf(
+        DocumentBlock(
+          type = "TABLE",
+          headers = listOf("STT", "Năm", "Hạng mục", "Tên công trình", "Giá trị"),
+          rows = listOf(listOf("43", "2021", "Kèo thép", "Cheng Chia Wood", "4.225.700.000 VNĐ")),
+          fillColor = "0B6CB8",
+        ),
+        DocumentBlock(type = "TITLE", text = "CÁC HỢP ĐỒNG TIÊU BIỂU"),
+        DocumentBlock(type = "IMAGE", pageIndex = 1, bbox = listOf(140, 540, 520, 820)),
+        DocumentBlock(type = "IMAGE", pageIndex = 1, bbox = listOf(500, 540, 940, 820)),
+      )
+    val spreadXml =
+      DocumentExporter.tryRenderLandscapeBookletSpread(
+        secBlocks = spreadBlocks,
+        fontFamily = "Arial",
+        totalWidthDxa = wDxa - 1720,
+        pageHeightDxa = hDxa,
+        imageResolver = { b ->
+          capturedBboxes.add(b.bbox)
+          Triple(byteArrayOf(1, 2, 3), 800, 1000)
+        },
+        embeddedImages = embedded,
+      )
+    assertTrue("Expected non-null A3 spread XML", spreadXml != null)
+    assertEquals("Two split right-half images must merge into 1 unified uncut image", 1, capturedBboxes.size)
+    assertEquals("Merged bbox must span full right half up to x>=975 without clipping", listOf(140, 530, 940, 975), capturedBboxes[0])
+    assertTrue("Header fill color 0B6CB8 must be preserved", spreadXml!!.contains("w:fill=\"0B6CB8\""))
+  }
 }

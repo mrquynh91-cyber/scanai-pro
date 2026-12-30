@@ -1627,7 +1627,7 @@ $sheetTags
    * - Case 1: Twin 3..6-column tables (Left half + Right half) -> side-by-side on 1 Landscape page!
    * - Case 2: Left 3..6-column table + Right Title/Heading & Photo(s) -> side-by-side on 1 Landscape page!
    */
-  private fun tryRenderLandscapeBookletSpread(
+  internal fun tryRenderLandscapeBookletSpread(
     secBlocks: List<DocumentBlock>,
     fontFamily: String,
     totalWidthDxa: Int,
@@ -1693,15 +1693,33 @@ $sheetTags
       compactRight = listOf(mediumTables[1].copy(fontSizePt = spreadTablePt))
     } else {
       compactLeft = listOf(leftPrimaryBlock!!.copy(fontSizePt = spreadTablePt))
-      val rightImgCount = nonTables.count { it.type.equals("IMAGE", ignoreCase = true) }
-      val imgPct = if (rightImgCount >= 2) 86 else 96
-      compactRight =
-        nonTables.map { b ->
-          if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = imgPct) else b
+      // Merge multiple split/clipped right-half IMAGE blocks (e.g. a 2x2 grid of contract photos
+      // that Gemini sliced horizontally or clipped at x=800) into ONE clean unified IMAGE covering
+      // the full right half so NOTHING is clipped and Page 2 never overflows onto Page 3!
+      val rightImages = nonTables.filter { it.type.equals("IMAGE", ignoreCase = true) && it.bbox.size == 4 }
+      val rightTextBlocks = nonTables.filterNot { it.type.equals("IMAGE", ignoreCase = true) }
+      val mergedRightImages =
+        if (rightImages.isNotEmpty() && rightImages.all { min(it.bbox[1], it.bbox[3]) >= 420 }) {
+          val uYMin = rightImages.minOf { min(it.bbox[0], it.bbox[2]) }
+          val uYMax = rightImages.maxOf { max(it.bbox[0], it.bbox[2]) }
+          val uXMin = rightImages.minOf { min(it.bbox[1], it.bbox[3]) }.coerceAtMost(530)
+          val uXMax = rightImages.maxOf { max(it.bbox[1], it.bbox[3]) }.coerceAtLeast(975)
+          listOf(
+            rightImages.first().copy(
+              bbox = listOf(uYMin, uXMin, uYMax, uXMax),
+              widthPercent = 96,
+              align = "CENTER",
+            )
+          )
+        } else {
+          val imgPct = if (rightImages.size >= 2) 86 else 96
+          rightImages.map { it.copy(widthPercent = imgPct) }
         }
+      compactRight = rightTextBlocks + mergedRightImages
     }
-    // Scale max image height cleanly to actual page height (e.g. ~8.8 in on A3 Landscape, ~5.1 in on A4 Landscape)
-    val spreadMaxImgHeightEmu = ((pageHeightDxa - 2800).coerceAtLeast(6000).toLong() * 635L)
+    // Scale max image height cleanly to actual page height leaving room for titles above
+    // (~8.3 in on A3 Landscape, ~4.8 in on A4 Landscape) so right column NEVER overflows to Page 3!
+    val spreadMaxImgHeightEmu = ((pageHeightDxa - 3600).coerceAtLeast(5600).toLong() * 635L)
     val leftXml =
       renderLayoutBlocksToWordXml(
         blocks = compactLeft,
