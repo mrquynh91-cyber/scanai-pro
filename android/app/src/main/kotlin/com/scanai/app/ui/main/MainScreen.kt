@@ -382,12 +382,29 @@ fun MainScreen(
         TopAppBar(
           title = {
             Column {
-              Text(
-                "ScanAI Pro",
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Text(
+                  "ScanAI Pro",
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                  color = MaterialTheme.colorScheme.primaryContainer,
+                  shape = RoundedCornerShape(6.dp),
+                ) {
+                  Text(
+                    "v${com.scanai.app.BuildConfig.VERSION_NAME}",
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  )
+                }
+              }
               Text(
                 when (uiState.currentTab) {
                   AppBottomTab.SCAN ->

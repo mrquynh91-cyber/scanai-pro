@@ -1614,31 +1614,34 @@ $sheetTags
     embeddedImages: MutableList<DocxEmbeddedImage>,
   ): String? {
     if (secBlocks.size < 2 || totalWidthDxa < 14000) return null
-    val first = secBlocks.first()
-    if (!first.type.equals("TABLE", ignoreCase = true)) return null
-    val firstCols = max(first.headers.size, first.rows.maxOfOrNull { it.size } ?: 0)
-    if (firstCols !in 3..6) return null
+    val mediumTables =
+      secBlocks.filter { b ->
+        b.type.equals("TABLE", ignoreCase = true) &&
+          max(b.headers.size, b.rows.maxOfOrNull { it.size } ?: 0) in 3..6
+      }
+    if (mediumTables.isEmpty()) return null
 
-    val rest = secBlocks.drop(1)
-    val isTwinTables =
-      rest.size == 1 &&
-        rest[0].type.equals("TABLE", ignoreCase = true) &&
-        max(rest[0].headers.size, rest[0].rows.maxOfOrNull { it.size } ?: 0) in 3..6
+    val nonTables = secBlocks.filterNot { it.type.equals("TABLE", ignoreCase = true) }
+    val isTwinTables = mediumTables.size == 2 && nonTables.isEmpty()
     val isTablePlusImages =
-      !isTwinTables &&
-        rest.any { it.type.equals("IMAGE", ignoreCase = true) } &&
-        rest.none { it.type.equals("TABLE", ignoreCase = true) }
+      mediumTables.size == 1 &&
+        nonTables.any { it.type.equals("IMAGE", ignoreCase = true) } &&
+        secBlocks.count { it.type.equals("TABLE", ignoreCase = true) } == 1
     if (!isTwinTables && !isTablePlusImages) return null
 
     val gapDxa = 318
     val halfW = (totalWidthDxa - gapDxa) / 2
-    val compactLeft = listOf(first.copy(fontSizePt = 7))
+    val compactLeft = listOf(mediumTables[0].copy(fontSizePt = 7))
+    val rightImgCount = nonTables.count { it.type.equals("IMAGE", ignoreCase = true) }
     val compactRight =
       if (isTwinTables) {
-        listOf(rest[0].copy(fontSizePt = 7))
+        listOf(mediumTables[1].copy(fontSizePt = 7))
       } else {
-        rest.map { b ->
-          if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = 96) else b
+        // If Gemini emitted 2 stacked images on the right half, shrink widthPercent slightly so
+        // both images + titles fit comfortably on ONE single Landscape page!
+        val imgPct = if (rightImgCount >= 2) 86 else 96
+        nonTables.map { b ->
+          if (b.type.equals("IMAGE", ignoreCase = true)) b.copy(widthPercent = imgPct) else b
         }
       }
     val leftXml =
