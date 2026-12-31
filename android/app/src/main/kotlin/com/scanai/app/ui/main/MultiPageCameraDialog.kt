@@ -396,6 +396,8 @@ fun MultiPageCameraDialog(
                   var lastAnalyzedMs = 0L
                   var lastCornerMs = 0L
                   var aiMissStreak = 0
+                  var lastRawWhiteFrac = 0f
+                  var lastRawTextEdges = 0
                   val imageAnalysis =
                     ImageAnalysis.Builder()
                       .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -416,7 +418,22 @@ fun MultiPageCameraDialog(
                                   runCatching {
                                     val aiRes = OnnxDocCornerDetector.detectCornersFromPixels(context, rgb, rw, rh)
                                     if (OnnxDocCornerDetector.isSessionReady()) {
-                                      if (aiRes != null) {
+                                      // Hybrid Screen/Monitor fallback: DocAligner ONNX is trained on physical
+                                      // paper on desks, so a white PDF displayed on a laptop/PC screen can score
+                                      // below 0.35. When the frame genuinely has bright white paper + dense text
+                                      // (rejecting feet/slippers/empty desks!), fall back to high-confidence
+                                      // classical 4-corner detection so live framing & auto-capture work on screens!
+                                      val resolvedCorners =
+                                        aiRes?.corners
+                                          ?: if (lastRawWhiteFrac >= 0.20f && lastRawTextEdges >= 20) {
+                                            LichAmDocScannerEngine
+                                              .detectPaperCornersFromPixels(rgb, rw, rh)
+                                              ?.takeIf { it.confidence >= 0.58f }
+                                              ?.corners
+                                          } else {
+                                            null
+                                          }
+                                      if (resolvedCorners != null) {
                                         aiMissStreak = 0
                                         aiDocPresentFlag.set(true)
                                       } else {
@@ -425,7 +442,7 @@ fun MultiPageCameraDialog(
                                           aiDocPresentFlag.set(false)
                                         }
                                       }
-                                      aiRes?.corners
+                                      resolvedCorners
                                     } else {
                                       LichAmDocScannerEngine.detectPaperCornersFromPixels(rgb, rw, rh)?.corners
                                     }
@@ -476,6 +493,8 @@ fun MultiPageCameraDialog(
                             if (shouldRunAuto) {
                               lastAnalyzedMs = nowMs
                               val rawMetrics = extractFrameMetrics(imageProxy)
+                              lastRawWhiteFrac = rawMetrics.whitePaperFraction
+                              lastRawTextEdges = rawMetrics.textEdgeCount
                               // When Deep Learning AI (DocAligner ONNX) is active:
                               // - If AI sees NO document (empty desk, slipper/foot, wall): zero metrics so
                               //   AutoCapture NEVER false-triggers.
