@@ -26,6 +26,7 @@ import com.scanai.app.data.model.MeetingAnalysisResult
 import com.scanai.app.data.model.TranslationDirection
 import com.scanai.app.data.model.VectorDocumentResult
 import com.scanai.app.data.model.VoiceTranscribeResponse
+import com.scanai.app.meeting.MeetingAudioHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
@@ -280,6 +281,15 @@ object ScanAiApiClient {
       .writeTimeout(30, TimeUnit.SECONDS)
       .build()
 
+  /** Extended-timeout client for long Meeting audio uploads & full-transcript generation (up to 60 min). */
+  private val meetingClient =
+    OkHttpClient.Builder()
+      .dns(resilientDns)
+      .connectTimeout(20, TimeUnit.SECONDS)
+      .readTimeout(180, TimeUnit.SECONDS)
+      .writeTimeout(90, TimeUnit.SECONDS)
+      .build()
+
   suspend fun checkProxyHealth(proxyUrl: String): String =
     withContext(Dispatchers.IO) {
       val clean = proxyUrl.trim().trimEnd('/')
@@ -377,6 +387,7 @@ object ScanAiApiClient {
     temperature: Double,
     maxOutputTokens: Int? = null,
     fastMode: Boolean = false,
+    longRunning: Boolean = false,
   ): Pair<String, String> {
     if (!endpoint.isReady) {
       error("Chưa cấu hình Cloudflare Worker URL hoặc Gemini API Key trong Cài đặt.")
@@ -421,7 +432,12 @@ object ScanAiApiClient {
     val mediaType = "application/json; charset=utf-8".toMediaType()
     var lastError = "Không thể kết nối máy chủ Gemini AI"
 
-    val activeHttpClient = if (fastMode) fastClient else client
+    val activeHttpClient =
+      when {
+        fastMode -> fastClient
+        longRunning -> meetingClient
+        else -> client
+      }
     val maxAttempts = if (fastMode) 1 else 2
 
     // Try healthy preferred model first, then fast fallback models (max 2 in fastMode so we never stall).
@@ -1248,9 +1264,10 @@ object ScanAiApiClient {
       val parts = buildJsonArray {
         audioFilePath?.let { path ->
           val f = File(path)
-          if (f.exists() && f.length() > 0) {
-            add(encodeFilePart(path, audioMimeType))
-          }
+          if (!f.exists()) error("Không tìm thấy file ghi âm cuộc họp.")
+          MeetingAudioHelper.validateAudioFileSize(f.length())?.let { sizeErr -> error(sizeErr) }
+          val safeMime = MeetingAudioHelper.normalizeGeminiAudioMime(audioMimeType, f.name)
+          add(encodeFilePart(path, safeMime))
         }
         if (!notesText.isNullOrBlank()) {
           addJsonObject { put("text", "Ghi chú bổ sung: ${notesText.trim()}") }
@@ -1258,7 +1275,7 @@ object ScanAiApiClient {
         addJsonObject {
           put(
             "text",
-            "Hãy nghe toàn bộ cuộc họp, chuyển thành văn bản (transcript), tổng hợp quyết định, đầu việc và vẽ sơ đồ cấu trúc cuộc họp (structureMap).",
+            "Hãy nghe toàn bộ cuộc họp, chuyển thành văn bản tiếng Việt chính xác (transcript, phân tách lượt nói rõ ràng nếu có nhiều người), tổng hợp quyết định, đầu việc và vẽ sơ đồ cấu trúc cuộc họp (structureMap) đầy đủ các nhánh.",
           )
         }
       }
@@ -1268,7 +1285,16 @@ object ScanAiApiClient {
           put("parts", parts)
         }
       }
-      val (text, _) = callGeminiWithFallback(endpoint, systemPrompt, contents, expectJson = true, temperature = 0.2)
+      val (text, _) =
+        callGeminiWithFallback(
+          endpoint = endpoint,
+          systemPrompt = systemPrompt,
+          contents = contents,
+          expectJson = true,
+          temperature = 0.2,
+          maxOutputTokens = 16384,
+          longRunning = true,
+        )
       json.decodeFromString<MeetingAnalysisResult>(cleanJsonResponse(text))
     }
 
@@ -1411,11 +1437,12 @@ object ScanAiApiClient {
     mimeType: String = "audio/mp4",
   ): VoiceTranscribeResponse =
     withContext(Dispatchers.IO) {
+      val safeMime = MeetingAudioHelper.normalizeGeminiAudioMime(mimeType, File(audioFilePath).name)
       val contents = buildJsonArray {
         addJsonObject {
           put("role", "user")
           putJsonArray("parts") {
-            add(encodeFilePart(audioFilePath, mimeType))
+            add(encodeFilePart(audioFilePath, safeMime))
             addJsonObject {
               put(
                 "text",

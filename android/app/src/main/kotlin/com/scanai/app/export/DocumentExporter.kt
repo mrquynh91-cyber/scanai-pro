@@ -189,6 +189,50 @@ object DocumentExporter {
     )
   }
 
+  internal fun buildMeetingDocxBodyXml(meeting: MeetingAnalysisResult): String = buildString {
+    val contentWidthDxa = 10186
+    append(docxParagraph("BIÊN BẢN CUỘC HỌP AI", bold = true, sizeHalfPt = 32, align = "CENTER"))
+    append(docxParagraph(meeting.meetingTitle, bold = true, sizeHalfPt = 26, align = "CENTER", spaceAfter = 100))
+    if (meeting.summary.isNotBlank()) {
+      append(docxParagraph(meeting.summary, false, 22, align = "JUSTIFY", spaceAfter = 120))
+    }
+    append(
+      docxParagraph(
+        "1. SƠ ĐỒ CẤU TRÚC CUỘC HỌP: ${meeting.structureMap.centralTopic.ifBlank { meeting.meetingTitle }}",
+        bold = true,
+        sizeHalfPt = 24,
+        spaceBefore = 80,
+      )
+    )
+    meeting.structureMap.branches.forEachIndexed { i, b ->
+      append(docxParagraph("${i + 1}. ${b.topic} (${b.owner.ifBlank { "Nhóm" }})", bold = true, sizeHalfPt = 22, spaceBefore = 60))
+      b.subPoints.forEach { sp -> append(docxParagraph("   • $sp", false, 21, spaceAfter = 35)) }
+    }
+    if (meeting.keyDecisions.isNotEmpty()) {
+      append(docxParagraph("2. QUYẾT ĐỊNH CHÍNH", bold = true, sizeHalfPt = 24, spaceBefore = 120))
+      meeting.keyDecisions.forEach { append(docxParagraph("• $it", false, 21, spaceAfter = 40)) }
+    }
+    if (meeting.actionItems.isNotEmpty()) {
+      append(docxParagraph("3. DANH SÁCH ĐẦU VIỆC (ACTION ITEMS)", bold = true, sizeHalfPt = 24, spaceBefore = 120, spaceAfter = 60))
+      append(
+        docxTable(
+          headers = listOf("STT", "Đầu việc cần làm", "Người phụ trách", "Hạn chót"),
+          rows = meeting.actionItems.mapIndexed { idx, a ->
+            listOf("${idx + 1}", a.task, a.owner.ifBlank { "—" }, a.deadline.ifBlank { "—" })
+          },
+          columnWidthsPct = listOf(8, 52, 22, 18),
+          columnAligns = listOf("CENTER", "LEFT", "LEFT", "CENTER"),
+          fontFamily = "Times New Roman",
+          tableWidthDxa = contentWidthDxa,
+          fillColor = "1D4ED8",
+          sizeHalfPt = 20,
+        )
+      )
+    }
+    append(docxParagraph("4. NỘI DUNG GHI CHÉP CHI TIẾT (TRANSCRIPT)", bold = true, sizeHalfPt = 24, spaceBefore = 140))
+    meeting.transcript.lines().forEach { line -> append(docxParagraph(line, false, 21, spaceAfter = 40)) }
+  }
+
   suspend fun exportMeeting(
     context: Context,
     format: ExportFormat,
@@ -198,32 +242,7 @@ object DocumentExporter {
       when (format) {
         ExportFormat.PDF -> exportTextPdf(context, "ScanAI_BienBanHop", buildMeetingPlainReport(meeting))
         ExportFormat.WORD -> {
-          val paragraphs = buildString {
-            append(docxParagraph("BIÊN BẢN CUỘC HỌP AI", bold = true, sizeHalfPt = 32))
-            append(docxParagraph(meeting.meetingTitle, bold = true, sizeHalfPt = 26))
-            append(docxParagraph(meeting.summary, false, 22))
-            append(docxParagraph("", false, 20))
-            append(docxParagraph("1. SƠ ĐỒ CẤU TRÚC CUỘC HỌP: ${meeting.structureMap.centralTopic}", bold = true, sizeHalfPt = 24))
-            meeting.structureMap.branches.forEachIndexed { i, b ->
-              append(docxParagraph("${i + 1}. ${b.topic} (${b.owner.ifBlank { "Nhóm" }})", bold = true, sizeHalfPt = 22))
-              b.subPoints.forEach { sp -> append(docxParagraph("   • $sp", false, 20)) }
-            }
-            if (meeting.keyDecisions.isNotEmpty()) {
-              append(docxParagraph("", false, 20))
-              append(docxParagraph("2. QUYẾT ĐỊNH CHÍNH", bold = true, sizeHalfPt = 24))
-              meeting.keyDecisions.forEach { append(docxParagraph("• $it", false, 21)) }
-            }
-            if (meeting.actionItems.isNotEmpty()) {
-              append(docxParagraph("", false, 20))
-              append(docxParagraph("3. DANH SÁCH ĐẦU VIỆC", bold = true, sizeHalfPt = 24))
-              meeting.actionItems.forEach { a ->
-                append(docxParagraph("• ${a.task} | Phụ trách: ${a.owner} | Hạn: ${a.deadline}", false, 21))
-              }
-            }
-            append(docxParagraph("", false, 20))
-            append(docxParagraph("4. NỘI DUNG GHI CHÉP CHI TIẾT (TRANSCRIPT)", bold = true, sizeHalfPt = 24))
-            meeting.transcript.lines().forEach { line -> append(docxParagraph(line, false, 20)) }
-          }
+          val paragraphs = buildMeetingDocxBodyXml(meeting)
           writeDocx(context, "ScanAI_BienBanHop", paragraphs)
         }
         ExportFormat.EXCEL -> {
@@ -242,7 +261,7 @@ object DocumentExporter {
               add(listOf(b.topic, b.owner, b.subPoints.joinToString("; ")))
             }
           }
-          writeTwoSheetXlsx(context, "BienBanHop", "DauViecHop", sheet1, "SoDoCauTruc", sheet2)
+          writeTwoSheetXlsx(context, "ScanAI_BienBanHop", "DauViecHop", sheet1, "SoDoCauTruc", sheet2)
         }
         ExportFormat.POWERPOINT -> {
           val slides = buildList {

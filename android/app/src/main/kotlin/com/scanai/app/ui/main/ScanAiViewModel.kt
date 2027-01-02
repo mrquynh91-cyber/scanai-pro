@@ -1,7 +1,9 @@
 package com.scanai.app.ui.main
 
 import android.app.Application
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scanai.app.BuildConfig
@@ -31,6 +33,7 @@ import com.scanai.app.export.DocumentExporter
 import com.scanai.app.export.PdfCompressionLevel
 import com.scanai.app.export.PdfToolOutcome
 import com.scanai.app.export.PdfToolkit
+import com.scanai.app.meeting.MeetingAudioHelper
 import com.scanai.app.meeting.MeetingAudioRecorder
 import com.scanai.app.ota.OtaReleaseInfo
 import com.scanai.app.scanner.DuplicatePageDetector
@@ -91,6 +94,7 @@ data class ScanAiUiState(
   val isRecordingMeeting: Boolean = false,
   val recordingSeconds: Int = 0,
   val recordedAudioPath: String? = null,
+  val recordedAudioDisplayName: String? = null,
   val recordedAudioMime: String = "audio/mp4",
   val meetingNotesInput: String = "",
   val isAnalyzingMeeting: Boolean = false,
@@ -1528,14 +1532,21 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
           isRecordingMeeting = true,
           recordingSeconds = 0,
           recordedAudioPath = null,
-          statusMessage = "Đang ghi âm cuộc họp...",
+          recordedAudioDisplayName = null,
+          errorMessage = null,
+          statusMessage = "Đang ghi âm cuộc họp... Màn hình sẽ tự giữ sáng.",
         )
       }
       recordingTimerJob =
         viewModelScope.launch {
           while (true) {
             delay(1000L)
-            _uiState.update { it.copy(recordingSeconds = it.recordingSeconds + 1) }
+            val nextSec = _uiState.value.recordingSeconds + 1
+            if (nextSec >= MeetingAudioHelper.MAX_RECORDING_SECONDS) {
+              stopMeetingRecording()
+              break
+            }
+            _uiState.update { it.copy(recordingSeconds = nextSec) }
           }
         }
     } catch (e: Exception) {
@@ -1552,10 +1563,29 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
       it.copy(
         isRecordingMeeting = false,
         recordedAudioPath = file?.absolutePath,
+        recordedAudioDisplayName = file?.name,
         recordedAudioMime = "audio/mp4",
+        errorMessage =
+          if (file == null) "Bản ghi quá ngắn (< 1 giây) hoặc không thu được âm thanh. Vui lòng thử ghi lại."
+          else null,
         statusMessage =
-          if (file != null) "Đã lưu bản ghi (${PdfToolkit.formatSize(file.length())}). Bấm 'Phân tích Cuộc họp AI'."
-          else "Không thu được âm thanh.",
+          if (file != null) {
+            "Đã lưu bản ghi (${PdfToolkit.formatSize(file.length())}). Nghe thử hoặc bấm 'Chuyển Văn bản & Tạo Sơ đồ Cuộc họp'."
+          } else {
+            null
+          },
+      )
+    }
+  }
+
+  fun clearRecordedMeetingAudio() {
+    if (_uiState.value.isRecordingMeeting) return
+    _uiState.update {
+      it.copy(
+        recordedAudioPath = null,
+        recordedAudioDisplayName = null,
+        recordingSeconds = 0,
+        statusMessage = "Đã xóa file ghi âm đang chọn.",
       )
     }
   }
@@ -1564,25 +1594,70 @@ class ScanAiViewModel(application: Application) : AndroidViewModel(application) 
     val ctx = getApplication<Application>()
     viewModelScope.launch {
       try {
-        val mime = ctx.contentResolver.getType(uri) ?: "audio/mp4"
-        val outFile =
+        var displayName = "audio_cuoc_hop.m4a"
+        var queriedSize = -1L
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+          if (c.moveToFirst()) {
+            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+            if (nameIdx >= 0) {
+              c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+            }
+            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+              queriedSize = c.getLong(sizeIdx)
+            }
+          }
+        }
+        if (queriedSize > MeetingAudioHelper.MAX_UPLOAD_AUDIO_BYTES) {
+          val err = MeetingAudioHelper.validateAudioFileSize(queriedSize)
+          _uiState.update { it.copy(errorMessage = err) }
+          return@launch
+        }
+
+        val rawMime = ctx.contentResolver.getType(uri)
+        val normalizedMime = MeetingAudioHelper.normalizeGeminiAudioMime(rawMime, displayName)
+        val ext = MeetingAudioHelper.extensionForAudioMime(normalizedMime)
+
+        val (outFile, durationSec) =
           withContext(Dispatchers.IO) {
             val dir = File(ctx.cacheDir, "meetings").apply { mkdirs() }
-            val f = File(dir, "imported_${UUID.randomUUID()}.m4a")
+            val f = File(dir, "imported_${UUID.randomUUID()}.$ext")
             ctx.contentResolver.openInputStream(uri)?.use { input ->
               FileOutputStream(f).use { output -> input.copyTo(output) }
             } ?: error("Không thể đọc file âm thanh.")
-            f
+
+            val sizeErr = MeetingAudioHelper.validateAudioFileSize(f.length())
+            if (sizeErr != null) {
+              runCatching { f.delete() }
+              error(sizeErr)
+            }
+
+            val durSec =
+              runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                  retriever.setDataSource(f.absolutePath)
+                  val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                  (ms / 1000L).toInt().coerceAtLeast(0)
+                } finally {
+                  runCatching { retriever.release() }
+                }
+              }.getOrDefault(0)
+            f to durSec
           }
+
         _uiState.update {
           it.copy(
             recordedAudioPath = outFile.absolutePath,
-            recordedAudioMime = mime,
-            statusMessage = "Đã nạp file ghi âm (${PdfToolkit.formatSize(outFile.length())}).",
+            recordedAudioDisplayName = displayName,
+            recordedAudioMime = normalizedMime,
+            recordingSeconds = durationSec,
+            errorMessage = null,
+            statusMessage = "Đã nạp $displayName (${PdfToolkit.formatSize(outFile.length())}).",
           )
         }
       } catch (e: Exception) {
-        _uiState.update { it.copy(errorMessage = "Lỗi mở file âm thanh: ${e.message}") }
+        _uiState.update { it.copy(errorMessage = e.message ?: "Lỗi mở file âm thanh.") }
       }
     }
   }

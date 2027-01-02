@@ -2,6 +2,7 @@ package com.scanai.app.ui.main
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,10 +26,13 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TableChart
@@ -40,35 +44,107 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.scanai.app.data.model.EmailAudience
 import com.scanai.app.data.model.ExportFormat
 import com.scanai.app.data.model.MeetingAnalysisResult
 import com.scanai.app.data.model.MeetingStructureBranch
+import com.scanai.app.export.PdfToolkit
+import com.scanai.app.meeting.MeetingAudioHelper
 import java.io.File
-import java.util.Locale
 
 @Composable
 fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
   val context = LocalContext.current
+  val view = LocalView.current
+
+  // Keep screen awake while recording so Android / ColorOS never suspends the mic mid-meeting
+  DisposableEffect(uiState.isRecordingMeeting) {
+    view.keepScreenOn = uiState.isRecordingMeeting
+    onDispose {
+      view.keepScreenOn = false
+    }
+  }
+
+  var isPlayingPreview by remember { mutableStateOf(false) }
+  var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+
+  fun stopPreviewPlayback() {
+    mediaPlayerRef?.let { mp ->
+      runCatching { if (mp.isPlaying) mp.stop() }
+      runCatching { mp.release() }
+    }
+    mediaPlayerRef = null
+    isPlayingPreview = false
+  }
+
+  // Stop & release preview player whenever audio changes, a new recording starts, or tab leaves
+  DisposableEffect(uiState.recordedAudioPath, uiState.isRecordingMeeting) {
+    stopPreviewPlayback()
+    onDispose {
+      stopPreviewPlayback()
+    }
+  }
+
+  fun togglePreviewPlayback(audioPath: String) {
+    if (isPlayingPreview) {
+      stopPreviewPlayback()
+      return
+    }
+    try {
+      stopPreviewPlayback()
+      val mp =
+        MediaPlayer().apply {
+          setDataSource(audioPath)
+          setOnCompletionListener {
+            runCatching { release() }
+            mediaPlayerRef = null
+            isPlayingPreview = false
+          }
+          setOnErrorListener { _, _, _ ->
+            stopPreviewPlayback()
+            true
+          }
+          prepare()
+          start()
+        }
+      mediaPlayerRef = mp
+      isPlayingPreview = true
+    } catch (e: Exception) {
+      stopPreviewPlayback()
+      viewModel.showErrorMessage("Không thể phát thử file âm thanh: ${e.message}")
+    }
+  }
 
   val micPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       if (granted) {
         viewModel.startMeetingRecording()
+      } else {
+        viewModel.showErrorMessage(
+          "Bạn chưa cấp quyền Micro. Vui lòng bật quyền Micro trong Cài đặt ứng dụng để ghi âm cuộc họp."
+        )
       }
     }
 
@@ -80,6 +156,7 @@ fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
     }
 
   fun toggleRecording() {
+    stopPreviewPlayback()
     if (uiState.isRecordingMeeting) {
       viewModel.stopMeetingRecording()
     } else {
@@ -118,9 +195,7 @@ fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
         )
 
         // Recording Timer & Live Badge
-        val mins = uiState.recordingSeconds / 60
-        val secs = uiState.recordingSeconds % 60
-        val timeText = String.format(Locale.US, "%02d:%02d", mins, secs)
+        val timeText = MeetingAudioHelper.formatDurationMmSs(uiState.recordingSeconds)
 
         Surface(
           shape = RoundedCornerShape(24.dp),
@@ -142,12 +217,21 @@ fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
             Text(
               text =
                 if (uiState.isRecordingMeeting) "ĐANG GHI ÂM • $timeText"
-                else if (uiState.recordedAudioPath != null) "Đã sẵn sàng file ghi âm ($timeText)"
+                else if (uiState.recordedAudioPath != null && uiState.recordingSeconds > 0) "Đã sẵn sàng file ghi âm ($timeText)"
+                else if (uiState.recordedAudioPath != null) "Đã sẵn sàng file ghi âm"
                 else "Sẵn sàng ghi âm • 00:00",
               fontWeight = FontWeight.SemiBold,
               color = if (uiState.isRecordingMeeting) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurface,
             )
           }
+        }
+
+        if (uiState.isRecordingMeeting) {
+          Text(
+            "Màn hình tự giữ sáng để micro không bị ngắt (hỗ trợ tối đa ~60 phút).",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -174,7 +258,7 @@ fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
           }
 
           OutlinedButton(
-            onClick = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+            onClick = { audioPickerLauncher.launch(arrayOf("audio/*", "application/ogg")) },
             enabled = !uiState.isRecordingMeeting,
             modifier = Modifier.height(50.dp),
             shape = RoundedCornerShape(14.dp),
@@ -186,12 +270,64 @@ fun MeetingTabContent(uiState: ScanAiUiState, viewModel: ScanAiViewModel) {
         }
 
         uiState.recordedAudioPath?.let { path ->
-          val fileName = File(path).name
-          Text(
-            "File ghi âm hiện tại: $fileName",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-          )
+          val audioFile = File(path)
+          val displayName = uiState.recordedAudioDisplayName?.takeIf { it.isNotBlank() } ?: audioFile.name
+          val sizeLabel = if (audioFile.exists()) PdfToolkit.formatSize(audioFile.length()) else ""
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              IconButton(
+                onClick = { togglePreviewPlayback(path) },
+                enabled = !uiState.isRecordingMeeting,
+                modifier = Modifier.size(36.dp),
+              ) {
+                Icon(
+                  if (isPlayingPreview) Icons.Default.Pause else Icons.Default.PlayArrow,
+                  contentDescription = if (isPlayingPreview) "Tạm dừng" else "Nghe thử",
+                  tint = MaterialTheme.colorScheme.primary,
+                )
+              }
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = displayName,
+                  style = MaterialTheme.typography.bodySmall,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text =
+                    if (isPlayingPreview) "Đang phát thử..."
+                    else listOfNotNull(sizeLabel.takeIf { it.isNotBlank() }, "Bấm ▶ để nghe thử").joinToString(" • "),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              IconButton(
+                onClick = {
+                  stopPreviewPlayback()
+                  viewModel.clearRecordedMeetingAudio()
+                },
+                enabled = !uiState.isRecordingMeeting && !uiState.isAnalyzingMeeting,
+                modifier = Modifier.size(32.dp),
+              ) {
+                Icon(
+                  Icons.Default.Close,
+                  contentDescription = "Bỏ file ghi âm",
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+          }
         }
 
         OutlinedTextField(
